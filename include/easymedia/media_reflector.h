@@ -38,12 +38,12 @@
     static std::list<std::string> out_data_type_list;                          \
     static const char *static_keys[] = {KEY_INPUTDATATYPE, KEY_OUTPUTDATATYPE, \
                                         NULL};                                 \
-    static const decltype(ExpectedInputDataType) *static_call[] = {            \
+    static decltype(ExpectedInputDataType) *const static_call[] = {            \
         &ExpectedInputDataType, &OutPutDataType, NULL};                        \
     static std::list<std::string> *static_list[] = {                           \
         &expected_data_type_list, &out_data_type_list, NULL};                  \
     const char **keys = static_keys;                                           \
-    const decltype(ExpectedInputDataType) **call = static_call;                \
+    decltype(ExpectedInputDataType) *const *call = static_call;                \
     std::list<std::string> **list = static_list;                               \
     while (*keys) {                                                            \
       auto it = map.find(*keys);                                               \

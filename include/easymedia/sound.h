@@ -37,6 +37,8 @@ typedef struct {
 
 #ifndef MAX_FILE_PATH_LEN
 #define MAX_FILE_PATH_LEN 256
+#endif
+#ifndef AI_TALKVQE_MASK_AEC
 #define AI_TALKVQE_MASK_AEC 0x1
 #define AI_TALKVQE_MASK_ANR 0x2
 #define AI_TALKVQE_MASK_AGC 0x4
@@ -53,30 +55,35 @@ typedef enum {
 } VQE_MODE_E;
 
 typedef struct rkVQE_CONFIG_S {
+  struct AiTalkConfig {
+    uint32_t u32OpenMask;
+    int32_t s32WorkSampleRate;
+    int32_t s32FrameSample;
+    char aParamFilePath[MAX_FILE_PATH_LEN];
+  };
+  struct AnrConfig {
+    float fPostAddGain; /* post-gain 0*/
+    float fGmin;        /* spectral gain floor,unit:(dB),default:-30dB */
+    float fNoiseFactor; /* noise suppression factor,default:0.98 */
+  };
+  struct AiRecordConfig {
+    uint32_t u32OpenMask;
+    uint32_t s32WorkSampleRate;
+    uint32_t s32FrameSample;
+    AnrConfig stAnrConfig;
+  };
+  struct AoConfig {
+    uint32_t u32OpenMask;
+    uint32_t s32WorkSampleRate;
+    uint32_t s32FrameSample;
+    char aParamFilePath[MAX_FILE_PATH_LEN];
+  };
+
   VQE_MODE_E u32VQEMode;
   union {
-    struct {
-      uint32_t u32OpenMask;
-      int32_t s32WorkSampleRate;
-      int32_t s32FrameSample;
-      char aParamFilePath[MAX_FILE_PATH_LEN];
-    } stAiTalkConfig;
-    struct {
-      uint32_t u32OpenMask;
-      uint32_t s32WorkSampleRate;
-      uint32_t s32FrameSample;
-      struct {
-        float fPostAddGain; /* post-gain 0*/
-        float fGmin;        /* spectral gain floor,unit:(dB),default:-30dB */
-        float fNoiseFactor; /* noise suppression factor,default:0.98 */
-      } stAnrConfig;
-    } stAiRecordConfig;
-    struct {
-      uint32_t u32OpenMask;
-      uint32_t s32WorkSampleRate;
-      uint32_t s32FrameSample;
-      char aParamFilePath[MAX_FILE_PATH_LEN];
-    } stAoConfig;
+    AiTalkConfig stAiTalkConfig;
+    AiRecordConfig stAiRecordConfig;
+    AoConfig stAoConfig;
   };
 } VQE_CONFIG_S;
 

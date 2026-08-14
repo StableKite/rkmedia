@@ -39,11 +39,11 @@ int local_close(void *stream) {
 }
 
 StreamOperation Stream::c_operations = {
-  close : local_close,
-  read : local_read,
-  write : local_write,
-  seek : local_seek,
-  tell : local_tell
+  local_close,
+  local_read,
+  local_write,
+  local_seek,
+  local_tell
 };
 
 int Stream::Close() {
