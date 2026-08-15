@@ -392,6 +392,7 @@ std::shared_ptr<MediaBuffer> MediaBuffer::Alloc(size_t size, MemType type,
 }
 
 MediaBuffer MediaBuffer::Alloc2(size_t size, MemType type, unsigned int flag) {
+  (void)flag;
   switch (type) {
   case MemType::MEM_COMMON:
     return alloc_common_memory(size);
@@ -482,6 +483,7 @@ void MediaBuffer::EndCPUAccess(bool readonly) {
 MediaGroupBuffer *MediaGroupBuffer::Alloc(size_t size,
                                           MediaBuffer::MemType type,
                                           unsigned int flag) {
+  (void)flag;
   switch (type) {
   case MediaBuffer::MemType::MEM_COMMON:
     return alloc_common_memory_group(size);

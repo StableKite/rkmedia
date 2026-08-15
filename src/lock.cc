@@ -70,7 +70,7 @@ void ReadWriteLockMutex::read_lock() {
   locktimeinc();
 }
 
-SpinLockMutex::SpinLockMutex() : flag(ATOMIC_FLAG_INIT) {}
+SpinLockMutex::SpinLockMutex() { flag.clear(std::memory_order_relaxed); }
 void SpinLockMutex::lock() {
   while (flag.test_and_set(std::memory_order_acquire))
     ;

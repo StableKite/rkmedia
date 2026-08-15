@@ -6,6 +6,7 @@
 #define EASYMEDIA_MESSAGE_H_
 
 #include <stdint.h>
+#include <cstdlib>
 #include <string.h>
 #include <sys/time.h>
 #include <thread>

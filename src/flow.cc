@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <assert.h>
 #include <sys/prctl.h>
+#include <sched.h>
 
 #include "buffer.h"
 #include "key_string.h"
@@ -171,7 +172,7 @@ void FlowCoroutine::RunOnce() {
   for (auto &buffer : in_vector)
     buffer.reset();
 
-  pthread_yield();
+  sched_yield();
 }
 
 void FlowCoroutine::WhileRun() {
@@ -952,7 +953,7 @@ void Flow::Input::ASyncSendInputCommonBehavior(
   mtx.unlock();
   AutoLockMutex _alm(flow->cond_mtx);
   flow->cond_mtx.notify();
-  pthread_yield();
+  sched_yield();
 }
 
 void Flow::Input::ASyncSendInputAtomicBehavior(

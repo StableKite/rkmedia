@@ -63,32 +63,32 @@ extern const char *mod_tag_list[RK_ID_BUTT];
 
 #else // RKMEDIA_SUPPORT_MINILOG
 
-#define RKMEDIA_LOGE(format, ...)                                              \
+#define RKMEDIA_LOGE(...)                                                      \
   do {                                                                         \
     LOG_LEVEL_JUDGE(LOG_LEVEL_ERROR);                                          \
-    fprintf(stderr, "[RKMEDIA][%s][Error]:" format, mod_tag_list[MOD_TAG],     \
-            ##__VA_ARGS__);                                                    \
+    fprintf(stderr, "[RKMEDIA][%s][Error]:", mod_tag_list[MOD_TAG]);          \
+    fprintf(stderr, __VA_ARGS__);                                              \
   } while (0)
 
-#define RKMEDIA_LOGW(format, ...)                                              \
+#define RKMEDIA_LOGW(...)                                                      \
   do {                                                                         \
     LOG_LEVEL_JUDGE(LOG_LEVEL_WARN);                                           \
-    fprintf(stderr, "[RKMEDIA][%s][Warn]:" format, mod_tag_list[MOD_TAG],      \
-            ##__VA_ARGS__);                                                    \
+    fprintf(stderr, "[RKMEDIA][%s][Warn]:", mod_tag_list[MOD_TAG]);           \
+    fprintf(stderr, __VA_ARGS__);                                              \
   } while (0)
 
-#define RKMEDIA_LOGI(format, ...)                                              \
+#define RKMEDIA_LOGI(...)                                                      \
   do {                                                                         \
     LOG_LEVEL_JUDGE(LOG_LEVEL_INFO);                                           \
-    fprintf(stderr, "[RKMEDIA][%s][Info]:" format, mod_tag_list[MOD_TAG],      \
-            ##__VA_ARGS__);                                                    \
+    fprintf(stderr, "[RKMEDIA][%s][Info]:", mod_tag_list[MOD_TAG]);           \
+    fprintf(stderr, __VA_ARGS__);                                              \
   } while (0)
 
-#define RKMEDIA_LOGD(format, ...)                                              \
+#define RKMEDIA_LOGD(...)                                                      \
   do {                                                                         \
     LOG_LEVEL_JUDGE(LOG_LEVEL_DBG);                                            \
-    fprintf(stderr, "[RKMEDIA][%s][Debug]:" format, mod_tag_list[MOD_TAG],     \
-            ##__VA_ARGS__);                                                    \
+    fprintf(stderr, "[RKMEDIA][%s][Debug]:", mod_tag_list[MOD_TAG]);          \
+    fprintf(stderr, __VA_ARGS__);                                              \
   } while (0)
 #endif // RKMEDIA_SUPPORT_MINILOG
 
@@ -131,8 +131,8 @@ _API void LOG_DEINIT();
 
 template <typename T, typename TBase> class IsDerived {
 public:
-  static int t(TBase *base) { return 1; }
-  static char t(void *t2) { return 0; }
+  static int t(TBase *) { return 1; }
+  static char t(void *) { return 0; }
   static const bool Result = (sizeof(int) == sizeof(t((T *)nullptr)));
 };
 

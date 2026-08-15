@@ -12,8 +12,8 @@
 #include "filter.h"
 #include "media_config.h"
 
-#include <rga/im2d.h>
-#include <rga/rga.h>
+#include <im2d.h>
+#include <rga.h>
 
 #ifdef MOD_TAG
 #undef MOD_TAG
