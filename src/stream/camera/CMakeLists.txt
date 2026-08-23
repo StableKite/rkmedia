@@ -6,8 +6,8 @@
 
 # vi: set noexpandtab syntax=cmake:
 
-option(V4L2_OUTPUT "compile: v4l2 output" OFF)
-option(V4L2_CAPTURE "compile: v4l2 capture" OFF)
+option(V4L2_OUTPUT "compile: v4l2 output" ${RKMEDIA_FULL_BUILD})
+option(V4L2_CAPTURE "compile: v4l2 capture" ${RKMEDIA_FULL_BUILD})
 
 if(V4L2_OUTPUT OR V4L2_CAPTURE)
 
@@ -54,7 +54,9 @@ if(V4L2_OUTPUT OR V4L2_CAPTURE)
         ${MINI_MEDIA_STREAM_V4L2_SOURCE_FILES}
         stream/camera/v4l2_capture_stream.cc)
     endif()
+  endif()
 
+  if(V4L2_OUTPUT)
     set(EASY_MEDIA_STREAM_V4L2_SOURCE_FILES
         ${EASY_MEDIA_STREAM_V4L2_SOURCE_FILES}
         stream/camera/v4l2_output_stream.cc)

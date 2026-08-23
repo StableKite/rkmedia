@@ -14,12 +14,85 @@ endif()
 # Start module definition
 # ----------------------------------------------------------------------------
 
-option(RKMPP "compile: rkmpp wrapper" OFF)
-option(RKMPP_ENCODER_OSD "compile: rkmpp encoder osd wrapper" OFF)
+# RGA headers are also consumed by the MPP encoder OSD path, so make the
+# pkg-config include directory visible at this parent scope whenever RKRGA is
+# enabled. The rkrga subdirectory reuses the same variables.
+if(RKRGA)
+  add_definitions(-DRKMEDIA_RKRGA_ENABLED=1)
+  pkg_check_modules(ROCKCHIP_RGA REQUIRED librga)
+  include_directories(${ROCKCHIP_RGA_INCLUDE_DIRS})
+
+  # Modern librga exposes IM2D next to the deprecated RockchipRga API.  Keep
+  # legacy compatibility, but enable an IM2D fallback when the installed SDK
+  # provides it (current RK3588 userspace does).
+  include(CheckCXXSourceCompiles)
+  set(_rkmedia_saved_required_includes "${CMAKE_REQUIRED_INCLUDES}")
+  set(CMAKE_REQUIRED_INCLUDES ${ROCKCHIP_RGA_INCLUDE_DIRS})
+  # librga 1.10.x im2d headers use NULL in C++ default arguments without
+  # including <cstddef> themselves, so probe them the same way production
+  # translation units include them instead of using CheckIncludeFileCXX.
+  check_cxx_source_compiles([=[
+#include <cstddef>
+#include <type_traits>
+#include <im2d.h>
+using import_fd_sig = rga_buffer_handle_t (*)(int, int);
+using import_va_sig = rga_buffer_handle_t (*)(void *, int);
+using wrap_handle_sig = rga_buffer_t (*)(rga_buffer_handle_t, int, int, int);
+static_assert(std::is_same<
+              decltype(static_cast<import_fd_sig>(&importbuffer_fd)),
+              import_fd_sig>::value,
+              "importbuffer_fd(fd,size) API missing");
+static_assert(std::is_same<
+              decltype(static_cast<import_va_sig>(&importbuffer_virtualaddr)),
+              import_va_sig>::value,
+              "importbuffer_virtualaddr(ptr,size) API missing");
+static_assert(std::is_same<
+              decltype(static_cast<wrap_handle_sig>(&wrapbuffer_handle)),
+              wrap_handle_sig>::value,
+              "wrapbuffer_handle API missing");
+int main() { return 0; }
+]=] RKMEDIA_RGA_HAS_IM2D_HANDLE_API)
+  set(CMAKE_REQUIRED_INCLUDES "${_rkmedia_saved_required_includes}")
+  if(RKMEDIA_RGA_HAS_IM2D_HANDLE_API)
+    add_definitions(-DRKMEDIA_RGA_HAS_IM2D=1)
+  endif()
+endif()
+
+option(RKMPP "compile: rkmpp wrapper" ${RKMEDIA_FULL_BUILD})
+option(RKMPP_ENCODER_OSD "compile: rkmpp encoder osd wrapper" ${RKMEDIA_FULL_BUILD})
 if(RKMPP)
   pkg_check_modules(ROCKCHIP_MPP REQUIRED rockchip_mpp)
   include_directories(rkmpp)
-  include_directories(${ROCKCHIP_MPP_INCLUDE_DIRS}/rockchip/)
+
+  set(RKMEDIA_MPP_INCLUDE_DIRS)
+  foreach(_rkmedia_mpp_inc ${ROCKCHIP_MPP_INCLUDE_DIRS})
+    if(EXISTS "${_rkmedia_mpp_inc}/rockchip/rk_mpi.h")
+      list(APPEND RKMEDIA_MPP_INCLUDE_DIRS "${_rkmedia_mpp_inc}/rockchip")
+    else()
+      list(APPEND RKMEDIA_MPP_INCLUDE_DIRS "${_rkmedia_mpp_inc}")
+    endif()
+  endforeach()
+  include_directories(${RKMEDIA_MPP_INCLUDE_DIRS})
+
+  # KEY_MV_LIST was a private legacy smart-RC metadata key and is absent from
+  # current MPP 1.3.x headers. Detect it at configure time; do not substitute
+  # KEY_MOTION_INFO because that key has different output-side semantics.
+  include(CheckCXXSourceCompiles)
+  set(_rkmedia_saved_required_includes "${CMAKE_REQUIRED_INCLUDES}")
+  set(CMAKE_REQUIRED_INCLUDES ${RKMEDIA_MPP_INCLUDE_DIRS})
+  check_cxx_source_compiles(
+    "#include <rk_mpi.h>
+int main() { MppMetaKey k = KEY_MV_LIST; (void)k; return 0; }"
+    RKMEDIA_MPP_HAS_KEY_MV_LIST)
+  set(CMAKE_REQUIRED_INCLUDES "${_rkmedia_saved_required_includes}")
+  if(RKMEDIA_MPP_HAS_KEY_MV_LIST)
+    add_definitions(-DRKMEDIA_MPP_HAS_KEY_MV_LIST=1)
+  else()
+    message(STATUS
+      "rockchip_mpp does not expose legacy KEY_MV_LIST; RKMedia keeps "
+      "encoding support without the obsolete smart-RC MV-list hint.")
+  endif()
+
   set(EASY_MEDIA_DEPENDENT_LIBS
     ${EASY_MEDIA_DEPENDENT_LIBS} ${ROCKCHIP_MPP_LIBRARIES})
 
@@ -34,14 +107,14 @@ if(RKMPP)
 
   add_subdirectory(rkmpp)
 
-  option(UVC "compile: uvc" OFF)
+  option(UVC "compile: uvc" ${RKMEDIA_FULL_BUILD})
   if(UVC)
      add_subdirectory(uvc)
   endif()
 
 endif()
 
-option(OGG "compile: ogg" OFF)
+option(OGG "compile: ogg" ${RKMEDIA_FULL_BUILD})
 if(OGG)
   add_subdirectory(ogg)
 endif()
@@ -50,7 +123,7 @@ if(FFMPEG)
 add_subdirectory(ffmpeg)
 endif()
 
-option(LIVE555 "compile: live555" OFF)
+option(LIVE555 "compile: live555" ${RKMEDIA_FULL_BUILD})
 if(LIVE555)
   if(LIVE555_SERVER)
     if(LIVE555_SERVER_H264)
@@ -60,7 +133,7 @@ if(LIVE555)
       add_definitions(-DLIVE555_SERVER_H265)
     endif()
   endif()
-  find_package(LiveMedia)
+  find_package(LiveMedia REQUIRED)
   include_directories(${LIVEMEDIA_INCLUDE_DIRS})
   add_subdirectory(live555)
 endif()
@@ -84,6 +157,12 @@ if(FILTER)
   add_subdirectory(guard)
   add_subdirectory(filter)
   add_subdirectory(rknn)
+  if(EASY_MEDIA_RKNN_INCLUDE_DIRS)
+    include_directories(${EASY_MEDIA_RKNN_INCLUDE_DIRS})
+  endif()
+  if(EASY_MEDIA_RKNN_COMPILE_DEFINITIONS)
+    add_definitions(${EASY_MEDIA_RKNN_COMPILE_DEFINITIONS})
+  endif()
 endif()
 
   add_subdirectory(c_api)
@@ -110,7 +189,7 @@ endif()
 set(LIBRARY_VERSION 1.0.1)
 set(LIBRARY_NAME easymedia)
 
-add_library(${LIBRARY_NAME} SHARED ${EASY_MEDIA_SOURCE_FILES})
+add_library(${LIBRARY_NAME} ${EASY_MEDIA_SOURCE_FILES})
 file(GLOB EASY_MEDIA_RELEASE_HEADERS ${CMAKE_SOURCE_DIR}/include/${LIBRARY_NAME}/*.h
                                      ${CMAKE_SOURCE_DIR}/include/rkmedia/*.h)
 set_target_properties(${LIBRARY_NAME}
@@ -120,7 +199,7 @@ set_target_properties(${LIBRARY_NAME} PROPERTIES SOVERSION 1)
 
 if(COMPILES_MINIMEDIA)
   set(MINI_LIBRARY_NAME minimedia)
-  add_library(${MINI_LIBRARY_NAME} SHARED ${MINI_MEDIA_SOURCE_FILES})
+  add_library(${MINI_LIBRARY_NAME} ${MINI_MEDIA_SOURCE_FILES})
   file(GLOB MINI_MEDIA_RELEASE_HEADERS ${CMAKE_SOURCE_DIR}/include/rkmedia/*.h)
   set_target_properties(${MINI_LIBRARY_NAME}
                       PROPERTIES PUBLIC_HEADER "${MINI_MEDIA_RELEASE_HEADERS}")
@@ -158,15 +237,24 @@ endif()
 # cmake-format: on
 
 install(TARGETS ${LIBRARY_NAME}
+        ARCHIVE DESTINATION "lib"
         LIBRARY DESTINATION "lib"
         PUBLIC_HEADER DESTINATION "include/easymedia")
 
+if(BUILD_SHARED_LIBS)
+  set(RKMEDIA_PC_EASYMEDIA_LIBS "-leasymedia")
+elseif(UNIX)
+  set(RKMEDIA_PC_EASYMEDIA_LIBS "-Wl,--whole-archive -leasymedia -Wl,--no-whole-archive")
+else()
+  set(RKMEDIA_PC_EASYMEDIA_LIBS "-leasymedia")
+endif()
 configure_file("libeasymedia.pc.cmake" "libeasymedia.pc" @ONLY)
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/libeasymedia.pc"
         DESTINATION "lib/pkgconfig/")
 
 if(COMPILES_MINIMEDIA)
   install(TARGETS ${MINI_LIBRARY_NAME}
+          ARCHIVE DESTINATION "lib"
           LIBRARY DESTINATION "lib")
   configure_file("libminimedia.pc.cmake" "libminimedia.pc" @ONLY)
   install(FILES "${CMAKE_CURRENT_BINARY_DIR}/libminimedia.pc"

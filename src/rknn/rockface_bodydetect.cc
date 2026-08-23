@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 #include <algorithm>
+#include <inttypes.h>
 #include <rockface/rockface.h>
 
 #include "buffer.h"
@@ -186,7 +187,8 @@ int BodyDetect::Process(std::shared_ptr<MediaBuffer> input,
     RKMEDIA_LOGI("rockface_person_detect failed, ret = %d\n", ret);
     return -1;
   }
-  RKMEDIA_LOGD("rockface_person_detect cost time %lldus\n", cost_time.Get());
+  RKMEDIA_LOGD("rockface_person_detect cost time %" PRId64 "us\n",
+               cost_time.Get());
 
   RknnResult nn_result;
   memset(&nn_result, 0, sizeof(RknnResult));

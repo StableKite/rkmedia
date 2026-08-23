@@ -93,7 +93,7 @@ AudioDecoderFlow::AudioDecoderFlow(const char *param) {
     return;
   }
 
-  MediaConfig mc;
+  MediaConfig mc = {};
   std::string value = "";
   AudioConfig &aud_cfg = mc.aud_cfg;
   ParseSampleInfoFromMap(dec_params, aud_cfg.sample_info);

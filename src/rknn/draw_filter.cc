@@ -119,14 +119,14 @@ void DrawFilter::DoHwDrawRect(OsdRegionData *region_data, int enable) {
     memcpy(rdata->buffer, region_data->buffer, buffer_size);
     auto pbuff = std::make_shared<ParameterBuffer>(0);
     pbuff->SetPtr(rdata, sizeof(OsdRegionData) + buffer_size);
-    flow->Control(VideoEncoder::kOSDDataChange, pbuff);
+    flow->Control(VideoEncoder::kOSDDataChange, &pbuff);
   } else {
     region_data->enable = enable;
     OsdRegionData *rdata = (OsdRegionData *)malloc(sizeof(OsdRegionData));
     memcpy((void *)rdata, (void *)region_data, sizeof(OsdRegionData));
     auto pbuff = std::make_shared<ParameterBuffer>(0);
     pbuff->SetPtr(rdata, sizeof(OsdRegionData));
-    flow->Control(VideoEncoder::kOSDDataChange, pbuff);
+    flow->Control(VideoEncoder::kOSDDataChange, &pbuff);
   }
 }
 

@@ -5,6 +5,7 @@
 #include "mpp_encoder.h"
 
 #include <assert.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <time.h>
 #include <unistd.h>
@@ -12,8 +13,7 @@
 #include <memory>
 
 #ifdef RGA_OSD_ENABLE
-#include <rga/im2d.h>
-#include <rga/rga.h>
+#include "rga_c_api.h"
 #endif // RGA_OSD_ENABLE
 
 #include "buffer.h"
@@ -25,6 +25,24 @@
 #define MOD_TAG RK_ID_VENC
 
 namespace easymedia {
+
+#ifndef NDEBUG
+static bool WriteDebugFileFully(int fd, const void *buffer, size_t size) {
+  const uint8_t *ptr = static_cast<const uint8_t *>(buffer);
+  while (size > 0) {
+    const ssize_t written = write(fd, ptr, size);
+    if (written > 0) {
+      ptr += static_cast<size_t>(written);
+      size -= static_cast<size_t>(written);
+      continue;
+    }
+    if (written < 0 && errno == EINTR)
+      continue;
+    return false;
+  }
+  return true;
+}
+#endif
 
 MPPEncoder::MPPEncoder()
     : coding_type(MPP_VIDEO_CodingAutoDetect), output_mb_flags(0),
@@ -182,7 +200,16 @@ int MPPEncoder::PrepareMppFrame(const std::shared_ptr<MediaBuffer> &input,
     mdinfo = std::static_pointer_cast<MediaBuffer>(related_vec[0]);
     RKMEDIA_LOGD("MPP Encoder: set mdinfo(%p, %zuBytes) to frame\n",
                  mdinfo->GetPtr(), mdinfo->GetValidSize());
+#ifdef RKMEDIA_MPP_HAS_KEY_MV_LIST
     mpp_meta_set_ptr(meta, KEY_MV_LIST, mdinfo->GetPtr());
+#else
+    static bool warned_missing_mv_list = false;
+    if (!warned_missing_mv_list) {
+      RKMEDIA_LOGW("MPP Encoder: this MPP SDK does not expose legacy "
+                   "KEY_MV_LIST; skipping smart-RC MV-list metadata hint\n");
+      warned_missing_mv_list = true;
+    }
+#endif
   }
 
   if (roi_cfg.number && roi_cfg.regions) {
@@ -467,13 +494,32 @@ int MPPEncoder::Process(const std::shared_ptr<MediaBuffer> &input,
   }
 
   if (output->IsValid()) {
-    if (!import_packet) {
-      // !!time-consuming operation
-      void *ptr = output->GetPtr();
-      assert(ptr);
-      RKMEDIA_LOGD("extra time-consuming memcpy to cpu!\n");
-      memcpy(ptr, mpp_packet_get_data(packet), packet_len);
-      // sync to cpu?
+    // mpp_packet_get_length() describes the valid payload starting at the
+    // packet's current position, not necessarily at the beginning of the
+    // backing MppBuffer.  Modern MPP may leave headroom in a caller-supplied
+    // packet buffer.  Treating buffer base as byte zero produced non-empty but
+    // invalid H.264/H.265/JPEG files (JPEG started with 00 00 instead of SOI).
+    void *dst_ptr = output->GetPtr();
+    void *packet_pos = mpp_packet_get_pos(packet);
+    if (!packet_pos)
+      packet_pos = mpp_packet_get_data(packet);
+    if (!dst_ptr || !packet_pos || packet_len > output->GetSize()) {
+      RKMEDIA_LOGE("MPP Encoder: invalid packet payload dst=%p pos=%p "
+                   "len=%zu capacity=%zu\n",
+                   dst_ptr, packet_pos, packet_len, output->GetSize());
+      ret = -EFAULT;
+      goto ENCODE_OUT;
+    }
+    if (packet_pos != dst_ptr) {
+      if (!import_packet)
+        RKMEDIA_LOGD("extra time-consuming packet copy to cpu!\n");
+      else
+        RKMEDIA_LOGD("MPP Encoder: compact packet headroom before output\n");
+      // packet_pos may point inside the imported DMA-BUF. Synchronize the CPU
+      // access and use memmove because source and destination can overlap.
+      output->BeginCPUAccess(false);
+      memmove(dst_ptr, packet_pos, packet_len);
+      output->EndCPUAccess(false);
     }
   } else {
     MPPPacketContext *ctx = new MPPPacketContext(mpp_ctx, packet);
@@ -483,8 +529,13 @@ int MPPEncoder::Process(const std::shared_ptr<MediaBuffer> &input,
       goto ENCODE_OUT;
     }
     output->SetFD(mpp_buffer_get_fd(mpp_packet_get_buffer(packet)));
-    output->SetPtr(mpp_packet_get_data(packet));
-    output->SetSize(mpp_packet_get_size(packet));
+    void *packet_pos = mpp_packet_get_pos(packet);
+    if (!packet_pos)
+      packet_pos = mpp_packet_get_data(packet);
+    output->SetPtr(packet_pos);
+    // GetPtr() now addresses the first valid byte, so expose only the payload
+    // extent from that pointer instead of the backing-buffer capacity.
+    output->SetSize(packet_len);
     output->SetUserData(ctx, __free_mpppacketcontext);
     packet = nullptr;
   }
@@ -655,7 +706,7 @@ static void SaveOsdImg(MppEncOSDData *_data, int index) {
   char _path[64] = {0};
   sprintf(_path, "/tmp/osd_img%d", index);
   RKMEDIA_LOGD("MPP Encoder: save osd img to %s\n", _path);
-  int fd = open(_path, O_WRONLY | O_CREAT);
+  int fd = open(_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
   if (fd <= 0)
     return;
 
@@ -663,8 +714,9 @@ static void SaveOsdImg(MppEncOSDData *_data, int index) {
   size *= _data->region[index].num_mb_y * 16;
   uint8_t *ptr = (uint8_t *)mpp_buffer_get_ptr(_data->buf);
   ptr += _data->region[index].buf_offset;
-  if (ptr && size)
-    write(fd, ptr, size);
+  if (ptr && size && !WriteDebugFileFully(fd, ptr, static_cast<size_t>(size)))
+    RKMEDIA_LOGE("MPP Encoder: failed to save OSD debug image %s: %s\n",
+                 _path, strerror(errno));
   close(fd);
 }
 #endif // NDEBUG
@@ -992,14 +1044,15 @@ static void OsdExSaveImg(RgaOsdData *osdRgn, int index) {
   char _path[64] = {0};
   sprintf(_path, "/tmp/osd_img%d", index);
   RKMEDIA_LOGD("MPP Encoder: save osd img to %s\n", _path);
-  int fd = open(_path, O_WRONLY | O_CREAT);
+  int fd = open(_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
   if (fd <= 0)
     return;
 
   int size = osdRgn->data->GetValidSize();
   uint8_t *ptr = (uint8_t *)osdRgn->data->GetPtr();
-  if (ptr && size)
-    write(fd, ptr, size);
+  if (ptr && size && !WriteDebugFileFully(fd, ptr, static_cast<size_t>(size)))
+    RKMEDIA_LOGE("MPP Encoder: failed to save OSD EX debug image %s: %s\n",
+                 _path, strerror(errno));
   close(fd);
 }
 #endif // #ifndef NDEBUG

@@ -72,7 +72,7 @@ private:
   bool support_async;
   Model thread_model;
   PixelFormat input_pix_fmt; // a hack for rga copy yuyv, by set fake rgb565
-  ImageInfo out_img_info;
+  ImageInfo out_img_info = {};
   std::shared_ptr<BufferPool> buffer_pool;
 
   friend bool do_filters(Flow *f, MediaBufferVector &input_vector);

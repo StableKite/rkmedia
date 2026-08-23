@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 #include "rockface/rockface.h"
+#include <inttypes.h>
 #include "buffer.h"
 #include "filter.h"
 #include "lock.h"
@@ -136,7 +137,8 @@ bool RockFaceDetect::FaceDetect(std::shared_ptr<easymedia::ImageBuffer> image,
       return false;
     *face_array = det_array;
   }
-  RKMEDIA_LOGD("rockface_detect cost time %lldus\n", cost_time.GetAndReset());
+  RKMEDIA_LOGD("rockface_detect cost time %" PRId64 "us\n",
+               cost_time.GetAndReset());
 
   static int first_face_log = false;
   if (!first_face_log) {
@@ -150,7 +152,7 @@ bool RockFaceDetect::FaceDetect(std::shared_ptr<easymedia::ImageBuffer> image,
   if (!CheckFaceReturn("rockface_autotrack", ret))
     return false;
   *face_array = track_array;
-  RKMEDIA_LOGD("rockface_autotrack cost time %lldus\n",
+  RKMEDIA_LOGD("rockface_autotrack cost time %" PRId64 "us\n",
                cost_time.GetAndReset());
 
   frame_idx++;

@@ -23,7 +23,8 @@ public:
     assert(!started);
   }
   static const char *GetStreamName() { return "v4l2_output_stream"; }
-  virtual bool Write(std::shared_ptr<MediaBuffer>) override;
+  using V4L2Stream::Write;
+  bool Write(std::shared_ptr<MediaBuffer>) override;
   virtual int Open() final;
   virtual int Close() final;
 

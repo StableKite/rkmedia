@@ -37,6 +37,7 @@
       if (!identifier)                                                         \
         return nullptr;                                                        \
                                                                                \
+      auto &factories = Factories();                                             \
       auto it = factories.find(identifier);                                    \
       if (it != factories.end()) {                                             \
         const PRODUCT##Factory *f = it->second;                                \
@@ -60,15 +61,19 @@
     PRODUCT##Reflector(const PRODUCT##Reflector &) = delete;                   \
     PRODUCT##Reflector &operator=(const PRODUCT##Reflector &) = delete;        \
                                                                                \
-    static std::map<std::string, const PRODUCT##Factory *> factories;          \
+    static std::map<std::string, const PRODUCT##Factory *> &Factories();       \
   };
 
 // macro of define reflector
 #define DEFINE_REFLECTOR(PRODUCT)                                              \
-  std::map<std::string, const PRODUCT##Factory *>                              \
-      PRODUCT##Reflector::factories;                                           \
+  std::map<std::string, const PRODUCT##Factory *> &                            \
+  PRODUCT##Reflector::Factories() {                                            \
+    static std::map<std::string, const PRODUCT##Factory *> factories;          \
+    return factories;                                                          \
+  }                                                                            \
   const char *PRODUCT##Reflector::FindFirstMatchIdentifier(                    \
       const char *rules) {                                                     \
+    auto &factories = Factories();                                             \
     for (auto &it : factories) {                                               \
       const PRODUCT##Factory *f = it.second;                                   \
       if (f->AcceptRules(rules))                                               \
@@ -78,6 +83,7 @@
   }                                                                            \
   bool PRODUCT##Reflector::IsMatch(const char *identifier,                     \
                                    const char *rules) {                        \
+    auto &factories = Factories();                                             \
     auto it = factories.find(identifier);                                      \
     if (it == factories.end()) {                                               \
       printf("%s is not Integrated\n", identifier);                            \
@@ -87,6 +93,7 @@
   }                                                                            \
   void PRODUCT##Reflector::RegisterFactory(std::string identifier,             \
                                            const PRODUCT##Factory *factory) {  \
+    auto &factories = Factories();                                             \
     auto it = factories.find(identifier);                                      \
     if (it == factories.end())                                                 \
       factories[identifier] = factory;                                         \
@@ -94,6 +101,7 @@
       printf("repeated identifier : %s\n", identifier.c_str());                \
   }                                                                            \
   void PRODUCT##Reflector::DumpFactories() {                                   \
+    auto &factories = Factories();                                             \
     printf("\n%s:\n", #PRODUCT);                                               \
     for (auto &it : factories) {                                               \
       printf(" %s", it.first.c_str());                                         \
@@ -173,24 +181,25 @@ public:                                                                        \
   static void RegisterFactory(const PRODUCT##Factory *factory);                \
                                                                                \
 private:                                                                       \
-  static std::list<const PRODUCT##Factory *> compatiable_factories;
+  static std::list<const PRODUCT##Factory *> &CompatibleFactories();
 
 #define DEFINE_PART_FINAL_EXPOSE_PRODUCT(FINAL_EXPOSE_PRODUCT, PRODUCT)        \
-  std::list<const PRODUCT##Factory *>                                          \
-      FINAL_EXPOSE_PRODUCT::compatiable_factories;                             \
+  std::list<const PRODUCT##Factory *> &                                        \
+  FINAL_EXPOSE_PRODUCT::CompatibleFactories() {                                \
+    static std::list<const PRODUCT##Factory *> factories;                      \
+    return factories;                                                          \
+  }                                                                            \
   bool FINAL_EXPOSE_PRODUCT::Compatible(const PRODUCT##Factory *factory) {     \
-    auto it = std::find(compatiable_factories.begin(),                         \
-                        compatiable_factories.end(), factory);                 \
-    if (it != compatiable_factories.end())                                     \
-      return true;                                                             \
-    return false;                                                              \
+    auto &factories = CompatibleFactories();                                   \
+    auto it = std::find(factories.begin(), factories.end(), factory);          \
+    return it != factories.end();                                              \
   }                                                                            \
   void FINAL_EXPOSE_PRODUCT::RegisterFactory(                                  \
       const PRODUCT##Factory *factory) {                                       \
-    auto it = std::find(compatiable_factories.begin(),                         \
-                        compatiable_factories.end(), factory);                 \
-    if (it == compatiable_factories.end())                                     \
-      compatiable_factories.push_back(factory);                                \
+    auto &factories = CompatibleFactories();                                   \
+    auto it = std::find(factories.begin(), factories.end(), factory);          \
+    if (it == factories.end())                                                 \
+      factories.push_back(factory);                                            \
   }
 
 // macro of define child factory

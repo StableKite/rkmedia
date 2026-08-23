@@ -9,7 +9,7 @@
 set(EASY_MEDIA_LIVE555_SOURCE_FILES)
 set(EASY_MEDIA_LIVE555_LIBS)
 
-option(LIVE555_SERVER "compile: live555 server" OFF)
+option(LIVE555_SERVER "compile: live555 server" ${RKMEDIA_FULL_BUILD})
 if(LIVE555_SERVER)
   add_subdirectory(server)
 endif()

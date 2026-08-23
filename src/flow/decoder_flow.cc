@@ -29,15 +29,13 @@ private:
   bool support_async;
   Model thread_model;
   std::vector<std::shared_ptr<MediaBuffer>> out_buffers;
-  size_t out_index;
-
   bool is_single_frame_out;
 
   friend bool do_decode(Flow *f, MediaBufferVector &input_vector);
 };
 
 VideoDecoderFlow::VideoDecoderFlow(const char *param)
-    : support_async(true), thread_model(Model::NONE), out_index(0) {
+    : support_async(true), thread_model(Model::NONE) {
   std::list<std::string> separate_list;
   std::map<std::string, std::string> params;
   if (!ParseWrapFlowParams(param, params, separate_list)) {

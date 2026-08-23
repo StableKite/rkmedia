@@ -10,6 +10,7 @@
 #endif
 
 #include <assert.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -22,6 +23,23 @@
 #include "key_string.h"
 
 static char optstr[] = "?i:o:w:h:f:";
+
+static bool write_all(int fd, const void *buffer, size_t size) {
+  const unsigned char *ptr = static_cast<const unsigned char *>(buffer);
+  while (size > 0) {
+    const ssize_t written = write(fd, ptr, size);
+    if (written > 0) {
+      ptr += static_cast<size_t>(written);
+      size -= static_cast<size_t>(written);
+      continue;
+    }
+    if (written < 0 && errno == EINTR)
+      continue;
+    return false;
+  }
+  return true;
+}
+
 
 static int read_yuv_image(void *buf, int fd, ImageInfo &info) {
   int ret = 0;
@@ -153,8 +171,8 @@ int main(int argc, char **argv) {
       cut[0] = 0;
       input_format = optarg;
       output_format = cut + 1;
-      if (output_format == "jpg" || output_format == "mjpg" ||
-          output_format == "mjpeg")
+      if (output_format == "jpg" || output_format == "jpeg" ||
+          output_format == "mjpg" || output_format == "mjpeg")
         output_format = IMAGE_JPEG;
       else if (output_format == "h264")
         output_format = VIDEO_H264;
@@ -213,9 +231,10 @@ int main(int argc, char **argv) {
   }
 
   ImageInfo info = {fmt, w, h, UPALIGNTO16(w), UPALIGNTO16(h)};
-  MediaConfig enc_config;
+  MediaConfig enc_config = {};
 
   if (output_format == VIDEO_H264 || output_format == VIDEO_H265) {
+    enc_config.type = Type::Video;
     VideoConfig &vid_cfg = enc_config.vid_cfg;
     ImageConfig &img_cfg = vid_cfg.image_cfg;
     img_cfg.image_info = info;
@@ -229,6 +248,9 @@ int main(int argc, char **argv) {
       vid_cfg.bit_rate *= 1000000;
     }
     vid_cfg.frame_rate = 30;
+    vid_cfg.frame_rate_den = 1;
+    vid_cfg.frame_in_rate = vid_cfg.frame_rate;
+    vid_cfg.frame_in_rate_den = vid_cfg.frame_rate_den;
     vid_cfg.level = 52;
     vid_cfg.gop_size = vid_cfg.frame_rate;
     vid_cfg.profile = 100;
@@ -236,6 +258,7 @@ int main(int argc, char **argv) {
     vid_cfg.rc_quality = KEY_HIGHEST;
     vid_cfg.rc_mode = KEY_CBR;
   } else if (output_format == IMAGE_JPEG) {
+    enc_config.type = Type::Image;
     ImageConfig &img_cfg = enc_config.img_cfg;
     img_cfg.image_info = info;
     img_cfg.qfactor = 50;
@@ -253,10 +276,8 @@ int main(int argc, char **argv) {
           (int)extra_data_size);
   if (extra_data && extra_data_size > 0) {
     // if there is extra data, write it first
-    ssize_t count = write(output_file_fd, extra_data, extra_data_size);
-    if (count < 0) {
+    if (!write_all(output_file_fd, extra_data, extra_data_size))
       RKMEDIA_LOGI("write extra data failed\n");
-    }
   }
 
   size_t len = CalPixFmtSize(fmt, info.vir_width, info.vir_height);
@@ -271,7 +292,18 @@ int main(int argc, char **argv) {
   assert(dst_buffer && dst_buffer->GetSize() >= len);
 
   int index = 0;
-  while (read_yuv_image(src_buffer->GetPtr(), input_file_fd, info) >= 0) {
+  for (;;) {
+    // MEM_HARD_WARE is a DMA-BUF.  CPU writes to the input and CPU reads from
+    // the encoded output must be bracketed with DMA_BUF_IOCTL_SYNC; otherwise
+    // a non-coherent RK3588 mapping can leave MPP seeing stale input or the
+    // test writing stale zero-filled output to disk.
+    src_buffer->BeginCPUAccess(false);
+    const int read_ret =
+        read_yuv_image(src_buffer->GetPtr(), input_file_fd, info);
+    src_buffer->EndCPUAccess(false);
+    if (read_ret < 0)
+      break;
+
     src_buffer->SetValidSize(len);
     dst_buffer->SetValidSize(dst_buffer->GetSize());
     index++;
@@ -279,16 +311,18 @@ int main(int argc, char **argv) {
       fprintf(stderr, "frame %d encode failed\n", index);
       continue;
     }
-    size_t out_len = dst_buffer->GetValidSize();
+    const size_t out_len = dst_buffer->GetValidSize();
     fprintf(stderr, "frame %d encoded, type %s, out %d bytes\n", index,
             dst_buffer->GetUserFlag() & easymedia::MediaBuffer::kIntra
                 ? "I frame"
                 : "P frame",
             (int)out_len);
-    ssize_t count = write(output_file_fd, dst_buffer->GetPtr(), out_len);
-    if (count < 0) {
-      RKMEDIA_LOGI("write dst buffer, failed\n");
-    }
+    dst_buffer->BeginCPUAccess(true);
+    const bool write_ok =
+        write_all(output_file_fd, dst_buffer->GetPtr(), out_len);
+    dst_buffer->EndCPUAccess(true);
+    if (!write_ok)
+      RKMEDIA_LOGI("write dst buffer failed\n");
   }
 
   close(input_file_fd);

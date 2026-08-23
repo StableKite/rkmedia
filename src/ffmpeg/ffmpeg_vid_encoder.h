@@ -8,6 +8,7 @@
 #include "encoder.h"
 extern "C" {
 #define __STDC_CONSTANT_MACROS
+#include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
 }
 
@@ -33,7 +34,7 @@ protected:
 
 private:
   enum AVCodecID CodecId_;
-  AVCodec *Codec_;
+  const AVCodec *Codec_;
   AVCodecContext *Context_;
   AVFrame *frame;
   AVPacket *pkt;

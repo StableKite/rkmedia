@@ -6,7 +6,7 @@
 
 #vi : set noexpandtab syntax = cmake:
 
-option(ANR "compile: ANR filter" OFF)
+option(ANR "compile: ANR filter" ${RKMEDIA_FULL_BUILD})
 
 if (ANR)
   set(EASY_MEDIA_FILTER_SOURCE_FILES
@@ -16,7 +16,7 @@ if (ANR)
       RKAP_Common)
 endif()
 
-option(AEC "compile: AEC filter" OFF)
+option(AEC "compile: AEC filter" ${RKMEDIA_FULL_BUILD})
 
 if (AEC)
   set(EASY_MEDIA_FILTER_SOURCE_FILES

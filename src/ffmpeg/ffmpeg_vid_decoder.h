@@ -25,7 +25,7 @@ private:
   bool support_sync;
   bool support_async;
   AVPacket *pkt;
-  AVCodec *codec;
+  const AVCodec *codec;
   AVCodecContext *ffmpeg_context;
   AVCodecParserContext *parser;
 };

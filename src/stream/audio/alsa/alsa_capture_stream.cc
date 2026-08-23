@@ -41,8 +41,8 @@ private:
   size_t Readn(void *ptr, size_t size, size_t nmemb);
 
 private:
-  SampleInfo alsa_sample_info;   // for capture
-  SampleInfo output_sample_info; // for output
+  SampleInfo alsa_sample_info = {};   // for capture
+  SampleInfo output_sample_info = {}; // for output
   std::string device;
   snd_pcm_t *alsa_handle;
   size_t frame_size;

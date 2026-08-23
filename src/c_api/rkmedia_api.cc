@@ -6,6 +6,7 @@
 #include <condition_variable>
 #include <fcntl.h>
 #include <mutex>
+#include <sched.h>
 #include <sstream>
 #include <string>
 #include <unistd.h>
@@ -25,8 +26,9 @@
 #include "rkmedia_buffer.h"
 #include "rkmedia_buffer_impl.h"
 #include "rkmedia_utils.h"
-#include <rga/im2d.h>
-#include <rga/rga.h>
+#ifdef RKMEDIA_RKRGA_ENABLED
+#include "rga_c_api.h"
+#endif
 
 using namespace easymedia;
 
@@ -205,6 +207,7 @@ static unsigned char g_sys_init;
 extern std::list<HANDLE_MB *> g_handle_mb;
 extern std::mutex g_handle_mb_mutex;
 
+#ifdef RKMEDIA_RKRGA_ENABLED
 static int get_rga_format(PixelFormat f) {
   static std::map<PixelFormat, int> rga_format_map = {
       {PIX_FMT_YUV420P, RK_FORMAT_YCbCr_420_P},
@@ -226,6 +229,7 @@ static int get_rga_format(PixelFormat f) {
     return it->second;
   return -1;
 }
+#endif
 
 static inline void RkmediaPushPipFd(int fd) {
   int i = 0;
@@ -268,7 +272,7 @@ static int RkmediaChnPushBuffer(RkmediaChannel *ptrChn, MEDIA_BUFFER buffer) {
 
   ptrChn->buffer_list_cond.notify_all();
   ptrChn->buffer_list_mtx.unlock();
-  pthread_yield();
+  sched_yield();
 
   return 0;
 }
@@ -1886,7 +1890,9 @@ RK_S32 RK_MPI_VI_EnableChn(VI_PIPE ViPipe, VI_CHN ViChn) {
   FILE *DbgFile = fopen(VI_DEBUG_PATH, "r");
   if (DbgFile) {
     RK_CHAR chrValue = 0;
-    fread(&chrValue, 1, 1, DbgFile);
+    if (fread(&chrValue, 1, 1, DbgFile) != 1) {
+      chrValue = 0;
+    }
     if ((chrValue == 'y') || (chrValue == 'Y')) {
       RKMEDIA_LOGI("VI[%d:%d] enable debug mode(with ispp reg info)\n", ViPipe,
                    ViChn);
@@ -2195,7 +2201,7 @@ RK_S32 RK_MPI_VI_SetUserPic(VI_CHN ViChn, VI_USERPIC_ATTR_S *pstUsrPicAttr) {
   if ((ViChn < 0) || (ViChn > VI_MAX_CHN_NUM))
     return -RK_ERR_VI_INVALID_CHNID;
 
-  if (!pstUsrPicAttr)
+  if (!pstUsrPicAttr || !pstUsrPicAttr->pvPicPtr)
     return -RK_ERR_VI_ILLEGAL_PARAM;
 
   g_vi_mtx.lock();
@@ -2217,24 +2223,55 @@ RK_S32 RK_MPI_VI_SetUserPic(VI_CHN ViChn, VI_USERPIC_ATTR_S *pstUsrPicAttr) {
   RK_U32 u32PicSize =
       CalPixFmtSize(trg_pixfmt, g_vi_chns[ViChn].vi_attr.attr.u32Width,
                     g_vi_chns[ViChn].vi_attr.attr.u32Height);
+  if (src_pixfmt == PIX_FMT_NONE || trg_pixfmt == PIX_FMT_NONE ||
+      u32PicSize == 0) {
+    g_vi_mtx.unlock();
+    return -RK_ERR_VI_ILLEGAL_PARAM;
+  }
 
-  // rga zoom: ToDo...
+  // Resize/convert through RGA when available. A core build without RGA still
+  // supports an already matching user picture and rejects conversion clearly.
   RK_VOID *pvPicPtr = malloc(u32PicSize);
   if (pvPicPtr == NULL) {
     g_vi_mtx.unlock();
     return -RK_ERR_SYS_NOMEM;
   }
-  rga_buffer_t src_info, dst_info;
-  memset(&src_info, 0, sizeof(rga_buffer_t));
-  memset(&dst_info, 0, sizeof(rga_buffer_t));
-  src_info = wrapbuffer_virtualaddr(
+#ifdef RKMEDIA_RKRGA_ENABLED
+  const int src_rga_format = get_rga_format(src_pixfmt);
+  const int dst_rga_format = get_rga_format(trg_pixfmt);
+  if (src_rga_format < 0 || dst_rga_format < 0) {
+    free(pvPicPtr);
+    g_vi_mtx.unlock();
+    return -RK_ERR_SYS_NOT_SUPPORT;
+  }
+
+  rga_buffer_t src_info = wrapbuffer_virtualaddr(
       pstUsrPicAttr->pvPicPtr, pstUsrPicAttr->u32Width,
-      pstUsrPicAttr->u32Height, get_rga_format(src_pixfmt));
-  dst_info = wrapbuffer_virtualaddr(
+      pstUsrPicAttr->u32Height, src_rga_format);
+  rga_buffer_t dst_info = wrapbuffer_virtualaddr(
       pvPicPtr, g_vi_chns[ViChn].vi_attr.attr.u32Width,
-      g_vi_chns[ViChn].vi_attr.attr.u32Height, get_rga_format(trg_pixfmt));
-  imresize(src_info, dst_info);
-  UserPicArg rkmedia_user_pic_arg;
+      g_vi_chns[ViChn].vi_attr.attr.u32Height, dst_rga_format);
+  const IM_STATUS resize_status = imresize(src_info, dst_info);
+  if (resize_status != IM_STATUS_SUCCESS) {
+    RKMEDIA_LOGE("VI user picture RGA resize failed: status=%d (%s)\n",
+                 resize_status, imStrError(resize_status));
+    free(pvPicPtr);
+    g_vi_mtx.unlock();
+    return -RK_ERR_SYS_NOT_SUPPORT;
+  }
+#else
+  const RK_U32 target_width = g_vi_chns[ViChn].vi_attr.attr.u32Width;
+  const RK_U32 target_height = g_vi_chns[ViChn].vi_attr.attr.u32Height;
+  if (src_pixfmt != trg_pixfmt || pstUsrPicAttr->u32Width != target_width ||
+      pstUsrPicAttr->u32Height != target_height) {
+    free(pvPicPtr);
+    g_vi_mtx.unlock();
+    return -RK_ERR_SYS_NOT_SUPPORT;
+  }
+  memcpy(pvPicPtr, pstUsrPicAttr->pvPicPtr, u32PicSize);
+#endif
+
+  UserPicArg rkmedia_user_pic_arg = {};
   rkmedia_user_pic_arg.size = u32PicSize;
   rkmedia_user_pic_arg.data = pvPicPtr;
   int ret = g_vi_chns[ViChn].rkmedia_flow->Control(
@@ -3755,7 +3792,7 @@ RK_S32 RK_MPI_VENC_GetRcParam(VENC_CHN VeChn, VENC_RC_PARAM_S *pstRcParam) {
     return -RK_ERR_VENC_NOTREADY;
 
   g_venc_mtx.lock();
-  memcpy(&pstRcParam, &g_venc_chns[VeChn].venc_attr.stRcPara,
+  memcpy(pstRcParam, &g_venc_chns[VeChn].venc_attr.stRcPara,
          sizeof(VENC_RC_PARAM_S));
   g_venc_mtx.unlock();
 
@@ -4192,7 +4229,8 @@ RK_S32 RK_MPI_VENC_SetRoiAttr(VENC_CHN VeChn, const VENC_ROI_ATTR_S *pstRoiAttr,
     return -RK_ERR_VENC_INVALID_CHNID;
   if (g_venc_chns[VeChn].status < CHN_STATUS_OPEN)
     return -RK_ERR_VENC_NOTREADY;
-  if ((pstRoiAttr == nullptr && region_cnt > 0) || region_cnt > 8)
+  if (region_cnt < 0 || region_cnt > 8 ||
+      (pstRoiAttr == nullptr && region_cnt > 0))
     return -RK_ERR_VENC_ILLEGAL_PARAM;
   if (g_venc_chns[VeChn].venc_attr.attr.stVencAttr.enType !=
           RK_CODEC_TYPE_H264 &&
@@ -4204,7 +4242,7 @@ RK_S32 RK_MPI_VENC_SetRoiAttr(VENC_CHN VeChn, const VENC_ROI_ATTR_S *pstRoiAttr,
   int x_offset = 0;
   int y_offset = 0;
   int valid_rgn_cnt = 0;
-  EncROIRegion regions[region_cnt];
+  EncROIRegion regions[8] = {};
 
   if ((g_venc_chns[VeChn].venc_attr.attr.stVencAttr.enRotation ==
        VENC_ROTATION_90) ||
@@ -4218,7 +4256,6 @@ RK_S32 RK_MPI_VENC_SetRoiAttr(VENC_CHN VeChn, const VENC_ROI_ATTR_S *pstRoiAttr,
   }
 
   // cfg regions with args
-  memset(regions, 0, sizeof(EncROIRegion) * region_cnt);
   for (int i = 0; i < region_cnt; i++) {
     if (!pstRoiAttr[i].bEnable)
       continue;
@@ -5064,7 +5101,7 @@ RK_S32 RK_MPI_AI_EnableChn(AI_CHN AiChn) {
     return (g_ai_chns[AiChn].status > CHN_STATUS_READY) ? -RK_ERR_AI_EXIST
                                                         : -RK_ERR_AI_NOT_CONFIG;
   }
-  SampleInfo info;
+  SampleInfo info = {};
   info.channels = g_ai_chns[AiChn].ai_attr.attr.u32Channels;
   info.fmt = (SampleFormat)g_ai_chns[AiChn].ai_attr.attr.enSampleFormat;
   info.nb_samples = g_ai_chns[AiChn].ai_attr.attr.u32NbSamples;
@@ -5302,7 +5339,7 @@ RK_S32 RK_MPI_AO_EnableChn(AO_CHN AoChn) {
   }
 
   RKMEDIA_LOGI("%s: Enable AO[%d] Start...\n", __func__, AoChn);
-  SampleInfo info;
+  SampleInfo info = {};
   info.channels = g_ao_chns[AoChn].ao_attr.attr.u32Channels;
   info.fmt = (SampleFormat)g_ao_chns[AoChn].ao_attr.attr.enSampleFormat;
   info.nb_samples = g_ao_chns[AoChn].ao_attr.attr.u32NbSamples;
@@ -5547,7 +5584,7 @@ RK_S32 RK_MPI_AENC_CreateChn(AENC_CHN AencChn, const AENC_CHN_ATTR_S *pstAttr) {
   PARAM_STRING_APPEND(param, KEY_INPUTDATATYPE,
                       SampleFormatToString(sample_format));
 
-  MediaConfig enc_config;
+  MediaConfig enc_config = {};
   SampleInfo aud_info = {(SampleFormat)sample_format, channels, sample_rate,
                          nb_sample};
   auto &ac = enc_config.aud_cfg;
@@ -6228,19 +6265,19 @@ RK_S32 RK_MPI_ADEC_CreateChn(ADEC_CHN AdecChn, const ADEC_CHN_ATTR_S *pstAttr) {
   RK_U32 sample_rate = 0;
   CODEC_TYPE_E codec_type = g_adec_chns[AdecChn].adec_attr.attr.enCodecType;
   switch (codec_type) {
-  case CODEC_TYPE_AAC:
+  case RK_CODEC_TYPE_AAC:
     break;
-  case CODEC_TYPE_MP2:
+  case RK_CODEC_TYPE_MP2:
     break;
-  case CODEC_TYPE_G711A:
+  case RK_CODEC_TYPE_G711A:
     channels = g_adec_chns[AdecChn].adec_attr.attr.stAdecG711A.u32Channels;
     sample_rate = g_adec_chns[AdecChn].adec_attr.attr.stAdecG711A.u32SampleRate;
     break;
-  case CODEC_TYPE_G711U:
+  case RK_CODEC_TYPE_G711U:
     channels = g_adec_chns[AdecChn].adec_attr.attr.stAdecG711U.u32Channels;
     sample_rate = g_adec_chns[AdecChn].adec_attr.attr.stAdecG711U.u32SampleRate;
     break;
-  case CODEC_TYPE_G726:
+  case RK_CODEC_TYPE_G726:
     break;
   default:
     g_adec_mtx.unlock();
@@ -6393,7 +6430,7 @@ RK_S32 RK_MPI_VO_CreateChn(VO_CHN VoChn, const VO_CHN_ATTR_S *pstAttr) {
   }
 
   memcpy(&g_vo_chns[VoChn].vo_attr, pstAttr, sizeof(VO_CHN_ATTR_S));
-  ImageInfo ImageInfoFinal;
+  ImageInfo ImageInfoFinal = {};
   memset(&ImageInfoFinal, 0, sizeof(ImageInfoFinal));
   g_vo_chns[VoChn].rkmedia_flow->Control(G_PLANE_IMAGE_INFO, &ImageInfoFinal);
   g_vo_chns[VoChn].vo_attr.u32Width = ImageInfoFinal.width;

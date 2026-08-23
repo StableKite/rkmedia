@@ -6,6 +6,6 @@ includedir=${prefix}/@CMAKE_INSTALL_INCLUDEDIR@
 Name: libeasymedia
 Description: Easy Media interface library
 Version: @LIBRARY_VERSION@
-Libs: -L${libdir} -leasymedia
+Libs: -L${libdir} @RKMEDIA_PC_EASYMEDIA_LIBS@
 Libs.private:
 Cflags: -I${includedir}

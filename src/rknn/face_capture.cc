@@ -221,7 +221,7 @@ int FaceCapture::DoCrop(std::shared_ptr<MediaBuffer> src,
 int FaceCapture::DoEncode(std::shared_ptr<MediaBuffer> src,
                           std::shared_ptr<MediaBuffer> &dst) {
   auto img_buffer = std::static_pointer_cast<easymedia::ImageBuffer>(src);
-  MediaConfig enc_config;
+  MediaConfig enc_config = {};
   ImageConfig &img_cfg = enc_config.img_cfg;
   img_cfg.image_info = img_buffer->GetImageInfo();
   img_cfg.qfactor = 50;

@@ -4,6 +4,7 @@
 
 #include "utils.h"
 
+#include <errno.h>
 #include <fcntl.h>
 #include <getopt.h>
 #include <stdarg.h>
@@ -13,6 +14,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <sstream>
 
 #ifdef RKMEDIA_SUPPORT_MINILOG
@@ -24,6 +26,22 @@ enum { LOG_METHOD_MINILOG, LOG_METHOD_PRINT };
 
 int rkmedia_log_method = LOG_METHOD_PRINT;
 static int rkmedia_log_level = LOG_LEVEL_INFO;
+
+static bool WriteAll(int fd, const void *buffer, size_t size) {
+  const char *ptr = static_cast<const char *>(buffer);
+  while (size > 0) {
+    const ssize_t written = write(fd, ptr, size);
+    if (written > 0) {
+      ptr += static_cast<size_t>(written);
+      size -= static_cast<size_t>(written);
+      continue;
+    }
+    if (written < 0 && errno == EINTR)
+      continue;
+    return false;
+  }
+  return true;
+}
 
 _API short g_level_list[RK_ID_BUTT] = {
     LOG_LEVEL_INFO, // g_unknow_log_level
@@ -52,8 +70,11 @@ _API const char *mod_tag_list[RK_ID_BUTT] = {
     "H265E", "VO", "VI", "VP", "AIO", "AI", "AO", "AENC",
     "ADEC", "ALGO_MD", "ALGO_OD", "RGA", "VMIX", "MUXER"};
 
-#define LOG_FILE_PATH "/tmp/loglevel"
-static bool monitor_log_level_quit = false;
+#ifndef RKMEDIA_LOG_FILE_PATH
+#define RKMEDIA_LOG_FILE_PATH "/tmp/loglevel"
+#endif
+#define LOG_FILE_PATH RKMEDIA_LOG_FILE_PATH
+static std::atomic<bool> monitor_log_level_quit(false);
 
 static void read_log_level() {
   char text[20], module[10];
@@ -61,15 +82,22 @@ static void read_log_level() {
   int fd = open(LOG_FILE_PATH, O_RDONLY);
   if (fd == -1)
     return;
-  int len = read(fd, text, 20);
+  ssize_t len;
+  do {
+    len = read(fd, text, sizeof(text) - 1);
+  } while (len < 0 && errno == EINTR);
   close(fd);
   if (len < 5) {
     RKMEDIA_LOGE("cmd too short, example: echo \"all=4\" > /tmp/loglevel\n");
     return;
   }
+  text[len] = '\0';
 
   RKMEDIA_LOGI("text is %s\n", text);
-  sscanf(text, "%[^=]=%d", module, &log_level);
+  if (sscanf(text, "%9[^=]=%d", module, &log_level) != 2) {
+    RKMEDIA_LOGE("invalid log level command: %s\n", text);
+    return;
+  }
   RKMEDIA_LOGI("module is %s, log_level is %d\n", module, log_level);
   if (!strcmp(module, "unknow")) {
     g_level_list[RK_ID_UNKNOW] = log_level;
@@ -132,30 +160,55 @@ static void *monitor_log_level(void *arg) {
   }
   wd = inotify_add_watch(fd, LOG_FILE_PATH, IN_CLOSE_WRITE);
   if (wd < 0) {
-    fprintf(stderr, "inotify_add_watch failed\n");
+    fprintf(stderr, "inotify_add_watch failed: %s\n", strerror(errno));
+    close(fd);
     return NULL;
   }
   buf[sizeof(buf) - 1] = 0;
 
   fd_set rfds;
-  int nfds = wd + 1;
+  const int nfds = fd + 1;
   struct timeval timeout;
-  while (!monitor_log_level_quit) {
-    // The rfds collection must be emptied every time,
-    // otherwise the descriptor changes cannot be detected
+  while (!monitor_log_level_quit.load(std::memory_order_acquire)) {
+    // select() watches the inotify file descriptor, not the watch descriptor.
     timeout.tv_sec = 1;
+    timeout.tv_usec = 0;
     FD_ZERO(&rfds);
-    FD_SET(wd, &rfds);
-    select(nfds, &rfds, NULL, NULL, &timeout);
-    // wait for the key event to occur
-    if (FD_ISSET(wd, &rfds)) {
-      int len = read(fd, buf, sizeof(buf) - 1);
-      int nread = 0;
-      while (len > 0) {
-        event = (struct inotify_event *)&buf[nread];
+    FD_SET(fd, &rfds);
+
+    int ready;
+    do {
+      ready = select(nfds, &rfds, NULL, NULL, &timeout);
+    } while (ready < 0 && errno == EINTR &&
+             !monitor_log_level_quit.load(std::memory_order_acquire));
+
+    if (ready < 0) {
+      RKMEDIA_LOGE("select on inotify fd failed: %s\n", strerror(errno));
+      break;
+    }
+    if (ready == 0)
+      continue;
+
+    if (FD_ISSET(fd, &rfds)) {
+      ssize_t len;
+      do {
+        len = read(fd, buf, sizeof(buf) - 1);
+      } while (len < 0 && errno == EINTR);
+
+      if (len < 0) {
+        RKMEDIA_LOGE("read from inotify fd failed: %s\n", strerror(errno));
+        continue;
+      }
+
+      size_t nread = 0;
+      const size_t total = static_cast<size_t>(len);
+      while (nread + sizeof(struct inotify_event) <= total) {
+        event = reinterpret_cast<struct inotify_event *>(&buf[nread]);
+        const size_t event_size = sizeof(struct inotify_event) + event->len;
+        if (event_size > total - nread)
+          break;
         read_log_level();
-        nread = nread + sizeof(struct inotify_event) + event->len;
-        len = len - sizeof(struct inotify_event) - event->len;
+        nread += event_size;
       }
     }
   }
@@ -167,6 +220,7 @@ static void *monitor_log_level(void *arg) {
 }
 
 _API void LOG_INIT() {
+  monitor_log_level_quit.store(false, std::memory_order_release);
   char *ptr = NULL;
   for(int i = 0; i < RK_ID_BUTT; i++)
     assert(mod_tag_list[i] != NULL);
@@ -194,21 +248,35 @@ _API void LOG_INIT() {
     rkmedia_log_level = LOG_LEVEL_INFO;
   fprintf(stderr, "##RKMEDIA Log level: %d\n", rkmedia_log_level);
 
-  int log_file_fd = open(LOG_FILE_PATH, O_RDWR | O_CREAT | O_TRUNC);
+  int log_file_fd = open(LOG_FILE_PATH, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
   if (log_file_fd != -1) {
     char init_log_level[6];
     sprintf(init_log_level, "all=%d", rkmedia_log_level);
-    write(log_file_fd, init_log_level, 6);
+    if (!WriteAll(log_file_fd, init_log_level, 6)) {
+      // Logging setup failure is non-fatal; continue with default logging.
+    }
     close(log_file_fd);
     read_log_level();
     pthread_t log_level_read_thread;
-    pthread_create(&log_level_read_thread, NULL, monitor_log_level, NULL);
+    const int thread_ret =
+        pthread_create(&log_level_read_thread, NULL, monitor_log_level, NULL);
+    if (thread_ret != 0) {
+      RKMEDIA_LOGE("pthread_create monitor_log_level failed: %s\n",
+                   strerror(thread_ret));
+    } else {
+      const int detach_ret = pthread_detach(log_level_read_thread);
+      if (detach_ret != 0)
+        RKMEDIA_LOGE("pthread_detach monitor_log_level failed: %s\n",
+                     strerror(detach_ret));
+    }
   } else {
     RKMEDIA_LOGE("open " LOG_FILE_PATH " fail\n");
   }
 }
 
-_API void LOG_DEINIT() { monitor_log_level_quit = true; }
+_API void LOG_DEINIT() {
+  monitor_log_level_quit.store(true, std::memory_order_release);
+}
 
 namespace easymedia {
 
@@ -317,13 +385,16 @@ bool string_end_withs(std::string const &fullString,
 #include <unistd.h>
 
 bool DumpToFile(std::string path, const char *ptr, size_t len) {
-  int fd = open(path.c_str(), O_CREAT | O_WRONLY | O_FSYNC);
+  int fd = open(path.c_str(), O_CREAT | O_WRONLY | O_TRUNC | O_FSYNC | O_CLOEXEC, 0644);
   if (fd < 0) {
     RKMEDIA_LOGI("Fail to open %s\n", path.c_str());
     return false;
   }
   RKMEDIA_LOGD("dump to %s, size %d\n", path.c_str(), (int)len);
-  write(fd, ptr, len);
+  if (!WriteAll(fd, ptr, len)) {
+    close(fd);
+    return false;
+  }
   close(fd);
   return true;
 }

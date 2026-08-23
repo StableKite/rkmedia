@@ -9,7 +9,28 @@
 #include "filter.h"
 #include "image.h"
 
+#if defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wpedantic"
+#endif
+#if defined(__clang__)
+#pragma clang diagnostic ignored "-Wgnu-anonymous-struct"
+#pragma clang diagnostic ignored "-Wnested-anon-types"
+#endif
+#if defined(__has_include)
+#if __has_include(<rga/RockchipRga.h>)
 #include <rga/RockchipRga.h>
+#elif __has_include(<RockchipRga.h>)
+#include <RockchipRga.h>
+#else
+#error "librga RockchipRga.h was not found"
+#endif
+#else
+#include <rga/RockchipRga.h>
+#endif
+#if defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif
 
 namespace easymedia {
 

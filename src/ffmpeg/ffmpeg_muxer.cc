@@ -5,6 +5,7 @@
 #include "muxer.h"
 #include <inttypes.h>
 #include <assert.h>
+#include <errno.h>
 
 #include "buffer.h"
 #include "ffmpeg_utils.h"
@@ -32,6 +33,12 @@ public:
   Write(std::shared_ptr<MediaBuffer> orig_data, int stream_no) override;
 
 private:
+#if LIBAVFORMAT_VERSION_MAJOR >= 61
+  static int WritePacket(void *opaque, const uint8_t *buf, int buf_size);
+#else
+  static int WritePacket(void *opaque, uint8_t *buf, int buf_size);
+#endif
+
   std::string path;
   std::string oformat;
   AVFormatContext *context;
@@ -52,6 +59,18 @@ private:
 
 std::shared_ptr<MediaBuffer> FFMPEGMuxer::empty =
     std::make_shared<MediaBuffer>();
+
+#if LIBAVFORMAT_VERSION_MAJOR >= 61
+int FFMPEGMuxer::WritePacket(void *opaque, const uint8_t *buf, int buf_size) {
+#else
+int FFMPEGMuxer::WritePacket(void *opaque, uint8_t *buf, int buf_size) {
+#endif
+  auto *self = static_cast<FFMPEGMuxer *>(opaque);
+  if (!self || !self->m_write_callback_func || !buf || buf_size < 0)
+    return AVERROR(EINVAL);
+  return self->m_write_callback_func(
+      self->m_handler, const_cast<uint8_t *>(buf), buf_size);
+}
 
 static bool _convert_to_avdictionary(std::string avdictionary,
                                      AVDictionary **opt) {
@@ -95,14 +114,13 @@ FFMPEGMuxer::FFMPEGMuxer(const char *param)
 FFMPEGMuxer::~FFMPEGMuxer() {
   if (!context)
     return;
-  if (m_handler != nullptr) {
-    // customIO, may not free opaque, it comes from outside.
-    if (context->pb && context->pb->buffer) {
-      av_free(context->pb->buffer);
-      av_free(context->pb);
-    }
-  } else if (context->pb)
+  if (m_write_callback_func != nullptr) {
+    // customIO: opaque belongs to the caller, AVIOContext belongs to us.
+    if (context->pb)
+      avio_context_free(&context->pb);
+  } else if (context->pb) {
     avio_closep(&context->pb);
+  }
   avformat_free_context(context);
 }
 
@@ -147,7 +165,6 @@ static bool _convert_to_avcodecparam(AVFormatContext *c, const MediaConfig *mc,
             ? avcodec_pix_fmt_to_codec_tag(av_fmt)
             : av_codec_get_tag(c->oformat->codec_tag, par->codec_id);
     par->format = av_fmt;
-    par->sw_format = AV_PIX_FMT_NONE; // TODO
     par->width = ic.image_info.width;
     par->height = ic.image_info.height;
     par->video_delay = 0; // TODO
@@ -167,8 +184,8 @@ static bool _convert_to_avcodecparam(AVFormatContext *c, const MediaConfig *mc,
       return false;
     par->codec_tag = av_codec_get_tag(c->oformat->codec_tag, par->codec_id);
     par->format = SampleFmtToAVSamFmt(ac.sample_info.fmt);
-    par->channels = ac.sample_info.channels;
-    par->channel_layout = av_get_default_channel_layout(par->channels);
+    if (!FFmpegSetCodecParametersChannels(par, ac.sample_info.channels))
+      return false;
     par->sample_rate = ac.sample_info.sample_rate;
 
     // par->block_align
@@ -221,7 +238,7 @@ static int aac_put_audio_specific_config(AVCodecParameters *par) {
   bool needs_pce = false;
   PutBitContext pb;
   const int max_size = 32;
-  int profile = FF_PROFILE_AAC_LOW;
+  int profile = AV_PROFILE_AAC_LOW;
   int sample_rate_index = 0;
 
   if(!par) {
@@ -242,7 +259,7 @@ static int aac_put_audio_specific_config(AVCodecParameters *par) {
   init_put_bits(&pb, par->extradata, max_size);
   put_bits(&pb, 5, profile + 1);
   put_bits(&pb, 4, sample_rate_index);
-  put_bits(&pb, 4, par->channels);
+  put_bits(&pb, 4, FFmpegCodecParametersChannels(par));
   //GASpecificConfig
   put_bits(&pb, 1, 0); //frame length - 1024 samples
   put_bits(&pb, 1, 0); //does not depend on core coder
@@ -294,32 +311,26 @@ bool FFMPEGMuxer::NewMuxerStream(
     LOG_NO_MEMORY();
     return false;
   }
-  if (!_convert_to_avcodecparam(context, &mc, codecpar, &time_base))
+  if (!_convert_to_avcodecparam(context, &mc, codecpar, &time_base)) {
+    avcodec_parameters_free(&codecpar);
     return false;
+  }
   AVStream *s = avformat_new_stream(context, NULL);
   if (!s) {
     RKMEDIA_LOGI("avformat_new_stream failed\n");
+    avcodec_parameters_free(&codecpar);
     return false;
   }
   assert(s->index < 64);
   stream_no = s->index;
   RKMEDIA_LOGD("new stream index %d\n", stream_no);
   s->id = context->nb_streams - 1;
-  *(s->codecpar) = *codecpar;
-  s->time_base = time_base;
-#if 1 // make av_dump_format correct
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-  if (mc.type == Type::Video) {
-    const VideoConfig &vc = mc.vid_cfg;
-    const auto &info = vc.image_cfg.image_info;
-    s->codec->qmin = vc.qp_min;
-    s->codec->qmax = vc.qp_max;
-    s->codec->coded_width = info.vir_width;
-    s->codec->coded_height = info.vir_height;
+  if (avcodec_parameters_copy(s->codecpar, codecpar) < 0) {
+    RKMEDIA_LOGI("avcodec_parameters_copy failed\n");
+    avcodec_parameters_free(&codecpar);
+    return false;
   }
-#pragma GCC diagnostic pop
-#endif
+  s->time_base = time_base;
   avcodec_parameters_free(&codecpar);
   if (enc_extra_data && enc_extra_data->GetValidSize() > 0) {
     auto size = enc_extra_data->GetValidSize();
@@ -363,7 +374,7 @@ std::shared_ptr<MediaBuffer> FFMPEGMuxer::WriteHeader(int stream_no) {
 #endif
   int ret;
   // custom IO
-  if (m_handler != nullptr) {
+  if (m_write_callback_func != nullptr) {
     AVIOContext *avio_ctx_;
     unsigned char *avio_ctx_buf_;
     int avio_ctx_buf_size_ = 102400;
@@ -375,12 +386,17 @@ std::shared_ptr<MediaBuffer> FFMPEGMuxer::WriteHeader(int stream_no) {
     int write_flag = 1;
     avio_ctx_ =
         avio_alloc_context(avio_ctx_buf_, avio_ctx_buf_size_, write_flag,
-                           m_handler, NULL, m_write_callback_func, NULL);
+                           this, NULL, &FFMPEGMuxer::WritePacket, NULL);
+    if (!avio_ctx_) {
+      av_free(avio_ctx_buf_);
+      RKMEDIA_LOGI("avio_alloc_context failed\n");
+      return nullptr;
+    }
     context->pb = avio_ctx_;
-    context->oformat->flags = AVFMT_NOFILE;
-  }
-
-  if (!(context->oformat->flags & AVFMT_NOFILE)) {
+    context->flags |= AVFMT_FLAG_CUSTOM_IO;
+    if (url && !(context->url = av_strdup(url)))
+      return nullptr;
+  } else if (!(context->oformat->flags & AVFMT_NOFILE)) {
     ret = avio_open(&context->pb, url, AVIO_FLAG_WRITE);
     if (ret < 0) {
       PrintAVError(ret, "Could not open", path.c_str());
@@ -414,13 +430,16 @@ FFMPEGMuxer::Write(std::shared_ptr<MediaBuffer> data, int stream_no) {
   size_t size = data->GetValidSize();
   if (size > 0) {
     auto s = streams[stream_no];
-    AVPacket avpkt;
-    av_init_packet(&avpkt);
-    avpkt.data = (uint8_t *)data->GetPtr();
-    avpkt.size = size;
-    avpkt.stream_index = s->index;
+    AVPacket *avpkt = av_packet_alloc();
+    if (!avpkt) {
+      LOG_NO_MEMORY();
+      return nullptr;
+    }
+    avpkt->data = (uint8_t *)data->GetPtr();
+    avpkt->size = static_cast<int>(size);
+    avpkt->stream_index = s->index;
     if (data->GetUserFlag() & MediaBuffer::kIntra)
-      avpkt.flags |= AV_PKT_FLAG_KEY;
+      avpkt->flags |= AV_PKT_FLAG_KEY;
     // if (data->GetUserFlag() & MediaBuffer::kSingleNalUnit)
     //   avpkt.flags |= AV_PKT_FLAG_ONE_NAL;
     int64_t diff = 0;
@@ -436,11 +455,11 @@ FFMPEGMuxer::Write(std::shared_ptr<MediaBuffer> data, int stream_no) {
         pts = pre_pts[stream_no] + 1;
       pre_pts[stream_no] = pts;
     }
-    avpkt.dts = avpkt.pts = pts;
+    avpkt->dts = avpkt->pts = pts;
     RKMEDIA_LOGD("[%d] pts = %" PRId64 ", num/den =%d/%d\n", stream_no, pts,
                  s->time_base.num, s->time_base.den);
-    ret = av_write_frame(context, &avpkt);
-    av_packet_unref(&avpkt);
+    ret = av_write_frame(context, avpkt);
+    av_packet_free(&avpkt);
     if (ret < 0) {
       PrintAVError(ret, "Fail to write frame", path.c_str());
       if (!eof)

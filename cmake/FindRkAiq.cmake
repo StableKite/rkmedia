@@ -11,7 +11,7 @@ find_path(RKAIQ_INCLUDE_DIR
     rkaiq)
 find_library(RKAIQ_LIBRARY
     rkaiq)
-find_package_handle_standard_args(RKAIQ
+find_package_handle_standard_args(RkAiq
     DEFAULT_MSG
     RKAIQ_INCLUDE_DIR
     RKAIQ_LIBRARY
@@ -20,7 +20,9 @@ mark_as_advanced(
     RKAIQ_INCLUDE_DIR
     RKAIQ_LIBRARY)
 
-if(RKAIQ_FOUND)
+set(RKAIQ_FOUND ${RkAiq_FOUND})
+
+if(RkAiq_FOUND)
     set(RKAIQ_LIBRARIES    ${RKAIQ_LIBRARY})
     set(RKAIQ_INCLUDE_DIRS
         ${RKAIQ_INCLUDE_DIR}/algos;

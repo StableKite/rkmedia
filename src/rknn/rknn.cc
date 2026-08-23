@@ -5,7 +5,24 @@
 #include "buffer.h"
 #include "filter.h"
 
+#ifdef RKMEDIA_RKNN_TOOLKIT2
+#include <rknn_api.h>
+#else
+#if defined(__has_include)
+#if __has_include(<rknn/rknn_runtime.h>)
 #include <rknn/rknn_runtime.h>
+#elif __has_include(<rknn_runtime.h>)
+#include <rknn_runtime.h>
+#else
+#error "legacy RKNN runtime header was not found"
+#endif
+#else
+#include <rknn/rknn_runtime.h>
+#endif
+#endif
+
+#include <climits>
+#include <vector>
 
 namespace easymedia {
 
@@ -54,7 +71,7 @@ static rknn_tensor_format GetTensorFmtByString(const std::string &fmt) {
   return (it != tensor_fmt_map.end()) ? it->second : (rknn_tensor_format)-1;
 }
 
-static uint8_t *load_model(const char *filename, int *model_size) {
+static uint8_t *load_model(const char *filename, uint32_t *model_size) {
   FILE *fp = fopen(filename, "rb");
   if (!fp) {
     RKMEDIA_LOGI("Fail to fopen %s\n", filename);
@@ -62,8 +79,8 @@ static uint8_t *load_model(const char *filename, int *model_size) {
   }
   fseek(fp, 0, SEEK_END);
   long model_len = ftell(fp);
-  if (model_len <= 0) {
-    RKMEDIA_LOGI("Fail to ftell %s\n", filename);
+  if (model_len <= 0 || static_cast<unsigned long>(model_len) > UINT32_MAX) {
+    RKMEDIA_LOGI("Invalid RKNN model size for %s: %ld\n", filename, model_len);
     fclose(fp);
     return nullptr;
   }
@@ -77,7 +94,7 @@ static uint8_t *load_model(const char *filename, int *model_size) {
       fclose(fp);
       return nullptr;
     }
-    *model_size = model_len;
+    *model_size = static_cast<uint32_t>(model_len);
   }
   fclose(fp);
   return model;
@@ -85,18 +102,20 @@ static uint8_t *load_model(const char *filename, int *model_size) {
 
 static void print_rknn_tensor(rknn_tensor_attr *attr) {
   RKMEDIA_LOGI(
-      "index=%d name=%s n_dims=%d dims=[%d %d %d %d] n_elems=%d size=%d fmt=%d "
+      "index=%u name=%s n_dims=%u dims=[%u %u %u %u] n_elems=%u size=%u fmt=%d "
       "type=%d qnt_type=%d fl=%d zp=%d scale=%f\n",
       attr->index, attr->name, attr->n_dims, attr->dims[3], attr->dims[2],
-      attr->dims[1], attr->dims[0], attr->n_elems, attr->size, 0, attr->type,
-      attr->qnt_type, attr->fl, attr->zp, attr->scale);
+      attr->dims[1], attr->dims[0], attr->n_elems, attr->size,
+      static_cast<int>(attr->fmt), static_cast<int>(attr->type),
+      static_cast<int>(attr->qnt_type), static_cast<int>(attr->fl), attr->zp,
+      attr->scale);
 }
 
 static int print_rknn_attrs(const rknn_context &ctx,
                             const rknn_input_output_num &io_num) {
   RKMEDIA_LOGI("input tensors:\n");
-  rknn_tensor_attr input_attrs[io_num.n_input];
-  memset(input_attrs, 0, sizeof(input_attrs));
+  std::vector<rknn_tensor_attr> input_attrs(io_num.n_input);
+  memset(input_attrs.data(), 0, input_attrs.size() * sizeof(input_attrs[0]));
   for (uint32_t i = 0; i < io_num.n_input; i++) {
     input_attrs[i].index = i;
     int ret = rknn_query(ctx, RKNN_QUERY_INPUT_ATTR, &(input_attrs[i]),
@@ -108,8 +127,8 @@ static int print_rknn_attrs(const rknn_context &ctx,
     print_rknn_tensor(&(input_attrs[i]));
   }
   RKMEDIA_LOGI("output tensors:\n");
-  rknn_tensor_attr output_attrs[io_num.n_output];
-  memset(output_attrs, 0, sizeof(output_attrs));
+  std::vector<rknn_tensor_attr> output_attrs(io_num.n_output);
+  memset(output_attrs.data(), 0, output_attrs.size() * sizeof(output_attrs[0]));
   for (uint32_t i = 0; i < io_num.n_output; i++) {
     output_attrs[i].index = i;
     int ret = rknn_query(ctx, RKNN_QUERY_OUTPUT_ATTR, &(output_attrs[i]),
@@ -151,14 +170,18 @@ RKNNFilter::RKNNFilter(const char *param) {
     SetError(-EINVAL);
     return;
   }
-  int model_size = 0;
+  uint32_t model_size = 0;
   uint8_t *model = load_model(model_path.c_str(), &model_size);
   if (!model) {
     RKMEDIA_LOGI("Fail to load model\n");
     SetError(-EINVAL);
     return;
   }
+#ifdef RKMEDIA_RKNN_TOOLKIT2
+  ret = rknn_init(&ctx, model, model_size, 0, nullptr);
+#else
   ret = rknn_init(&ctx, model, model_size, 0);
+#endif
   if (ret < 0) {
     RKMEDIA_LOGI("Fail to rknn_init, ret=%d\n", ret);
     goto err;
@@ -173,7 +196,7 @@ RKNNFilter::RKNNFilter(const char *param) {
     RKMEDIA_LOGI("Fail to rknn_query IN_OUT_NUM fail, ret=%d\n", ret);
     goto err;
   }
-  RKMEDIA_LOGI("model input num: %d, output num: %d\n", io_num.n_input,
+  RKMEDIA_LOGI("model input num: %u, output num: %u\n", io_num.n_input,
                io_num.n_output);
   ret = print_rknn_attrs(ctx, io_num);
   free(model);
@@ -185,8 +208,10 @@ RKNNFilter::RKNNFilter(const char *param) {
       return;
     }
     if (value_list.size() != io_num.n_output) {
-      RKMEDIA_LOGW("input want floats [%d] not match model n_output [%d]\n",
-                   (int)value_list.size(), (int)io_num.n_output);
+      RKMEDIA_LOGW("output want-float count [%zu] does not match model n_output [%u]\n",
+                   value_list.size(), io_num.n_output);
+      SetError(-EINVAL);
+      return;
     }
     for (auto &s : value_list)
       output_want_float.push_back(!!std::stoi(s));
@@ -201,19 +226,24 @@ err:
 class RKNNOutPut {
 public:
   RKNNOutPut(const std::shared_ptr<RKNNContext> &ctx, uint32_t num)
-      : rknn_ctx(ctx), n_output(num) {
+      : rknn_ctx(ctx), outputs(nullptr), n_output(num), acquired(false) {
     outputs = (rknn_output *)calloc(1, num * sizeof(rknn_output));
   }
   ~RKNNOutPut() {
-    if (outputs)
-      rknn_outputs_release(rknn_ctx->GetCtx(), n_output, outputs);
+    if (outputs) {
+      if (acquired)
+        rknn_outputs_release(rknn_ctx->GetCtx(), n_output, outputs);
+      free(outputs);
+    }
   }
   rknn_output *GetOutputs() { return outputs; }
+  void MarkAcquired() { acquired = true; }
 
 private:
   std::shared_ptr<RKNNContext> rknn_ctx;
   rknn_output *outputs;
   uint32_t n_output;
+  bool acquired;
 };
 
 static int __free_rknnoutputs(void *arg) {
@@ -228,17 +258,23 @@ int RKNNFilter::Process(std::shared_ptr<MediaBuffer> input,
     return -EINVAL;
   if (!output)
     return -EINVAL;
+  if (io_num.n_input != 1) {
+    RKMEDIA_LOGI("RKNNFilter currently supports exactly one input tensor; model has %u\n",
+                 io_num.n_input);
+    return -ENOTSUP;
+  }
+  if (input->GetValidSize() > UINT32_MAX) {
+    RKMEDIA_LOGI("RKNN input is too large: %zu bytes\n", input->GetValidSize());
+    return -EOVERFLOW;
+  }
   rknn_input inputs[1];
   memset(inputs, 0, sizeof(inputs));
   inputs[0].index = 0;
   inputs[0].type = tensor_type;
-  inputs[0].size = input->GetValidSize();
+  inputs[0].size = static_cast<uint32_t>(input->GetValidSize());
   inputs[0].fmt = tensor_fmt;
   inputs[0].buf = input->GetPtr();
-  if (io_num.n_input != 1) {
-    LOG_TODO();
-  }
-  int ret = rknn_inputs_set(ctx, io_num.n_input, inputs);
+  int ret = rknn_inputs_set(ctx, 1, inputs);
   if (ret < 0) {
     RKMEDIA_LOGI("Fail to rknn_input_set, ret=%d\n", ret);
     return -1;
@@ -260,9 +296,10 @@ int RKNNFilter::Process(std::shared_ptr<MediaBuffer> input,
   ret = rknn_outputs_get(ctx, io_num.n_output, outputs, NULL);
   if (ret < 0) {
     RKMEDIA_LOGI("Fail to rknn_outputs_get, ret=%d\n", ret);
-    free(outputs);
+    delete out;
     return -1;
   }
+  out->MarkAcquired();
   output->SetPtr(outputs);
   output->SetSize(io_num.n_output * sizeof(rknn_output));
   output->SetUserData(out, __free_rknnoutputs);

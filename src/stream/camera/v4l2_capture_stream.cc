@@ -23,7 +23,8 @@ public:
     assert(!started);
   }
   static const char *GetStreamName() { return "v4l2_capture_stream"; }
-  virtual std::shared_ptr<MediaBuffer> Read();
+  using V4L2Stream::Read;
+  std::shared_ptr<MediaBuffer> Read() override;
   virtual int Open() final;
   virtual int Close() final;
 

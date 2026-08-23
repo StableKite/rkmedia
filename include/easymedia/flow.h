@@ -349,8 +349,18 @@ size_t FlowOutputInheritFromInput(std::shared_ptr<MediaBuffer> &out_buffer,
 
 // the separator of flow params and flow core element params
 #define FLOW_PARAM_SEPARATE_CHAR ' '
-_API std::string JoinFlowParam(const std::string &flow_param, size_t num_elem,
-                               ...);
+_API std::string JoinFlowParam(
+    const std::string &flow_param,
+    const std::vector<std::string> &element_params);
+
+template <typename... ElementParams>
+std::string JoinFlowParam(const std::string &flow_param, size_t num_elem,
+                          const ElementParams &...element_params) {
+  std::vector<std::string> params{std::string(element_params)...};
+  if (params.size() != num_elem)
+    return std::string();
+  return JoinFlowParam(flow_param, params);
+}
 _API std::list<std::string> ParseFlowParamToList(const char *param);
 
 } // namespace easymedia

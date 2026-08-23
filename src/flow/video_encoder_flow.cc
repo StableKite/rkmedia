@@ -37,11 +37,11 @@ public:
     StopAllThread();
   }
   static const char *GetFlowName() { return "video_enc"; }
-  int Control(unsigned long int request, ...);
+  int Control(unsigned long int request, ...) override;
   void Dump(std::string &dump_info) override;
 
   MediaConfig GetConfig() {
-    MediaConfig cfg;
+    MediaConfig cfg = {};
     memset(&cfg, 0, sizeof(cfg));
     if (enc)
       cfg = enc->GetConfig();
@@ -213,7 +213,7 @@ VideoEncoderFlow::VideoEncoderFlow(const char *param)
   if (enc_params[KEY_OUTPUTDATATYPE].empty())
     enc_params[KEY_OUTPUTDATATYPE] = params[KEY_OUTPUTDATATYPE];
 
-  MediaConfig mc;
+  MediaConfig mc = {};
   if (!ParseMediaConfigFromMap(enc_params, mc)) {
     SetError(-EINVAL);
     return;
@@ -325,9 +325,11 @@ VideoEncoderFlow::VideoEncoderFlow(const char *param)
 int VideoEncoderFlow::Control(unsigned long int request, ...) {
   va_list ap;
   va_start(ap, request);
-  auto value = va_arg(ap, std::shared_ptr<ParameterBuffer>);
+  auto value_ptr = va_arg(ap, std::shared_ptr<ParameterBuffer> *);
   va_end(ap);
-  assert(value);
+  if (!value_ptr || !*value_ptr)
+    return -EINVAL;
+  auto value = *value_ptr;
 
 #ifdef RK_MOVE_DETECTION
   if (request == VideoEncoder::kMoveDetectionFlow) {

@@ -5,6 +5,7 @@
 #ifndef EASYMEDIA_BUFFER_H_
 #define EASYMEDIA_BUFFER_H_
 
+#include <inttypes.h>
 #include <stdint.h>
 #include <string.h>
 #include <sys/time.h>
@@ -84,8 +85,9 @@ public:
     TsNodeListMtx.lock();
     for (size_t i = 0; i < TsNodeList.size(); i++) {
       ts_cur = TsNodeList[i].NodeTs;
-      printf("#[%s]:[%lld]: %0.3fms\n", TsNodeList[i].NodeName.c_str(),
-             TsNodeList[i].NodeTs, (ts_cur - ts_pre) / 1000.0);
+      printf("#[%s]:[%" PRId64 "]: %0.3fms\n",
+             TsNodeList[i].NodeName.c_str(), TsNodeList[i].NodeTs,
+             (ts_cur - ts_pre) / 1000.0);
       ts_pre = ts_cur;
     }
     TsNodeListMtx.unlock();

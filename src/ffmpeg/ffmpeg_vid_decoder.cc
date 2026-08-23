@@ -144,7 +144,7 @@ std::shared_ptr<MediaBuffer> FFMpegDecoder::FetchOutput() {
                                   frame->width, frame->height, 1);
   auto &&buffer =
       MediaBuffer::Alloc2(size, MediaBuffer::MemType::MEM_HARD_WARE, 0);
-  ImageInfo image_info;
+  ImageInfo image_info = {};
   image_info.width = frame->width;
   image_info.height = frame->height;
   image_info.vir_width = frame->width;

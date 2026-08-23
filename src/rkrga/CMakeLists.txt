@@ -6,13 +6,18 @@
 
 # vi: set noexpandtab syntax=cmake:
 
-option(RKRGA "compile: rkrga wrapper" OFF)
+option(RKRGA "compile: rkrga wrapper" ${RKMEDIA_FULL_BUILD})
 if(RKRGA)
+  # Use librga pkg-config metadata instead of assuming headers live in a fixed
+  # include layout. Current Rockchip packages expose /usr/local/include/rga.
+  pkg_check_modules(ROCKCHIP_RGA REQUIRED librga)
+  include_directories(${ROCKCHIP_RGA_INCLUDE_DIRS})
 
   set(EASY_MEDIA_RKRGA_SOURCE_FILES rkrga/rga.cc)
   set(EASY_MEDIA_SOURCE_FILES ${EASY_MEDIA_SOURCE_FILES}
                               ${EASY_MEDIA_RKRGA_SOURCE_FILES} PARENT_SCOPE)
-  set(EASY_MEDIA_DEPENDENT_LIBS ${EASY_MEDIA_DEPENDENT_LIBS} rga PARENT_SCOPE)
+  set(EASY_MEDIA_DEPENDENT_LIBS ${EASY_MEDIA_DEPENDENT_LIBS}
+                                ${ROCKCHIP_RGA_LIBRARIES} PARENT_SCOPE)
 
   # cmake-format: off
   # option(RKRGA_TEST "compile: rkrga wrapper test" ON)
@@ -25,6 +30,7 @@ if(RKRGA)
     set(MINI_MEDIA_RKRGA_SOURCE_FILES rkrga/rga.cc)
     set(MINI_MEDIA_SOURCE_FILES ${MINI_MEDIA_SOURCE_FILES}
                                 ${MINI_MEDIA_RKRGA_SOURCE_FILES} PARENT_SCOPE)
-    set(MINI_MEDIA_DEPENDENT_LIBS ${MINI_MEDIA_DEPENDENT_LIBS} rga PARENT_SCOPE)
+    set(MINI_MEDIA_DEPENDENT_LIBS ${MINI_MEDIA_DEPENDENT_LIBS}
+                                  ${ROCKCHIP_RGA_LIBRARIES} PARENT_SCOPE)
   endif()
 endif()

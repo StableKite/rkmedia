@@ -11,6 +11,23 @@ extern "C" {
 
 #define _CAPI __attribute__((visibility("default")))
 
+/*
+ * Modern rockchip_mpp also defines the legacy RK_* scalar types and RK_BOOL.
+ * When its public rk_type.h is available, use that single canonical definition
+ * so RKMedia and MPP headers can coexist in the same translation unit.
+ * Standalone RKMedia builds keep the historical fallback definitions below.
+ */
+#if defined(__has_include)
+#  if __has_include(<rk_type.h>)
+#    include <rk_type.h>
+#    define RKMEDIA_HAVE_MPP_RK_TYPES 1
+#  elif __has_include(<rockchip/rk_type.h>)
+#    include <rockchip/rk_type.h>
+#    define RKMEDIA_HAVE_MPP_RK_TYPES 1
+#  endif
+#endif
+
+#ifndef RKMEDIA_HAVE_MPP_RK_TYPES
 typedef unsigned char RK_U8;
 typedef unsigned short RK_U16;
 typedef unsigned int RK_U32;
@@ -33,26 +50,29 @@ typedef unsigned __int64 RK_U64;
 typedef __int64 RK_S64;
 #endif
 
-typedef char RK_CHAR;
 #define RK_VOID void
-
 typedef unsigned int RK_HANDLE;
 
-/*----------------------------------------------*
- * const defination                             *
- *----------------------------------------------*/
 typedef enum {
   RK_FALSE = 0,
   RK_TRUE = 1,
 } RK_BOOL;
+#endif
+
+typedef char RK_CHAR;
 
 #ifndef NULL
 #define NULL 0L
 #endif
-
+#ifndef RK_NULL
 #define RK_NULL 0L
+#endif
+#ifndef RK_SUCCESS
 #define RK_SUCCESS 0
+#endif
+#ifndef RK_FAILURE
 #define RK_FAILURE (-1)
+#endif
 
 #define MAX_FILE_PATH_LEN 256
 

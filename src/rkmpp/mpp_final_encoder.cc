@@ -176,10 +176,10 @@ public:
 bool MPPMJPEGConfig::InitConfig(MPPEncoder &mpp_enc, MediaConfig &cfg) {
   // for jpeg/mjpeg common.
   ImageConfig img_cfg;
-  ImageInfo img_info;
+  ImageInfo img_info = {};
   ImageRect rect_info;
   // for mjpeg.
-  VideoConfig vid_cfg;
+  VideoConfig vid_cfg = {};
   int bps_max = 0, bps_min = 0, bps_target = 0;
   int fps_in_num = 0, fps_in_den = 0;
   int fps_out_num = 0, fps_out_den = 0;
@@ -208,9 +208,10 @@ bool MPPMJPEGConfig::InitConfig(MPPEncoder &mpp_enc, MediaConfig &cfg) {
     // Encoder param check.
     ENCODER_CFG_CHECK(vid_cfg.frame_rate, 1, 60, ENCODER_CFG_INVALID, "fpsNum");
     ENCODER_CFG_CHECK(vid_cfg.frame_rate_den, 1, 16, 1, "fpsDen");
-    ENCODER_CFG_CHECK(vid_cfg.frame_in_rate, 1, 60, ENCODER_CFG_INVALID,
+    ENCODER_CFG_CHECK(vid_cfg.frame_in_rate, 1, 60, vid_cfg.frame_rate,
                       "fpsInNum");
-    ENCODER_CFG_CHECK(vid_cfg.frame_in_rate_den, 1, 16, 1, "fpsInDen");
+    ENCODER_CFG_CHECK(vid_cfg.frame_in_rate_den, 1, 16,
+                      vid_cfg.frame_rate_den, "fpsInDen");
 
     if (!vid_cfg.rc_mode) {
       RKMEDIA_LOGI("MPP Encoder[JPEG]: rcMode use defalut value: vbr\n");
@@ -266,6 +267,10 @@ bool MPPMJPEGConfig::InitConfig(MPPEncoder &mpp_enc, MediaConfig &cfg) {
   ENCODER_CFG_CHECK(img_info.height, 1, 8192, ENCODER_CFG_INVALID, "height");
   ENCODER_CFG_CHECK(img_info.vir_width, 1, 8192, img_info.width, "virWidth");
   ENCODER_CFG_CHECK(img_info.vir_height, 1, 8192, img_info.height, "virHeight");
+  ENCODER_CFG_CHECK(rect_info.x, 0, img_info.width, 0, "rect_x");
+  ENCODER_CFG_CHECK(rect_info.y, 0, img_info.height, 0, "rect_y");
+  ENCODER_CFG_CHECK(rect_info.w, 1, img_info.width, img_info.width, "rect_w");
+  ENCODER_CFG_CHECK(rect_info.h, 1, img_info.height, img_info.height, "rect_h");
   MppFrameFormat pic_type = ConvertToMppPixFmt(img_info.pix_fmt);
   if (pic_type == -1) {
     RKMEDIA_LOGE("MPP Encoder[JPEG]: invalid pixel format!\n");
@@ -299,6 +304,8 @@ bool MPPMJPEGConfig::InitConfig(MPPEncoder &mpp_enc, MediaConfig &cfg) {
   ret |= mpp_enc_cfg_set_s32(enc_cfg, "prep:rotation", rotation);
   ret |= mpp_enc_cfg_set_s32(enc_cfg, "rc:mode", rc_mode); // default fixqp.
   ret |= mpp_enc_cfg_set_s32(enc_cfg, "jpeg:q_factor", img_cfg.qfactor);
+  ret |= mpp_enc_cfg_set_s32(enc_cfg, "jpeg:qf_max", 99);
+  ret |= mpp_enc_cfg_set_s32(enc_cfg, "jpeg:qf_min", 1);
   if (cfg.type == Type::Video) {
     RKMEDIA_LOGI("MPP Encoder[JPEG]: set rc cfg for MJPEG...\n");
     // mjpeg rc confg set.
@@ -337,6 +344,15 @@ bool MPPMJPEGConfig::InitConfig(MPPEncoder &mpp_enc, MediaConfig &cfg) {
                img_info.width, line_size, img_info.height, img_info.vir_height,
                img_cfg.qfactor);
 
+  if (cfg.type == Type::Image) {
+    cfg.img_cfg.image_info = img_info;
+    cfg.img_cfg.rect_info = rect_info;
+    cfg.img_cfg.qfactor = img_cfg.qfactor;
+  } else {
+    cfg.vid_cfg.image_cfg = img_cfg;
+    cfg.vid_cfg.image_cfg.image_info = img_info;
+    cfg.vid_cfg.image_cfg.rect_info = rect_info;
+  }
   mpp_enc.GetConfig() = cfg;
   return true;
 }
@@ -689,9 +705,10 @@ bool MPPCommonConfig::InitConfig(MPPEncoder &mpp_enc, MediaConfig &cfg) {
   // Encoder param check.
   ENCODER_CFG_CHECK(vconfig.frame_rate, 1, 60, ENCODER_CFG_INVALID, "fpsNum");
   ENCODER_CFG_CHECK(vconfig.frame_rate_den, 1, 16, 1, "fpsDen");
-  ENCODER_CFG_CHECK(vconfig.frame_in_rate, 1, 60, ENCODER_CFG_INVALID,
+  ENCODER_CFG_CHECK(vconfig.frame_in_rate, 1, 60, vconfig.frame_rate,
                     "fpsInNum");
-  ENCODER_CFG_CHECK(vconfig.frame_in_rate_den, 1, 16, 1, "fpsInDen");
+  ENCODER_CFG_CHECK(vconfig.frame_in_rate_den, 1, 16,
+                    vconfig.frame_rate_den, "fpsInDen");
   ENCODER_CFG_CHECK(vconfig.gop_size, 1, 3000,
                     (vconfig.frame_rate > 10) ? vconfig.frame_rate : 30,
                     "gopSize");

@@ -9,11 +9,11 @@ extern "C" {
 #include "rkmedia_common.h"
 
 typedef struct rkADEC_ATTR_AAC_S {
-  // reserved
+  RK_U8 reserved;
 } ADEC_ATTR_AAC_S;
 
 typedef struct rkADEC_ATTR_MP2_S {
-  // reserved
+  RK_U8 reserved;
 } ADEC_ATTR_MP2_S;
 
 typedef struct rkADEC_ATTR_G711A_S {
@@ -27,7 +27,7 @@ typedef struct rkADEC_ATTR_G711U_S {
 } ADEC_ATTR_G711U_S;
 
 typedef struct rkADEC_ATTR_G726_S {
-  // reserved
+  RK_U8 reserved;
 } ADEC_ATTR_G726_S;
 
 typedef struct rkADEC_CHN_ATTR_S {

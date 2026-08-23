@@ -140,7 +140,7 @@ AudioEncoderFlow::AudioEncoderFlow(const char *param) {
     SetError(-EINVAL);
     return;
   }
-  MediaConfig mc;
+  MediaConfig mc = {};
   if (!ParseMediaConfigFromMap(enc_params, mc)) {
     SetError(-EINVAL);
     return;

@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <assert.h>
 #include <sys/prctl.h>
+#include <sched.h>
 
 #include "buffer.h"
 #include "key_string.h"
@@ -171,7 +172,7 @@ void FlowCoroutine::RunOnce() {
   for (auto &buffer : in_vector)
     buffer.reset();
 
-  pthread_yield();
+  sched_yield();
 }
 
 void FlowCoroutine::WhileRun() {
@@ -952,7 +953,7 @@ void Flow::Input::ASyncSendInputCommonBehavior(
   mtx.unlock();
   AutoLockMutex _alm(flow->cond_mtx);
   flow->cond_mtx.notify();
-  pthread_yield();
+  sched_yield();
 }
 
 void Flow::Input::ASyncSendInputAtomicBehavior(
@@ -1070,16 +1071,12 @@ size_t FlowOutputInheritFromInput(std::shared_ptr<MediaBuffer> &out_buffer,
   return ret;
 }
 
-std::string JoinFlowParam(const std::string &flow_param, size_t num_elem, ...) {
-  std::string ret;
-  ret.append(flow_param);
-  va_list va;
-  va_start(va, num_elem);
-  while (num_elem--) {
-    const std::string &elem_param = va_arg(va, const std::string);
+std::string JoinFlowParam(
+    const std::string &flow_param,
+    const std::vector<std::string> &element_params) {
+  std::string ret(flow_param);
+  for (const auto &elem_param : element_params)
     ret.append(1, FLOW_PARAM_SEPARATE_CHAR).append(elem_param);
-  }
-  va_end(va);
   return ret;
 }
 

@@ -5,6 +5,7 @@
 #include "buffer.h"
 #include "filter.h"
 #include <assert.h>
+#include <inttypes.h>
 extern "C" {
 #define __STDC_CONSTANT_MACROS
 #include <libavutil/audio_fifo.h>
@@ -201,7 +202,8 @@ std::shared_ptr<MediaBuffer> AudioFifo::FetchOutput() {
 
 #if DEBUG_FILE
     outfile.write((const char *)dst->GetPtr(), dst->GetValidSize());
-    RKMEDIA_LOGI("diff pts: %lldus\n", dst->GetUSTimeStamp() - in_timestamp);
+    RKMEDIA_LOGI("diff pts: %" PRId64 "us\n",
+                 dst->GetUSTimeStamp() - in_timestamp);
 #endif
     return dst;
   }

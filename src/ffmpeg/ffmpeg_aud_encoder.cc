@@ -36,7 +36,7 @@ public:
   virtual std::shared_ptr<MediaBuffer> FetchOutput() override;
 
 private:
-  AVCodec *av_codec;
+  const AVCodec *av_codec;
   AVCodecContext *avctx;
   AVFrame *frame;
   enum AVSampleFormat input_fmt;
@@ -92,61 +92,15 @@ bool FFMPEGAudioEncoder::Init() {
   return true;
 }
 
-static bool check_sample_fmt(const AVCodec *codec,
-                             enum AVSampleFormat sample_fmt) {
-  const enum AVSampleFormat *p = codec->sample_fmts;
-  if (!p)
-    return true;
-  while (*p != AV_SAMPLE_FMT_NONE) {
-    if (*p++ == sample_fmt)
-      return true;
-  }
-  RKMEDIA_LOGI("av codec_id [0x%08x] does not support av sample fmt [%d]\n",
-               codec->id, sample_fmt);
-  return false;
-}
-
-static bool check_sample_rate(const AVCodec *codec, int sample_rate) {
-  const int *p = codec->supported_samplerates;
-  if (!p)
-    return true;
-  while (*p != 0) {
-    if (*p++ == sample_rate)
-      return true;
-  }
-  RKMEDIA_LOGI("av codec_id [0x%08x] does not support sample_rate [%d]\n",
-               codec->id, sample_rate);
-  return false;
-}
-
-static bool check_channel_layout(const AVCodec *codec,
-                                 uint64_t channel_layout) {
-  const uint64_t *p = codec->channel_layouts;
-  if (!p)
-    return true;
-  while (*p != 0) {
-    if (*p++ == channel_layout)
-      return true;
-  }
-  RKMEDIA_LOGI(
-      "av codec_id [0x%08x] does not support audio channel_layout [%d]\n",
-      codec->id, (int)channel_layout);
-  return false;
-}
-
 bool FFMPEGAudioEncoder::InitConfig(const MediaConfig &cfg) {
   const AudioConfig &ac = cfg.aud_cfg;
   input_fmt = avctx->sample_fmt = SampleFmtToAVSamFmt(ac.sample_info.fmt);
-  if (!check_sample_fmt(av_codec, avctx->sample_fmt))
-    return false;
   avctx->bit_rate = ac.bit_rate;
   avctx->sample_rate = ac.sample_info.sample_rate;
-  if (!check_sample_rate(av_codec, avctx->sample_rate))
+  if (!FFmpegSetCodecChannels(avctx, ac.sample_info.channels)) {
+    RKMEDIA_LOGI("invalid audio channel count: %d\n", ac.sample_info.channels);
     return false;
-  avctx->channels = ac.sample_info.channels;
-  avctx->channel_layout = av_get_default_channel_layout(avctx->channels);
-  if (!check_channel_layout(av_codec, avctx->channel_layout))
-    return false;
+  }
   // avctx->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
   int av_ret = avcodec_open2(avctx, av_codec, NULL);
   if (av_ret < 0) {
@@ -166,8 +120,10 @@ bool FFMPEGAudioEncoder::InitConfig(const MediaConfig &cfg) {
   }
   auto &info = mc.aud_cfg.sample_info;
   frame->nb_samples = info.nb_samples;
-  frame->channels = info.channels;
-  frame->channel_layout = av_get_default_channel_layout(info.channels);
+  if (!FFmpegSetFrameChannels(frame, info.channels)) {
+    RKMEDIA_LOGI("invalid audio frame channel count: %d\n", info.channels);
+    return false;
+  }
   frame->format = input_fmt;
 
   return AudioEncoder::InitConfig(mc);
@@ -185,12 +141,12 @@ int FFMPEGAudioEncoder::SendInput(const std::shared_ptr<MediaBuffer> &input) {
     auto in = std::static_pointer_cast<SampleBuffer>(input);
     if ((av_codec->id == AV_CODEC_ID_AAC) &&
         (in->GetSampleFormat() != SAMPLE_FMT_FLTP)) {
-      SampleInfo sampleinfo;
+      SampleInfo sampleinfo = {};
       sampleinfo.fmt = SAMPLE_FMT_FLTP;
-      sampleinfo.channels = avctx->channels;
+      sampleinfo.channels = FFmpegCodecChannels(avctx);
       sampleinfo.nb_samples = avctx->frame_size;
       // from S16 to FLT
-      int buffer_size = avctx->channels *
+      int buffer_size = FFmpegCodecChannels(avctx) *
                         av_get_bytes_per_sample(avctx->sample_fmt) *
                         avctx->frame_size;
       auto buffer = std::make_shared<easymedia::SampleBuffer>(
@@ -203,7 +159,7 @@ int FFMPEGAudioEncoder::SendInput(const std::shared_ptr<MediaBuffer> &input) {
       conv_AV_SAMPLE_FMT_S16_to_AV_SAMPLE_FMT_FLT(po, pi, is, os,
                                                   po + buffer_size);
 
-      if (avctx->channels > 1) {
+      if (FFmpegCodecChannels(avctx) > 1) {
         // from FLT to FLTP
         auto fltp_buf = std::make_shared<easymedia::SampleBuffer>(
             MediaBuffer::Alloc2(buffer_size), sampleinfo);
@@ -219,8 +175,8 @@ int FFMPEGAudioEncoder::SendInput(const std::shared_ptr<MediaBuffer> &input) {
     if (in->GetSamples() > 0) {
       frame->nb_samples =
           in->GetValidSize() /
-          (avctx->channels * av_get_bytes_per_sample(avctx->sample_fmt));
-      ret = avcodec_fill_audio_frame(frame, avctx->channels, avctx->sample_fmt,
+          (FFmpegCodecChannels(avctx) * av_get_bytes_per_sample(avctx->sample_fmt));
+      ret = avcodec_fill_audio_frame(frame, FFmpegCodecChannels(avctx), avctx->sample_fmt,
                                      (const uint8_t *)in->GetPtr(),
                                      in->GetValidSize(), 0);
       if (ret < 0) {

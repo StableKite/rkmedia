@@ -6,7 +6,7 @@
 
 # vi: set noexpandtab syntax=cmake:
 
-option(DRM_DISPLAY "compile: drm display" OFF)
+option(DRM_DISPLAY "compile: drm display" ${RKMEDIA_FULL_BUILD})
 if(DRM_DISPLAY)
   set(EASY_MEDIA_STREAM_DISPLAY_SOURCE_FILES
       stream/display/drm_disp/drm_utils.cc stream/display/drm_disp/drm_stream.cc

@@ -44,7 +44,7 @@ private:
   size_t Writen(const void *ptr, size_t size, size_t nmemb);
 
 private:
-  SampleInfo sample_info;
+  SampleInfo sample_info = {};
   std::string device;
   snd_pcm_t *alsa_handle;
   size_t frame_size;

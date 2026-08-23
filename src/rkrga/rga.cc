@@ -12,8 +12,11 @@
 #include "filter.h"
 #include "media_config.h"
 
-#include <rga/im2d.h>
-#include <rga/rga.h>
+#include "rga_c_api.h"
+
+#ifdef RKMEDIA_RGA_HAS_IM2D
+#include <im2d.h>
+#endif
 
 #ifdef MOD_TAG
 #undef MOD_TAG
@@ -172,6 +175,150 @@ int get_rga_format(PixelFormat f) {
     return it->second;
   return -1;
 }
+
+#ifdef RKMEDIA_RGA_HAS_IM2D
+static int rga_blit_im2d_once(const std::shared_ptr<ImageBuffer> &src,
+                              const std::shared_ptr<ImageBuffer> &dst,
+                              ImageRect *src_rect, ImageRect *dst_rect,
+                              int rotate, FlipEnum flip, bool use_fd) {
+  const int src_format = get_rga_format(src->GetPixelFormat());
+  const int dst_format = get_rga_format(dst->GetPixelFormat());
+  if (src_format < 0 || dst_format < 0)
+    return -EINVAL;
+
+  rga_buffer_handle_t src_handle = 0;
+  rga_buffer_handle_t dst_handle = 0;
+  if (use_fd) {
+    if (src->GetFD() < 0 || dst->GetFD() < 0)
+      return -EINVAL;
+    src_handle = importbuffer_fd(src->GetFD(), static_cast<int>(src->GetSize()));
+    dst_handle = importbuffer_fd(dst->GetFD(), static_cast<int>(dst->GetSize()));
+  } else {
+    if (!src->GetPtr() || !dst->GetPtr())
+      return -EINVAL;
+    src_handle = importbuffer_virtualaddr(
+        src->GetPtr(), static_cast<int>(src->GetSize()));
+    dst_handle = importbuffer_virtualaddr(
+        dst->GetPtr(), static_cast<int>(dst->GetSize()));
+  }
+
+  if (!src_handle || !dst_handle) {
+    RKMEDIA_LOGI("IM2D %s import failed: src=%llu dst=%llu\n",
+                 use_fd ? "dma-buf" : "virtual",
+                 static_cast<unsigned long long>(src_handle),
+                 static_cast<unsigned long long>(dst_handle));
+    if (src_handle)
+      (void)releasebuffer_handle(src_handle);
+    if (dst_handle)
+      (void)releasebuffer_handle(dst_handle);
+    return -EINVAL;
+  }
+
+  rga_buffer_t src_buf = wrapbuffer_handle(
+      src_handle, src->GetWidth(), src->GetHeight(), src_format,
+      src->GetVirWidth(), src->GetVirHeight());
+  rga_buffer_t dst_buf = wrapbuffer_handle(
+      dst_handle, dst->GetWidth(), dst->GetHeight(), dst_format,
+      dst->GetVirWidth(), dst->GetVirHeight());
+
+  im_rect srect = {};
+  im_rect drect = {};
+  if (src_rect) {
+    srect.x = src_rect->x;
+    srect.y = src_rect->y;
+    srect.width = src_rect->w;
+    srect.height = src_rect->h;
+  } else {
+    srect.width = src->GetWidth();
+    srect.height = src->GetHeight();
+  }
+  if (dst_rect) {
+    drect.x = dst_rect->x;
+    drect.y = dst_rect->y;
+    drect.width = dst_rect->w;
+    drect.height = dst_rect->h;
+  } else {
+    drect.width = dst->GetWidth();
+    drect.height = dst->GetHeight();
+  }
+
+  int usage = IM_SYNC;
+  switch (rotate) {
+  case 90:
+    usage |= IM_HAL_TRANSFORM_ROT_90;
+    break;
+  case 180:
+    usage |= IM_HAL_TRANSFORM_ROT_180;
+    break;
+  case 270:
+    usage |= IM_HAL_TRANSFORM_ROT_270;
+    break;
+  default:
+    if (flip == FLIP_H)
+      usage |= IM_HAL_TRANSFORM_FLIP_H;
+    else if (flip == FLIP_V)
+      usage |= IM_HAL_TRANSFORM_FLIP_V;
+    else if (flip == FLIP_HV)
+      usage |= IM_HAL_TRANSFORM_ROT_180;
+    break;
+  }
+
+  // Validate the user-visible geometry/format before submitting the request.
+  // This makes small-image/stride failures actionable instead of collapsing
+  // them into the generic RockchipRga EINVAL returned by the kernel path.
+  IM_STATUS status = imcheck(src_buf, dst_buf, srect, drect);
+  if (status == IM_STATUS_NOERROR) {
+    rga_buffer_t pat = {};
+    im_rect prect = {};
+    status = improcess(src_buf, dst_buf, pat, srect, drect, prect, -1, nullptr,
+                       nullptr, usage);
+  } else {
+    RKMEDIA_LOGI("IM2D %s parameter check failed: status=%d (%s)\n",
+                 use_fd ? "dma-buf" : "virtual",
+                 static_cast<int>(status), imStrError(status));
+  }
+  const IM_STATUS dst_release = releasebuffer_handle(dst_handle);
+  const IM_STATUS src_release = releasebuffer_handle(src_handle);
+  if (status != IM_STATUS_SUCCESS) {
+    RKMEDIA_LOGI("IM2D %s path failed: status=%d (%s)\n",
+                 use_fd ? "dma-buf" : "virtual",
+                 static_cast<int>(status), imStrError(status));
+    return -EINVAL;
+  }
+  if (src_release != IM_STATUS_SUCCESS || dst_release != IM_STATUS_SUCCESS) {
+    RKMEDIA_LOGI("IM2D buffer release warning: src=%d dst=%d\n",
+                 static_cast<int>(src_release), static_cast<int>(dst_release));
+  }
+  return 0;
+}
+
+static int rga_blit_im2d(const std::shared_ptr<ImageBuffer> &src,
+                         const std::shared_ptr<ImageBuffer> &dst,
+                         ImageRect *src_rect, ImageRect *dst_rect, int rotate,
+                         FlipEnum flip) {
+  if (src->GetFD() >= 0 && dst->GetFD() >= 0) {
+    const int fd_ret =
+        rga_blit_im2d_once(src, dst, src_rect, dst_rect, rotate, flip, true);
+    if (fd_ret == 0) {
+      RKMEDIA_LOGI("RockchipRga legacy blit rejected request; IM2D dma-buf "
+                   "fallback succeeded\n");
+      return 0;
+    }
+  }
+
+  if (src->GetPtr() && dst->GetPtr()) {
+    const int va_ret =
+        rga_blit_im2d_once(src, dst, src_rect, dst_rect, rotate, flip, false);
+    if (va_ret == 0) {
+      RKMEDIA_LOGI("RockchipRga legacy blit rejected request; IM2D virtual "
+                   "fallback succeeded\n");
+      return 0;
+    }
+  }
+
+  return -EINVAL;
+}
+#endif
 
 int RgaFilter::IoCtrl(unsigned long int request, ...) {
   int ret = 0;
@@ -426,6 +573,10 @@ int rga_blit(std::shared_ptr<ImageBuffer> src, std::shared_ptr<ImageBuffer> dst,
     ret = RgaFilter::gRkRga.RkRgaCollorFill(&dst_info);
   else
     ret = RgaFilter::gRkRga.RkRgaBlit(&src_info, &dst_info, NULL);
+#ifdef RKMEDIA_RGA_HAS_IM2D
+  if (ret && !hide)
+    ret = rga_blit_im2d(src, dst, src_rect, dst_rect, rotate, flip);
+#endif
   if (ret) {
     dst->SetValidSize(0);
     RKMEDIA_LOGI("Fail to RkRgaBlit, ret=%d\n", ret);

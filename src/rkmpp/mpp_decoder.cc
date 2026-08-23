@@ -364,6 +364,24 @@ int MPPDecoder::Process(const std::shared_ptr<MediaBuffer> &input,
       RKMEDIA_LOGI("Failed mpp_frame_init (ret = %d)\n", ret);
       goto out;
     }
+
+    // Advanced MJPEG decode uses a caller-supplied output frame.  Carry the
+    // ImageBuffer geometry/format into MppFrame when it is known so modern
+    // MPP can validate the external slot against the requested output format.
+    if (coding_type == MPP_VIDEO_CodingMJPEG && output->GetType() == Type::Image) {
+      auto image_output = std::static_pointer_cast<ImageBuffer>(output);
+      const ImageInfo &info = image_output->GetImageInfo();
+      const auto mpp_fmt = ConvertToMppPixFmt(info.pix_fmt);
+      if (info.width > 0 && info.height > 0 && info.vir_width > 0 &&
+          info.vir_height > 0 && mpp_fmt >= 0) {
+        mpp_frame_set_width(frame, info.width);
+        mpp_frame_set_height(frame, info.height);
+        mpp_frame_set_hor_stride(frame, info.vir_width);
+        mpp_frame_set_ver_stride(frame, info.vir_height);
+        mpp_frame_set_fmt(frame, static_cast<MppFrameFormat>(mpp_fmt));
+      }
+    }
+
     mpp_frame_set_buffer(frame, mpp_buf);
     mpp_buffer_put(mpp_buf);
     mpp_buf = NULL;
@@ -520,6 +538,18 @@ RETRY_GET_FRAME:
       errno = ENOMEM;
       goto out;
     }
+
+    // MPP may mark the final decoded image itself as EOS.  Do not discard
+    // that image: short streams (including one-frame validation streams)
+    // can otherwise return only an empty EOF buffer to the caller.
+    const MppBuffer frame_buffer = mpp_frame_get_buffer(mppframe);
+    if (frame_buffer && mpp_buffer_get_size(frame_buffer) > 0) {
+      if (SetImageBufferWithMppFrame(mb, mpp_ctx, mppframe))
+        goto out;
+      mb->SetEOF(true);
+      return mb;
+    }
+
     mb->SetUSTimeStamp(mpp_frame_get_pts(mppframe));
     mb->SetEOF(true);
     mpp_frame_deinit(&mppframe);

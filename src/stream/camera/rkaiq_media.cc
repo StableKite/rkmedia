@@ -5,9 +5,113 @@
 #include "rkaiq_media.h"
 #include "utils.h"
 
-static media_entity *media_get_entity_by_name_rk(struct media_device *device,
-                                                 const char *name) {
-  return media_get_entity_by_name(device, name, strlen(name));
+#include <fcntl.h>
+#include <sys/ioctl.h>
+
+#include <cerrno>
+#include <cstdio>
+#include <cstring>
+#include <new>
+
+static std::string MediaEntityDevname(const struct media_entity_desc &info) {
+  if (info.dev.major == 0)
+    return "";
+
+  char path[128];
+  snprintf(path, sizeof(path), "/sys/dev/char/%u:%u/uevent", info.dev.major,
+           info.dev.minor);
+  FILE *fp = fopen(path, "re");
+  if (!fp)
+    return "";
+
+  char line[256];
+  std::string devname;
+  while (fgets(line, sizeof(line), fp)) {
+    static const char prefix[] = "DEVNAME=";
+    if (strncmp(line, prefix, sizeof(prefix) - 1) != 0)
+      continue;
+    char *value = line + sizeof(prefix) - 1;
+    value[strcspn(value, "\r\n")] = '\0';
+    if (*value)
+      devname = std::string("/dev/") + value;
+    break;
+  }
+  fclose(fp);
+  return devname;
+}
+
+static RkMediaDevice *MediaDeviceNew(const char *path) {
+  RkMediaDevice *device = new (std::nothrow) RkMediaDevice();
+  if (!device)
+    return nullptr;
+  memset(&device->info, 0, sizeof(device->info));
+  device->fd = open(path, O_RDWR | O_CLOEXEC);
+  if (device->fd < 0)
+    device->fd = open(path, O_RDONLY | O_CLOEXEC);
+  if (device->fd < 0) {
+    delete device;
+    return nullptr;
+  }
+  return device;
+}
+
+static int MediaDeviceEnumerate(RkMediaDevice *device) {
+  if (ioctl(device->fd, MEDIA_IOC_DEVICE_INFO, &device->info) < 0)
+    return -errno;
+
+  device->entities.clear();
+  __u32 id = 0;
+  for (;;) {
+    RkMediaEntity entity{};
+    entity.info.id = id | MEDIA_ENT_ID_FLAG_NEXT;
+    if (ioctl(device->fd, MEDIA_IOC_ENUM_ENTITIES, &entity.info) < 0) {
+      if (errno == EINVAL)
+        break;
+      return -errno;
+    }
+    id = entity.info.id;
+    entity.devname = MediaEntityDevname(entity.info);
+    device->entities.push_back(entity);
+  }
+  return 0;
+}
+
+static void MediaDeviceUnref(RkMediaDevice *device) {
+  if (!device)
+    return;
+  if (device->fd >= 0)
+    close(device->fd);
+  delete device;
+}
+
+static RkMediaEntity *MediaGetEntityByName(RkMediaDevice *device,
+                                            const char *name) {
+  for (auto &entity : device->entities) {
+    if (strncmp(entity.info.name, name, sizeof(entity.info.name)) == 0 &&
+        strlen(name) < sizeof(entity.info.name))
+      return &entity;
+  }
+  return nullptr;
+}
+
+static bool ParseIndexedMediaModel(const char *model, const char *prefix,
+                                   int *id) {
+  const size_t prefix_len = strlen(prefix);
+  if (strncmp(model, prefix, prefix_len) != 0)
+    return false;
+  const char *suffix = model + prefix_len;
+  if (*suffix == '\0') {
+    *id = 0;
+    return true;
+  }
+  char *end = nullptr;
+  errno = 0;
+  long value = strtol(suffix, &end, 10);
+  if (errno != 0 || end == suffix || *end != '\0' || value < 0 ||
+      value >= MAX_CAM_NUM)
+    return false;
+  *id = static_cast<int>(value);
+  return true;
 }
 
 int RKAiqMedia::SetCameraOrder(int idx) {
@@ -30,7 +134,7 @@ void RKAiqMedia::BindCameraWithIsp() {
   for (int i = 0; i < MAX_CAM_NUM; i++) {
     free_cam_id2ispp_id = ISP_ORDER_FREE;
     if (media_info[i].isp.model_idx < 0 || media_info[i].ispp.model_idx < 0) {
-      break;
+      continue;
     }
     for (int j = 0; j < MAX_CAM_NUM; j++) {
       if (cam_id2ispp_id[j] == ISP_ORDER_OCCUPY &&
@@ -48,44 +152,25 @@ void RKAiqMedia::BindCameraWithIsp() {
   }
 }
 
-std::string RKAiqMedia::GetSensorName(struct media_device *device) {
-  std::string sensor_name;
-  media_entity *entity = NULL;
-  const struct media_entity_desc *entity_info;
-  uint32_t nents = media_get_entities_count(device);
-  for (uint32_t j = 0; j < nents; ++j) {
-    entity = media_get_entity(device, j);
-    entity_info = media_entity_get_info(entity);
-    if ((NULL != entity_info) &&
-        (entity_info->type == MEDIA_ENT_T_V4L2_SUBDEV_SENSOR)) {
-      sensor_name = entity_info->name;
-      break;
-    }
+std::string RKAiqMedia::GetSensorName(RkMediaDevice *device) {
+  for (const auto &entity : device->entities) {
+    if (entity.info.type == MEDIA_ENT_T_V4L2_SUBDEV_SENSOR)
+      return entity.info.name;
   }
-  return sensor_name;
+  return "";
 }
 
-int RKAiqMedia::IsLinkSensor(struct media_device *device) {
-  int link_sensor = 0;
-  media_entity *entity = NULL;
-  const struct media_entity_desc *entity_info;
-  uint32_t nents = media_get_entities_count(device);
-  for (uint32_t j = 0; j < nents; ++j) {
-    entity = media_get_entity(device, j);
-    entity_info = media_entity_get_info(entity);
-    if ((NULL != entity_info) &&
-        (entity_info->type == MEDIA_ENT_T_V4L2_SUBDEV_SENSOR)) {
-      link_sensor = 1;
-      break;
-    }
+int RKAiqMedia::IsLinkSensor(RkMediaDevice *device) {
+  for (const auto &entity : device->entities) {
+    if (entity.info.type == MEDIA_ENT_T_V4L2_SUBDEV_SENSOR)
+      return 1;
   }
-
-  return link_sensor;
+  return 0;
 }
 
-void RKAiqMedia::GetIsppSubDevs(int id, struct media_device *device,
+void RKAiqMedia::GetIsppSubDevs(int id, RkMediaDevice *device,
                                 const char *devpath) {
-  media_entity *entity = NULL;
+  RkMediaEntity *entity = nullptr;
   const char *entity_name = NULL;
   ispp_info_t *ispp_info = NULL;
 
@@ -107,58 +192,58 @@ void RKAiqMedia::GetIsppSubDevs(int id, struct media_device *device,
   ispp_info->model_idx = id;
   ispp_info->media_dev_path = devpath;
 
-  entity = media_get_entity_by_name_rk(device, "rkispp_input_image");
+  entity = MediaGetEntityByName(device, "rkispp_input_image");
   if (entity) {
-    entity_name = media_entity_get_devname(entity);
+    entity_name = entity->devname.empty() ? nullptr : entity->devname.c_str();
     if (entity_name) {
       ispp_info->pp_input_image_path = entity_name;
     }
   }
-  entity = media_get_entity_by_name_rk(device, "rkispp_m_bypass");
+  entity = MediaGetEntityByName(device, "rkispp_m_bypass");
   if (entity) {
-    entity_name = media_entity_get_devname(entity);
+    entity_name = entity->devname.empty() ? nullptr : entity->devname.c_str();
     if (entity_name) {
       ispp_info->pp_m_bypass_path = entity_name;
     }
   }
-  entity = media_get_entity_by_name_rk(device, "rkispp_scale0");
+  entity = MediaGetEntityByName(device, "rkispp_scale0");
   if (entity) {
-    entity_name = media_entity_get_devname(entity);
+    entity_name = entity->devname.empty() ? nullptr : entity->devname.c_str();
     if (entity_name) {
       ispp_info->pp_scale0_path = entity_name;
     }
   }
-  entity = media_get_entity_by_name_rk(device, "rkispp_scale1");
+  entity = MediaGetEntityByName(device, "rkispp_scale1");
   if (entity) {
-    entity_name = media_entity_get_devname(entity);
+    entity_name = entity->devname.empty() ? nullptr : entity->devname.c_str();
     if (entity_name) {
       ispp_info->pp_scale1_path = entity_name;
     }
   }
-  entity = media_get_entity_by_name_rk(device, "rkispp_scale2");
+  entity = MediaGetEntityByName(device, "rkispp_scale2");
   if (entity) {
-    entity_name = media_entity_get_devname(entity);
+    entity_name = entity->devname.empty() ? nullptr : entity->devname.c_str();
     if (entity_name) {
       ispp_info->pp_scale2_path = entity_name;
     }
   }
-  entity = media_get_entity_by_name_rk(device, "rkispp_input_params");
+  entity = MediaGetEntityByName(device, "rkispp_input_params");
   if (entity) {
-    entity_name = media_entity_get_devname(entity);
+    entity_name = entity->devname.empty() ? nullptr : entity->devname.c_str();
     if (entity_name) {
       ispp_info->pp_input_params_path = entity_name;
     }
   }
-  entity = media_get_entity_by_name_rk(device, "rkispp-stats");
+  entity = MediaGetEntityByName(device, "rkispp-stats");
   if (entity) {
-    entity_name = media_entity_get_devname(entity);
+    entity_name = entity->devname.empty() ? nullptr : entity->devname.c_str();
     if (entity_name) {
       ispp_info->pp_stats_path = entity_name;
     }
   }
-  entity = media_get_entity_by_name_rk(device, "rkispp-subdev");
+  entity = MediaGetEntityByName(device, "rkispp-subdev");
   if (entity) {
-    entity_name = media_entity_get_devname(entity);
+    entity_name = entity->devname.empty() ? nullptr : entity->devname.c_str();
     if (entity_name) {
       ispp_info->pp_dev_path = entity_name;
     }
@@ -168,13 +253,13 @@ void RKAiqMedia::GetIsppSubDevs(int id, struct media_device *device,
                device->info.model, id, ispp_info->pp_dev_path.c_str());
 }
 
-void RKAiqMedia::GetIspSubDevs(int id, struct media_device *device,
+void RKAiqMedia::GetIspSubDevs(int id, RkMediaDevice *device,
                                const char *devpath) {
-  media_entity *entity = NULL;
+  RkMediaEntity *entity = nullptr;
   const char *entity_name = NULL;
   isp_info_t *isp_info = NULL;
 
-  if (id >= MAX_CAM_NUM) {
+  if (id >= MAX_CAM_NUM || id < 0) {
     RKMEDIA_LOGW("RKAIQ: path %s set id(%d) over max(%d)!\n", devpath, id,
                  MAX_CAM_NUM - 1);
     return;
@@ -198,122 +283,122 @@ void RKAiqMedia::GetIspSubDevs(int id, struct media_device *device,
   isp_info->model_idx = id;
   isp_info->media_dev_path = devpath;
 
-  entity = media_get_entity_by_name_rk(device, "rkisp-isp-subdev");
+  entity = MediaGetEntityByName(device, "rkisp-isp-subdev");
   if (entity) {
-    entity_name = media_entity_get_devname(entity);
+    entity_name = entity->devname.empty() ? nullptr : entity->devname.c_str();
     if (entity_name) {
       isp_info->isp_dev_path = entity_name;
     }
   }
 
-  entity = media_get_entity_by_name_rk(device, "rkisp-csi-subdev");
+  entity = MediaGetEntityByName(device, "rkisp-csi-subdev");
   if (entity) {
-    entity_name = media_entity_get_devname(entity);
+    entity_name = entity->devname.empty() ? nullptr : entity->devname.c_str();
     if (entity_name) {
       isp_info->csi_dev_path = entity_name;
     }
   }
-  entity = media_get_entity_by_name_rk(device, "rkisp-mpfbc-subdev");
+  entity = MediaGetEntityByName(device, "rkisp-mpfbc-subdev");
   if (entity) {
-    entity_name = media_entity_get_devname(entity);
+    entity_name = entity->devname.empty() ? nullptr : entity->devname.c_str();
     if (entity_name) {
       isp_info->mpfbc_dev_path = entity_name;
     }
   }
-  entity = media_get_entity_by_name_rk(device, "rkisp_mainpath");
+  entity = MediaGetEntityByName(device, "rkisp_mainpath");
   if (entity) {
-    entity_name = media_entity_get_devname(entity);
+    entity_name = entity->devname.empty() ? nullptr : entity->devname.c_str();
     if (entity_name) {
       isp_info->main_path = entity_name;
     }
   }
-  entity = media_get_entity_by_name_rk(device, "rkisp_selfpath");
+  entity = MediaGetEntityByName(device, "rkisp_selfpath");
   if (entity) {
-    entity_name = media_entity_get_devname(entity);
+    entity_name = entity->devname.empty() ? nullptr : entity->devname.c_str();
     if (entity_name) {
       isp_info->self_path = entity_name;
     }
   }
-  entity = media_get_entity_by_name_rk(device, "rkisp_rawwr0");
+  entity = MediaGetEntityByName(device, "rkisp_rawwr0");
   if (entity) {
-    entity_name = media_entity_get_devname(entity);
+    entity_name = entity->devname.empty() ? nullptr : entity->devname.c_str();
     if (entity_name) {
       isp_info->rawwr0_path = entity_name;
     }
   }
-  entity = media_get_entity_by_name_rk(device, "rkisp_rawwr1");
+  entity = MediaGetEntityByName(device, "rkisp_rawwr1");
   if (entity) {
-    entity_name = media_entity_get_devname(entity);
+    entity_name = entity->devname.empty() ? nullptr : entity->devname.c_str();
     if (entity_name) {
       isp_info->rawwr1_path = entity_name;
     }
   }
-  entity = media_get_entity_by_name_rk(device, "rkisp_rawwr2");
+  entity = MediaGetEntityByName(device, "rkisp_rawwr2");
   if (entity) {
-    entity_name = media_entity_get_devname(entity);
+    entity_name = entity->devname.empty() ? nullptr : entity->devname.c_str();
     if (entity_name) {
       isp_info->rawwr2_path = entity_name;
     }
   }
-  entity = media_get_entity_by_name_rk(device, "rkisp_rawwr3");
+  entity = MediaGetEntityByName(device, "rkisp_rawwr3");
   if (entity) {
-    entity_name = media_entity_get_devname(entity);
+    entity_name = entity->devname.empty() ? nullptr : entity->devname.c_str();
     if (entity_name) {
       isp_info->rawwr3_path = entity_name;
     }
   }
-  entity = media_get_entity_by_name_rk(device, "rkisp_dmapath");
+  entity = MediaGetEntityByName(device, "rkisp_dmapath");
   if (entity) {
-    entity_name = media_entity_get_devname(entity);
+    entity_name = entity->devname.empty() ? nullptr : entity->devname.c_str();
     if (entity_name) {
       isp_info->dma_path = entity_name;
     }
   }
-  entity = media_get_entity_by_name_rk(device, "rkisp_rawrd0_m");
+  entity = MediaGetEntityByName(device, "rkisp_rawrd0_m");
   if (entity) {
-    entity_name = media_entity_get_devname(entity);
+    entity_name = entity->devname.empty() ? nullptr : entity->devname.c_str();
     if (entity_name) {
       isp_info->rawrd0_m_path = entity_name;
     }
   }
-  entity = media_get_entity_by_name_rk(device, "rkisp_rawrd1_l");
+  entity = MediaGetEntityByName(device, "rkisp_rawrd1_l");
   if (entity) {
-    entity_name = media_entity_get_devname(entity);
+    entity_name = entity->devname.empty() ? nullptr : entity->devname.c_str();
     if (entity_name) {
       isp_info->rawrd1_l_path = entity_name;
     }
   }
-  entity = media_get_entity_by_name_rk(device, "rkisp_rawrd2_s");
+  entity = MediaGetEntityByName(device, "rkisp_rawrd2_s");
   if (entity) {
-    entity_name = media_entity_get_devname(entity);
+    entity_name = entity->devname.empty() ? nullptr : entity->devname.c_str();
     if (entity_name) {
       isp_info->rawrd2_s_path = entity_name;
     }
   }
-  entity = media_get_entity_by_name_rk(device, "rkisp-statistics");
+  entity = MediaGetEntityByName(device, "rkisp-statistics");
   if (entity) {
-    entity_name = media_entity_get_devname(entity);
+    entity_name = entity->devname.empty() ? nullptr : entity->devname.c_str();
     if (entity_name) {
       isp_info->stats_path = entity_name;
     }
   }
-  entity = media_get_entity_by_name_rk(device, "rkisp-input-params");
+  entity = MediaGetEntityByName(device, "rkisp-input-params");
   if (entity) {
-    entity_name = media_entity_get_devname(entity);
+    entity_name = entity->devname.empty() ? nullptr : entity->devname.c_str();
     if (entity_name) {
       isp_info->input_params_path = entity_name;
     }
   }
-  entity = media_get_entity_by_name_rk(device, "rkisp-mipi-luma");
+  entity = MediaGetEntityByName(device, "rkisp-mipi-luma");
   if (entity) {
-    entity_name = media_entity_get_devname(entity);
+    entity_name = entity->devname.empty() ? nullptr : entity->devname.c_str();
     if (entity_name) {
       isp_info->mipi_luma_path = entity_name;
     }
   }
-  entity = media_get_entity_by_name_rk(device, "rockchip-mipi-dphy-rx");
+  entity = MediaGetEntityByName(device, "rockchip-mipi-dphy-rx");
   if (entity) {
-    entity_name = media_entity_get_devname(entity);
+    entity_name = entity->devname.empty() ? nullptr : entity->devname.c_str();
     if (entity_name) {
       isp_info->mipi_dphy_rx_path = entity_name;
     }
@@ -323,10 +408,10 @@ void RKAiqMedia::GetIspSubDevs(int id, struct media_device *device,
                device->info.model, id, isp_info->isp_dev_path.c_str());
 }
 
-void RKAiqMedia::GetCifSubDevs(int id, struct media_device *device,
+void RKAiqMedia::GetCifSubDevs(int id, RkMediaDevice *device,
                                const char *devpath) {
   (void)id;
-  media_entity *entity = NULL;
+  RkMediaEntity *entity = nullptr;
   const char *entity_name = NULL;
   int index = 0;
   cif_info_t *cif_info = nullptr;
@@ -357,73 +442,73 @@ void RKAiqMedia::GetCifSubDevs(int id, struct media_device *device,
     cif_info->sensor_name = GetSensorName(device);
   cif_info->media_dev_path = devpath;
 
-  entity = media_get_entity_by_name_rk(device, "stream_cif_mipi_id0");
+  entity = MediaGetEntityByName(device, "stream_cif_mipi_id0");
   if (entity) {
-    entity_name = media_entity_get_devname(entity);
+    entity_name = entity->devname.empty() ? nullptr : entity->devname.c_str();
     if (entity_name) {
       cif_info->mipi_id0 = entity_name;
     }
   }
 
-  entity = media_get_entity_by_name_rk(device, "stream_cif_mipi_id1");
+  entity = MediaGetEntityByName(device, "stream_cif_mipi_id1");
   if (entity) {
-    entity_name = media_entity_get_devname(entity);
+    entity_name = entity->devname.empty() ? nullptr : entity->devname.c_str();
     if (entity_name) {
       cif_info->mipi_id1 = entity_name;
     }
   }
 
-  entity = media_get_entity_by_name_rk(device, "stream_cif_mipi_id2");
+  entity = MediaGetEntityByName(device, "stream_cif_mipi_id2");
   if (entity) {
-    entity_name = media_entity_get_devname(entity);
+    entity_name = entity->devname.empty() ? nullptr : entity->devname.c_str();
     if (entity_name) {
       cif_info->mipi_id2 = entity_name;
     }
   }
 
-  entity = media_get_entity_by_name_rk(device, "stream_cif_mipi_id3");
+  entity = MediaGetEntityByName(device, "stream_cif_mipi_id3");
   if (entity) {
-    entity_name = media_entity_get_devname(entity);
+    entity_name = entity->devname.empty() ? nullptr : entity->devname.c_str();
     if (entity_name) {
       cif_info->mipi_id3 = entity_name;
     }
   }
 
-  entity = media_get_entity_by_name_rk(device, "rkcif-mipi-luma");
+  entity = MediaGetEntityByName(device, "rkcif-mipi-luma");
   if (entity) {
-    entity_name = media_entity_get_devname(entity);
+    entity_name = entity->devname.empty() ? nullptr : entity->devname.c_str();
     if (entity_name) {
       cif_info->mipi_luma_path = entity_name;
     }
   }
 
-  entity = media_get_entity_by_name_rk(device, "rockchip-mipi-csi2");
+  entity = MediaGetEntityByName(device, "rockchip-mipi-csi2");
   if (entity) {
-    entity_name = media_entity_get_devname(entity);
+    entity_name = entity->devname.empty() ? nullptr : entity->devname.c_str();
     if (entity_name) {
       cif_info->mipi_csi2_sd_path = entity_name;
     }
   }
 
-  entity = media_get_entity_by_name_rk(device, "rkcif-lvds-subdev");
+  entity = MediaGetEntityByName(device, "rkcif-lvds-subdev");
   if (entity) {
-    entity_name = media_entity_get_devname(entity);
+    entity_name = entity->devname.empty() ? nullptr : entity->devname.c_str();
     if (entity_name) {
       cif_info->lvds_sd_path = entity_name;
     }
   }
 
-  entity = media_get_entity_by_name_rk(device, "rkcif-lite-lvds-subdev");
+  entity = MediaGetEntityByName(device, "rkcif-lite-lvds-subdev");
   if (entity) {
-    entity_name = media_entity_get_devname(entity);
+    entity_name = entity->devname.empty() ? nullptr : entity->devname.c_str();
     if (entity_name) {
       cif_info->lvds_sd_path = entity_name;
     }
   }
 
-  entity = media_get_entity_by_name_rk(device, "rockchip-mipi-dphy-rx");
+  entity = MediaGetEntityByName(device, "rockchip-mipi-dphy-rx");
   if (entity) {
-    entity_name = media_entity_get_devname(entity);
+    entity_name = entity->devname.empty() ? nullptr : entity->devname.c_str();
     if (entity_name) {
       cif_info->mipi_dphy_rx_path = entity_name;
     }
@@ -431,45 +516,40 @@ void RKAiqMedia::GetCifSubDevs(int id, struct media_device *device,
 }
 
 int RKAiqMedia::GetMediaInfo() {
-  struct media_device *device = NULL;
-  int ret;
+  int ret = 0;
   char sys_path[64];
-  unsigned int index = 0;
 
-  while (index < MAX_MEDIA_NUM) {
-    snprintf(sys_path, 64, "/dev/media%d", index++);
+  for (unsigned int index = 0; index < MAX_MEDIA_NUM; ++index) {
+    snprintf(sys_path, sizeof(sys_path), "/dev/media%u", index);
     if (access(sys_path, F_OK))
       continue;
 
     RKMEDIA_LOGI("RKAIQ: parsing %s\n", sys_path);
 
-    device = media_device_new(sys_path);
-    if (!device)
-      return -ENOMEM;
+    RkMediaDevice *device = MediaDeviceNew(sys_path);
+    if (!device) {
+      RKMEDIA_LOGW("RKAIQ: cannot open %s: %s\n", sys_path, strerror(errno));
+      continue;
+    }
 
-    ret = media_device_enumerate(device);
+    ret = MediaDeviceEnumerate(device);
     if (ret) {
-      media_device_unref(device);
-      return ret;
+      RKMEDIA_LOGW("RKAIQ: cannot enumerate %s: %d\n", sys_path, ret);
+      MediaDeviceUnref(device);
+      continue;
     }
 
-    if (strcmp(device->info.model, "rkispp0") == 0 ||
-        strcmp(device->info.model, "rkispp") == 0) {
-      GetIsppSubDevs(0, device, sys_path);
-    } else if (strcmp(device->info.model, "rkispp1") == 0) {
-      GetIsppSubDevs(1, device, sys_path);
-    } else if (strcmp(device->info.model, "rkisp0") == 0 ||
-               strcmp(device->info.model, "rkisp") == 0) {
-      GetIspSubDevs(0, device, sys_path);
-    } else if (strcmp(device->info.model, "rkisp1") == 0) {
-      GetIspSubDevs(1, device, sys_path);
-    } else if (strcmp(device->info.model, "rkcif") == 0 ||
-               strcmp(device->info.model, "rkcif_mipi_lvds") == 0 ||
-               strcmp(device->info.model, "rkcif_lite_mipi_lvds") == 0) {
-      GetCifSubDevs(index, device, sys_path);
+    int model_id = -1;
+    if (ParseIndexedMediaModel(device->info.model, "rkispp", &model_id)) {
+      GetIsppSubDevs(model_id, device, sys_path);
+    } else if (ParseIndexedMediaModel(device->info.model, "rkisp",
+                                      &model_id)) {
+      GetIspSubDevs(model_id, device, sys_path);
+    } else if (strncmp(device->info.model, "rkcif", 5) == 0) {
+      GetCifSubDevs(-1, device, sys_path);
     }
 
-    media_device_unref(device);
+    MediaDeviceUnref(device);
   }
   BindCameraWithIsp();
   return ret;
@@ -581,9 +661,6 @@ std::string RKAiqMedia::GetVideoNode(int camera_id, const char *chn_name) {
   if (camera_id >= MAX_CAM_NUM || camera_id < 0)
     return "";
 
-  if (camera_id >= 2) {
-    RKMEDIA_LOGW("video node may only support 2 sensor!\n");
-  }
 
   int idx = cam_id2ispp_id[camera_id];
   if (idx >= MAX_CAM_NUM || idx < 0)

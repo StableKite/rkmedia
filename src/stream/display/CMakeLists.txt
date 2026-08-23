@@ -6,7 +6,11 @@
 
 # vi: set noexpandtab syntax=cmake:
 
-if(LIBDRM_FOUND)
+if(DRM_DISPLAY)
+  if(NOT LIBDRM_FOUND)
+    message(FATAL_ERROR
+      "DRM_DISPLAY=ON requires libdrm development headers and pkg-config metadata")
+  endif()
   add_subdirectory(drm_disp)
 endif()
 

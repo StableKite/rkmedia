@@ -26,7 +26,7 @@ struct rkAUDIO_VQE_S {
   AUDIO_QUEUE_S *in_queue;  /* for before process */
   AUDIO_QUEUE_S *out_queue; /* for after process */
   VQE_CONFIG_S stVqeConfig;
-  SampleInfo sample_info;
+  SampleInfo sample_info = {};
   RKAP_Handle ap_handle;
   AI_LAYOUT_E layout;
 };

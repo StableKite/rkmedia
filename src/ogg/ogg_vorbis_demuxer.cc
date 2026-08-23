@@ -105,7 +105,7 @@ std::shared_ptr<MediaBuffer> OggVorbisDemuxer::Read(size_t request_size) {
   if (!pcmout)
     return nullptr;
   MediaBuffer mb(pcmout, request_size, -1, pcmout, local_free);
-  SampleInfo empty_info;
+  SampleInfo empty_info = {};
   memset(&empty_info, 0, sizeof(empty_info));
   std::shared_ptr<SampleBuffer> sb =
       std::make_shared<SampleBuffer>(mb, empty_info);

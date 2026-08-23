@@ -6,19 +6,19 @@
 
 # vi: set noexpandtab syntax=cmake:
 
-option(OGGVORBIS "" OFF)
+option(OGGVORBIS "compile: Ogg/Vorbis support" ${RKMEDIA_FULL_BUILD})
 if(OGGVORBIS)
   pkg_check_modules(LIBOGG REQUIRED ogg)
   pkg_check_modules(LIBVORBIS REQUIRED vorbis)
 endif()
 
-option(OGGVORBIS_DEMUXER "compile: oggvorbis_demuxer" OFF)
+option(OGGVORBIS_DEMUXER "compile: oggvorbis_demuxer" ${RKMEDIA_FULL_BUILD})
 if(OGGVORBIS_DEMUXER)
   set(EASY_MEDIA_OGG_SOURCE_FILES ogg/ogg_vorbis_demuxer.cc)
   set(EASY_MEDIA_OGG_LIBS vorbisfile)
 endif(OGGVORBIS_DEMUXER)
 
-option(OGGVORBIS_MUXER "" OFF)
+option(OGGVORBIS_MUXER "compile: ogg vorbis muxer" ${RKMEDIA_FULL_BUILD})
 if(OGGVORBIS_MUXER)
   option(VORBIS_ENCODER "compile: libvorbis encoder" ON)
   if(VORBIS_ENCODER)

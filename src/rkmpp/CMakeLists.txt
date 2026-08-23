@@ -8,14 +8,14 @@
 
 set(EASY_MEDIA_RKMPP_SOURCE_FILES rkmpp/mpp_inc.cc)
 
-option(RKMPP_ENCODER "compile: rkmpp encode wrapper" OFF)
+option(RKMPP_ENCODER "compile: rkmpp encode wrapper" ${RKMEDIA_FULL_BUILD})
 if(RKMPP_ENCODER)
   set(EASY_MEDIA_RKMPP_SOURCE_FILES ${EASY_MEDIA_RKMPP_SOURCE_FILES}
                                     rkmpp/mpp_encoder.cc
                                     rkmpp/mpp_final_encoder.cc)
 endif()
 
-option(RKMPP_DECODER "compile: rkmpp decode wrapper" OFF)
+option(RKMPP_DECODER "compile: rkmpp decode wrapper" ${RKMEDIA_FULL_BUILD})
 if(RKMPP_DECODER)
   set(EASY_MEDIA_RKMPP_SOURCE_FILES ${EASY_MEDIA_RKMPP_SOURCE_FILES}
                                     rkmpp/mpp_decoder.cc)

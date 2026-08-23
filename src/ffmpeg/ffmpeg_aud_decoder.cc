@@ -34,7 +34,7 @@ public:
   virtual std::shared_ptr<MediaBuffer> FetchOutput() override;
 
 private:
-  AVCodec *av_codec;
+  const AVCodec *av_codec;
   AVCodecContext *avctx;
   AVCodecParserContext *parser;
   AVPacket *avpkt;
@@ -110,19 +110,20 @@ bool FFMPEGAudioDecoder::Init() {
 
 bool FFMPEGAudioDecoder::InitConfig(const MediaConfig &cfg) {
   if (!need_parser) {
-    avctx->channels = cfg.aud_cfg.sample_info.channels;
+    if (!FFmpegSetCodecChannels(avctx, cfg.aud_cfg.sample_info.channels))
+      return false;
     avctx->sample_rate = cfg.aud_cfg.sample_info.sample_rate;
   }
   int av_ret = avcodec_open2(avctx, av_codec, NULL);
   RKMEDIA_LOGI("InitConfig channels = %d, sample_rate = %d. sample_fmt = %d.\n",
-               avctx->channels, avctx->sample_rate, avctx->sample_fmt);
+               FFmpegCodecChannels(avctx), avctx->sample_rate, avctx->sample_fmt);
   if (av_ret < 0) {
     PrintAVError(av_ret, "Fail to avcodec_open2", av_codec->long_name);
     return false;
   }
 
-  if (avctx->channels > NUM_DATA_POINTERS) {
-    fprintf(stderr, "Data channels: %d is too large\n", avctx->channels);
+  if (FFmpegCodecChannels(avctx) > NUM_DATA_POINTERS) {
+    fprintf(stderr, "Data channels: %d is too large\n", FFmpegCodecChannels(avctx));
     return false;
   }
 
@@ -214,6 +215,9 @@ std::shared_ptr<MediaBuffer> FFMPEGAudioDecoder::FetchOutput() {
     return nullptr;
   }
 
+  int channels = FFmpegFrameChannels(frame);
+  if (channels <= 0)
+    channels = FFmpegCodecChannels(avctx);
   auto data_size = av_get_bytes_per_sample(avctx->sample_fmt);
   if (data_size < 0) {
     /* This should not occur, checking just for paranoia */
@@ -221,14 +225,14 @@ std::shared_ptr<MediaBuffer> FFMPEGAudioDecoder::FetchOutput() {
     return nullptr;
   }
   RKMEDIA_LOGD("decode [%d]-[%d]-[%d]-[%d]\n", ret, frame->nb_samples,
-               data_size, avctx->channels);
+               data_size, channels);
   buffer->SetPtr(frame->data[0]);
-  buffer->SetValidSize(data_size * frame->nb_samples * avctx->channels);
+  buffer->SetValidSize(data_size * frame->nb_samples * channels);
   buffer->SetUSTimeStamp(frame->pts);
   buffer->SetType(Type::Audio);
 
   // put the planar pointers into array
-  for (int ch = 0; ch < avctx->channels; ch++) {
+  for (int ch = 0; ch < channels; ch++) {
     buffer->SetPtrArray(frame->data[ch], ch);
   }
 
@@ -236,13 +240,13 @@ std::shared_ptr<MediaBuffer> FFMPEGAudioDecoder::FetchOutput() {
     // from FLTP to FLT
     int buffer_size;
 
-    if (avctx->channels > 1) {
-      SampleInfo sampleinfo;
+    if (channels > 1) {
+      SampleInfo sampleinfo = {};
       sampleinfo.fmt = SAMPLE_FMT_FLT;
-      sampleinfo.channels = avctx->channels;
+      sampleinfo.channels = channels;
       sampleinfo.nb_samples = avctx->frame_size;
       std::shared_ptr<MediaBuffer> buffer_flt =
-      std::make_shared<MediaBuffer>(MediaBuffer::Alloc2(data_size * frame->nb_samples * avctx->channels));
+      std::make_shared<MediaBuffer>(MediaBuffer::Alloc2(data_size * frame->nb_samples * channels));
 
       buffer_size = sampleinfo.channels *
       av_get_bytes_per_sample(SampleFmtToAVSamFmt(sampleinfo.fmt)) *
@@ -257,7 +261,7 @@ std::shared_ptr<MediaBuffer> FFMPEGAudioDecoder::FetchOutput() {
     }
 
     // from FLT to S16
-    buffer_size = avctx->channels *
+    buffer_size = channels *
     av_get_bytes_per_sample(AV_SAMPLE_FMT_S16) *
     avctx->frame_size;
 

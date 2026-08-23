@@ -6,13 +6,13 @@
 
 # vi: set noexpandtab syntax=cmake:
 
-option(LIVE555_SERVER_H264 "compile: live555 server with h264" OFF)
+option(LIVE555_SERVER_H264 "compile: live555 server with h264" ${RKMEDIA_FULL_BUILD})
 if(LIVE555_SERVER_H264)
   set(EASY_MEDIA_LIVE555_SERVER_SOURCE_FILES
       live555/server/h264_server_media_subsession.cc)
 endif()
 
-option(LIVE555_SERVER_H265 "compile: live555 server with h265" OFF)
+option(LIVE555_SERVER_H265 "compile: live555 server with h265" ${RKMEDIA_FULL_BUILD})
 if(LIVE555_SERVER_H265)
   set(EASY_MEDIA_LIVE555_SERVER_SOURCE_FILES
       ${EASY_MEDIA_LIVE555_SERVER_SOURCE_FILES}

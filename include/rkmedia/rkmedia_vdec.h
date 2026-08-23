@@ -23,7 +23,7 @@ typedef enum rkVIDEO_DECODEC_MODE_E {
 } VIDEO_DECODEC_MODE_E;
 
 typedef struct rkVDEC_ATTR_VIDEO_S {
-
+  RK_U8 reserved;
 } VDEC_ATTR_VIDEO_S;
 
 typedef struct rkVDEC_CHN_ATTR_S {

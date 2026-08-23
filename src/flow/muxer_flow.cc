@@ -58,8 +58,11 @@ MuxerFlow::MuxerFlow(const char *param)
       file_time_en(false), enable_streaming(true), file_name_cb(nullptr),
       file_name_handle(nullptr), muxer_id(0), manual_split(false),
       manual_split_record(false), manual_split_file_duration(0),
-      pre_record_time(0), pre_record_cache_time(0), vid_buffer_size(0),
-      aud_buffer_size(0) {
+      pre_record_time(0), pre_record_cache_time(0)
+#if PRE_RECORD_DEBUG
+      , vid_buffer_size(0), aud_buffer_size(0)
+#endif
+{
   std::list<std::string> separate_list;
   std::map<std::string, std::string> params;
 
@@ -145,7 +148,7 @@ MuxerFlow::MuxerFlow(const char *param)
   ffmpeg_avdictionary = params[KEY_MUXER_FFMPEG_AVDICTIONARY];
 
   for (auto param_str : separate_list) {
-    MediaConfig enc_config;
+    MediaConfig enc_config = {};
     std::map<std::string, std::string> enc_params;
     if (!parse_media_param_map(param_str.c_str(), enc_params)) {
       continue;
@@ -330,15 +333,15 @@ int MuxerFlow::Control(unsigned long int request, ...) {
       file_duration = duration;
   } break;
   case S_MUXER_FILE_PATH: {
-    std::string path = va_arg(vl, std::string);
-    RKMEDIA_LOGI("Muxer:: file_path is %s\n", path.c_str());
-    if (!path.empty())
+    const char *path = va_arg(vl, const char *);
+    RKMEDIA_LOGI("Muxer:: file_path is %s\n", path ? path : "(null)");
+    if (path && *path)
       file_path = path;
   } break;
   case S_MUXER_FILE_PREFIX: {
-    std::string prefix = va_arg(vl, std::string);
-    RKMEDIA_LOGI("Muxer:: file_prefix is %s\n", prefix.c_str());
-    if (!prefix.empty())
+    const char *prefix = va_arg(vl, const char *);
+    RKMEDIA_LOGI("Muxer:: file_prefix is %s\n", prefix ? prefix : "(null)");
+    if (prefix && *prefix)
       file_prefix = prefix;
   } break;
   case S_MUXER_FILE_NAME_CB: {
@@ -434,14 +437,14 @@ void MuxerFlow::DequePushBack(std::deque<std::shared_ptr<MediaBuffer>> *deque,
 
       if (is_video) {
 #if PRE_RECORD_DEBUG
-        aud_buffer_size += buffer->GetValidSize() - front->GetValidSize();
-        printf("video0: buffer cnt: %d, aud_buffer_size: %d\n", deque->size(),
-               aud_buffer_size);
+        vid_buffer_size += buffer->GetValidSize() - front->GetValidSize();
+        printf("video0: buffer cnt: %zu, vid_buffer_size: %zu\n", deque->size(),
+               vid_buffer_size);
 #endif
       } else {
 #if PRE_RECORD_DEBUG
         aud_buffer_size += buffer->GetValidSize() - front->GetValidSize();
-        printf("audio0: buffer cnt: %d, aud_buffer_size: %d\n", deque->size(),
+        printf("audio0: buffer cnt: %zu, aud_buffer_size: %zu\n", deque->size(),
                aud_buffer_size);
 #endif
       }
@@ -455,13 +458,13 @@ void MuxerFlow::DequePushBack(std::deque<std::shared_ptr<MediaBuffer>> *deque,
   if (is_video) {
 #if PRE_RECORD_DEBUG
     vid_buffer_size += buffer->GetValidSize();
-    printf("video1: buffer cnt: %d, vid_buffer_size: %d\n", deque->size(),
+    printf("video1: buffer cnt: %zu, vid_buffer_size: %zu\n", deque->size(),
            vid_buffer_size);
 #endif
   } else {
 #if PRE_RECORD_DEBUG
     aud_buffer_size += buffer->GetValidSize();
-    printf("audio1: buffer cnt: %d, aud_buffer_size: %d\n", deque->size(),
+    printf("audio1: buffer cnt: %zu, aud_buffer_size: %zu\n", deque->size(),
            aud_buffer_size);
 #endif
   }
@@ -530,7 +533,7 @@ void MuxerFlow::PreRecordWrite() {
   RKMEDIA_LOGD("\t video_cached_buffers.size(): %d\n", size);
   RKMEDIA_LOGD("\t first_frame_index = %d\n", first_frame_index);
   RKMEDIA_LOGD("\t I frame index = %d\n", i);
-  RKMEDIA_LOGD("\t seek_time = %lld\n", seek_time);
+  RKMEDIA_LOGD("\t seek_time = %" PRId64 "\n", seek_time);
 
   if (!video_extra) {
     if (GetVideoExtradata(vid_cached_buffers.at(i))) {

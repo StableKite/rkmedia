@@ -6,7 +6,7 @@
 
 # vi: set noexpandtab syntax=cmake:
 
-option(FFMPEG "compile: ffmpeg wrapper" OFF)
+option(FFMPEG "compile: ffmpeg wrapper" ${RKMEDIA_FULL_BUILD})
 
 pkg_check_modules(LIBAVFORMAT REQUIRED libavformat>=58.20.100)
 set(EASY_MEDIA_FFMPEG_SOURCE_FILES ffmpeg/ffmpeg_utils.cc)

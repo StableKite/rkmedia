@@ -6,8 +6,8 @@
 
 # vi: set noexpandtab syntax=cmake:
 
-option(ALSA_PLAYBACK "compile: alsa playback" OFF)
-option(ALSA_CAPTURE "compile: alsa capture" OFF)
+option(ALSA_PLAYBACK "compile: alsa playback" ${RKMEDIA_FULL_BUILD})
+option(ALSA_CAPTURE "compile: alsa capture" ${RKMEDIA_FULL_BUILD})
 
 if(ALSA_PLAYBACK OR ALSA_CAPTURE)
 

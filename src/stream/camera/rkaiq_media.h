@@ -11,17 +11,26 @@
 #include <string.h>
 #include <unistd.h>
 
+#include <linux/media.h>
 #include <linux/videodev2.h>
 #include <string>
+#include <vector>
 
-#include "rkaiq/common/mediactl/mediactl-priv.h"
-#include "rkaiq/common/mediactl/mediactl.h"
-#include "rkaiq/common/mediactl/v4l2subdev.h"
-
-#define MAX_MEDIA_NUM 10
-#define MAX_CAM_NUM 4
+#define MAX_MEDIA_NUM 64
+#define MAX_CAM_NUM 8
 #define ISP_ORDER_FREE -2
 #define ISP_ORDER_OCCUPY -1
+
+struct RkMediaEntity {
+  struct media_entity_desc info;
+  std::string devname;
+};
+
+struct RkMediaDevice {
+  int fd;
+  struct media_device_info info;
+  std::vector<RkMediaEntity> entities;
+};
 
 typedef struct {
   int model_idx;
@@ -85,11 +94,11 @@ class RKAiqMedia {
 public:
   RKAiqMedia();
   virtual ~RKAiqMedia() = default;
-  int IsLinkSensor(struct media_device *device);
-  std::string GetSensorName(struct media_device *device);
-  void GetIsppSubDevs(int id, struct media_device *device, const char *devpath);
-  void GetIspSubDevs(int id, struct media_device *device, const char *devpath);
-  void GetCifSubDevs(int id, struct media_device *device, const char *devpath);
+  int IsLinkSensor(RkMediaDevice *device);
+  std::string GetSensorName(RkMediaDevice *device);
+  void GetIsppSubDevs(int id, RkMediaDevice *device, const char *devpath);
+  void GetIspSubDevs(int id, RkMediaDevice *device, const char *devpath);
+  void GetCifSubDevs(int id, RkMediaDevice *device, const char *devpath);
   int GetMediaInfo();
   int DumpMediaInfo();
   int LinkToIsp(bool enable = false);

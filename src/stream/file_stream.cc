@@ -53,8 +53,19 @@ public:
     if (!Writeable())
       return -1;
     CHECK_FILE(file)
-    fwrite(ptr, size, nmemb, file);
-    return Close();
+
+    const size_t written = fwrite(ptr, size, nmemb, file);
+    const bool write_failed = written != nmemb || ferror(file);
+    const int write_errno = errno;
+    const int close_ret = Close();
+
+    if (write_failed) {
+      errno = write_errno ? write_errno : EIO;
+      return static_cast<size_t>(-1);
+    }
+    if (close_ret != 0)
+      return static_cast<size_t>(-1);
+    return 0;
   }
 
   virtual bool Eof() final {

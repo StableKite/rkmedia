@@ -164,8 +164,7 @@ typedef struct rkVENC_ATTR_H264_S {
 
 /*the attribute of h265e*/
 typedef struct rkVENC_ATTR_H265_S {
-
-  // reserved
+  RK_U8 reserved;
 } VENC_ATTR_H265_S;
 
 /* the attribute of the Venc*/
@@ -261,7 +260,7 @@ typedef struct rkVENC_PARAM_H265_S {
 
 /* The param of mjpege cbr*/
 typedef struct rkVENC_PARAM_MJPEG_S {
-
+  RK_U8 reserved;
 } VENC_PARAM_MJPEG_S;
 
 /* The param of rc*/

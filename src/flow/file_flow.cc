@@ -24,7 +24,7 @@ private:
   std::string path;
   MediaBuffer::MemType mtype;
   size_t read_size;
-  ImageInfo info;
+  ImageInfo info = {};
   int fps;
   int loop_time;
   bool loop;

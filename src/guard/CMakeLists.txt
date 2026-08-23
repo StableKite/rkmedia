@@ -6,7 +6,7 @@
 
 # vi: set noexpandtab syntax=cmake:
 
-option(RKGUARD "compile: rkguard wrapper" OFF)
+option(RKGUARD "compile: rkguard wrapper" ${RKMEDIA_FULL_BUILD})
 if(RKGUARD)
   set(EASY_MEDIA_RKGUARD_SOURCE_FILES guard/through_guard.cc)
   set(EASY_MEDIA_SOURCE_FILES ${EASY_MEDIA_SOURCE_FILES}

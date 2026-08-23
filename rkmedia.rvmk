@@ -1,7 +1,9 @@
 RKMEDIA_DEPENDENCIES =
 
-RKMEDIA_CONF_OPTS = -DWARNINGS_AS_ERRORS=ON \
-                    -DCMAKE_SHARED_LINKER_FLAGS="-L$(TARGET_DIR)/lib"
+RKMEDIA_CONF_OPTS = -DRKMEDIA_FULL_BUILD=OFF \
+                    -DWARNINGS_AS_ERRORS=ON \
+                    -DBUILD_SHARED_LIBS=OFF \
+                    -DCMAKE_BUILD_TYPE=Release
 
 RKMEDIA_CONF_ENV = PKG_CONFIG_LIBDIR="$(TARGET_DIR)/lib/pkgconfig"
 
@@ -106,6 +108,6 @@ endef
 endif
 endif # ifneq ($(NINJA),)
 
-RKMEDIA_TARGET_FILES = $(RKMEDIA_BUILDDIR)/libeasymedia.so
+RKMEDIA_TARGET_FILES = $(RKMEDIA_BUILDDIR)/libeasymedia.a
 
 $(eval $(rv-generic-cmake))

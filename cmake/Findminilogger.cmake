@@ -12,11 +12,12 @@ find_library(MINILOGER_LIBRARY
     HINTS ${PKG_MINILOGER_LIBDIR} ${PKG_MINILOGER_LIBRARY_DIRS})
 
 include(FindPackageHandleStandardArgs)
-find_package_handle_standard_args(MINILOGER DEFAULT_MSG
+find_package_handle_standard_args(MiniLogger DEFAULT_MSG
     MINILOGER_LIBRARY MINILOGER_INCLUDE_DIR)
-mark_as_advanced(MINILOGER_FOUND MINILOGER_INCLUDE_DIR MINILOGER_LIBRARY)
+set(MINILOGER_FOUND ${MiniLogger_FOUND})
+mark_as_advanced(MINILOGER_INCLUDE_DIR MINILOGER_LIBRARY)
 
-if(NOT TARGET MiniLogger::MiniLogger)
+if(MiniLogger_FOUND AND NOT TARGET MiniLogger::MiniLogger)
     add_library(MiniLogger::MiniLogger UNKNOWN IMPORTED)
     set_property(TARGET MiniLogger::MiniLogger PROPERTY IMPORTED_LOCATION ${MINILOGER_LIBRARY})
     set_property(TARGET MiniLogger::MiniLogger PROPERTY INTERFACE_INCLUDE_DIRECTORIES "${MINILOGER_INCLUDE_DIR}")

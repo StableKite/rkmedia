@@ -5,6 +5,7 @@
 #include "buffer.h"
 #include "filter.h"
 #include <assert.h>
+#include <inttypes.h>
 extern "C" {
 #define __STDC_CONSTANT_MACROS
 #include <libavutil/avassert.h>
@@ -104,8 +105,13 @@ int ResampleFilter::Resample(std::shared_ptr<SampleBuffer> src,
                              std::shared_ptr<SampleBuffer> &dst) {
   SampleInfo src_info = src->GetSampleInfo();
   int ret = 0;
+#if LIBAVUTIL_VERSION_MAJOR >= 59
+  AVChannelLayout src_ch_layout = {};
+  AVChannelLayout dst_ch_layout = {};
+#else
   int64_t src_ch_layout;
   int64_t dst_ch_layout;
+#endif
   int src_linesize = 0;
   int dst_linesize = 0;
 
@@ -121,6 +127,18 @@ int ResampleFilter::Resample(std::shared_ptr<SampleBuffer> src,
   int dst_nb_samples = 0;
   uint8_t *dst_data[dst_nb_channels] = {NULL};
 
+#if LIBAVUTIL_VERSION_MAJOR >= 59
+  av_channel_layout_default(&src_ch_layout, src_nb_channels);
+  av_channel_layout_default(&dst_ch_layout, dst_nb_channels);
+  if (!av_channel_layout_check(&src_ch_layout) ||
+      !av_channel_layout_check(&dst_ch_layout)) {
+    av_channel_layout_uninit(&src_ch_layout);
+    av_channel_layout_uninit(&dst_ch_layout);
+    RKMEDIA_LOGI("swr_alloc don't support channels %d, %d\n", src_nb_channels,
+                 dst_nb_channels);
+    return -1;
+  }
+#else
   src_ch_layout = av_get_default_channel_layout(src_nb_channels);
   dst_ch_layout = av_get_default_channel_layout(dst_nb_channels);
   if (src_ch_layout == 0 || dst_ch_layout == 0) {
@@ -128,6 +146,7 @@ int ResampleFilter::Resample(std::shared_ptr<SampleBuffer> src,
                  dst_nb_channels);
     return -1;
   }
+#endif
 
   if (src_nb_samples <= 0) {
     RKMEDIA_LOGI("src_nb_samples error \n");
@@ -135,6 +154,17 @@ int ResampleFilter::Resample(std::shared_ptr<SampleBuffer> src,
   }
 
   if (!swr_ctx) {
+#if LIBAVUTIL_VERSION_MAJOR >= 59
+    ret = swr_alloc_set_opts2(&swr_ctx, &dst_ch_layout, dst_sample_fmt,
+                              dst_sample_rate, &src_ch_layout, src_sample_fmt,
+                              src_sample_rate, 0, NULL);
+    if (ret < 0 || !swr_ctx) {
+      av_channel_layout_uninit(&src_ch_layout);
+      av_channel_layout_uninit(&dst_ch_layout);
+      RKMEDIA_LOGI("swr_alloc_set_opts2 error: %d\n", ret);
+      return ret < 0 ? ret : -1;
+    }
+#else
     swr_ctx = swr_alloc();
     if (!swr_ctx) {
       RKMEDIA_LOGI("swr_alloc error \n");
@@ -149,7 +179,17 @@ int ResampleFilter::Resample(std::shared_ptr<SampleBuffer> src,
     av_opt_set_int(swr_ctx, "out_sample_rate", dst_sample_rate, 0);
     av_opt_set_sample_fmt(swr_ctx, "out_sample_fmt",
                           (AVSampleFormat)dst_sample_fmt, 0);
-    swr_init(swr_ctx);
+#endif
+    ret = swr_init(swr_ctx);
+    if (ret < 0) {
+#if LIBAVUTIL_VERSION_MAJOR >= 59
+      av_channel_layout_uninit(&src_ch_layout);
+      av_channel_layout_uninit(&dst_ch_layout);
+#endif
+      RKMEDIA_LOGI("swr_init error: %d\n", ret);
+      swr_free(&swr_ctx);
+      return ret;
+    }
 #if DEBUG_FILE
     static int id = 0;
     id++;
@@ -162,11 +202,15 @@ int ResampleFilter::Resample(std::shared_ptr<SampleBuffer> src,
     outfile.open(file_out.c_str(),
                  std::ios::out | std::ios::trunc | std::ios::binary);
     assert(infile.is_open() && outfile.is_open());
-    RKMEDIA_LOGI("Resample：%lld,%d,%d -> %lld,%d,%d \n", src_ch_layout,
-                 src_sample_rate, src_sample_fmt, dst_ch_layout,
-                 dst_sample_rate, dst_sample_fmt);
+    RKMEDIA_LOGI("Resample channels %d,%d,%d -> %d,%d,%d \n",
+                 src_nb_channels, src_sample_rate, src_sample_fmt,
+                 dst_nb_channels, dst_sample_rate, dst_sample_fmt);
 #endif
   }
+#if LIBAVUTIL_VERSION_MAJOR >= 59
+  av_channel_layout_uninit(&src_ch_layout);
+  av_channel_layout_uninit(&dst_ch_layout);
+#endif
 
   int64_t inpts =
       av_rescale(src->GetUSTimeStamp(),
@@ -219,7 +263,7 @@ int ResampleFilter::Resample(std::shared_ptr<SampleBuffer> src,
 #if DEBUG_FILE
   infile.write((const char *)src->GetPtr(), src->GetValidSize());
   outfile.write((const char *)dst->GetPtr(), dst->GetValidSize());
-  RKMEDIA_LOGI("diff pts: %lldus\n",
+  RKMEDIA_LOGI("diff pts: %" PRId64 "us\n",
                dst->GetUSTimeStamp() - src->GetUSTimeStamp());
   RKMEDIA_LOGI("%d -> %d\n", src_nb_samples, ret);
 #endif

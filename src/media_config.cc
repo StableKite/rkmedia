@@ -88,7 +88,7 @@ bool ParseMediaConfigFromMap(std::map<std::string, std::string> &params,
     RKMEDIA_LOGE("%s: unsupport outtype %s\n", __func__, value.c_str());
     return false;
   }
-  ImageInfo info;
+  ImageInfo info = {};
   CodecType codec_type = StringToCodecType(value.c_str());
   if (codec_type == CODEC_TYPE_NONE) {
     RKMEDIA_LOGE("%s: unsupport outtype %s\n", __func__, value.c_str());
@@ -349,7 +349,7 @@ std::string get_video_encoder_config_string(const ImageInfo &info,
     return NULL;
   }
 
-  MediaConfig enc_config;
+  MediaConfig enc_config = {};
   memset(&enc_config, 0, sizeof(enc_config));
   VideoConfig &vid_cfg = enc_config.vid_cfg;
   ImageConfig &img_cfg = vid_cfg.image_cfg;
@@ -407,7 +407,7 @@ int video_encoder_set_bps(std::shared_ptr<Flow> &enc_flow, unsigned int target,
   bps_array[2] = max;
 
   pbuff->SetPtr(bps_array, 3 * sizeof(int));
-  enc_flow->Control(VideoEncoder::kBitRateChange, pbuff);
+  enc_flow->Control(VideoEncoder::kBitRateChange, &pbuff);
 
   return 0;
 }
@@ -433,7 +433,7 @@ int video_encoder_set_rc_quality(std::shared_ptr<Flow> &enc_flow,
   memcpy(quality, rc_quality, strlen(rc_quality));
   quality[str_len] = '\0';
   pbuff->SetPtr(quality, strlen(rc_quality));
-  enc_flow->Control(VideoEncoder::kRcQualityChange, pbuff);
+  enc_flow->Control(VideoEncoder::kRcQualityChange, &pbuff);
 
   return 0;
 }
@@ -455,7 +455,7 @@ int video_encoder_set_rc_mode(std::shared_ptr<Flow> &enc_flow,
   memcpy(mode, rc_mode, strlen(rc_mode));
   mode[str_len] = '\0';
   pbuff->SetPtr(mode, strlen(rc_mode));
-  enc_flow->Control(VideoEncoder::kRcModeChange, pbuff);
+  enc_flow->Control(VideoEncoder::kRcModeChange, &pbuff);
 
   return 0;
 }
@@ -490,7 +490,7 @@ int video_encoder_set_qp(std::shared_ptr<Flow> &enc_flow, VideoEncoderQp &qps) {
   VideoEncoderQp *qp_struct = (VideoEncoderQp *)malloc(sizeof(VideoEncoderQp));
   memcpy(qp_struct, &qps, sizeof(VideoEncoderQp));
   pbuff->SetPtr(qp_struct, sizeof(VideoEncoderQp));
-  enc_flow->Control(VideoEncoder::kQPChange, pbuff);
+  enc_flow->Control(VideoEncoder::kQPChange, &pbuff);
 
   return 0;
 }
@@ -506,7 +506,7 @@ int jpeg_encoder_set_qfactor(std::shared_ptr<Flow> &enc_flow, int qfactor) {
 
   auto pbuff = std::make_shared<ParameterBuffer>(0);
   pbuff->SetValue(qfactor);
-  enc_flow->Control(VideoEncoder::kQPChange, pbuff);
+  enc_flow->Control(VideoEncoder::kQPChange, &pbuff);
 
   return 0;
 }
@@ -516,7 +516,7 @@ int video_encoder_force_idr(std::shared_ptr<Flow> &enc_flow) {
     return -EINVAL;
 
   auto pbuff = std::make_shared<ParameterBuffer>(0);
-  enc_flow->Control(VideoEncoder::kForceIdrFrame, pbuff);
+  enc_flow->Control(VideoEncoder::kForceIdrFrame, &pbuff);
 
   return 0;
 }
@@ -541,7 +541,7 @@ int video_encoder_set_fps(std::shared_ptr<Flow> &enc_flow, uint8_t out_num,
   fps_array[3] = out_den;
 
   pbuff->SetPtr(fps_array, 4);
-  enc_flow->Control(VideoEncoder::kFrameRateChange, pbuff);
+  enc_flow->Control(VideoEncoder::kFrameRateChange, &pbuff);
 
   return 0;
 }
@@ -557,7 +557,7 @@ int video_encoder_set_osd_plt(std::shared_ptr<Flow> &enc_flow,
 
   auto pbuff = std::make_shared<ParameterBuffer>(0);
   pbuff->SetPtr(plt, 256 * sizeof(uint32_t));
-  enc_flow->Control(VideoEncoder::kOSDPltChange, pbuff);
+  enc_flow->Control(VideoEncoder::kOSDPltChange, &pbuff);
 
   return 0;
 }
@@ -568,7 +568,7 @@ int video_encoder_set_gop_size(std::shared_ptr<Flow> &enc_flow, int gop) {
 
   auto pbuff = std::make_shared<ParameterBuffer>(0);
   pbuff->SetValue(gop);
-  enc_flow->Control(VideoEncoder::kGopChange, pbuff);
+  enc_flow->Control(VideoEncoder::kGopChange, &pbuff);
 
   return 0;
 }
@@ -595,7 +595,7 @@ int video_encoder_set_osd_region(std::shared_ptr<Flow> &enc_flow,
 
   auto pbuff = std::make_shared<ParameterBuffer>(0);
   pbuff->SetPtr(rdata, sizeof(OsdRegionData) + buffer_size);
-  enc_flow->Control(VideoEncoder::kOSDDataChange, pbuff);
+  enc_flow->Control(VideoEncoder::kOSDDataChange, &pbuff);
 
   return 0;
 }
@@ -608,7 +608,7 @@ int video_encoder_set_move_detection(std::shared_ptr<Flow> &enc_flow,
 
   auto pbuff = std::make_shared<ParameterBuffer>(0);
   pbuff->SetPtr(rdata, sizeof(sizeof(void *)));
-  ret = enc_flow->Control(easymedia::VideoEncoder::kMoveDetectionFlow, pbuff);
+  ret = enc_flow->Control(easymedia::VideoEncoder::kMoveDetectionFlow, &pbuff);
 
   return ret;
 }
@@ -627,7 +627,7 @@ int video_encoder_set_roi_regions(std::shared_ptr<Flow> &enc_flow,
   }
   auto pbuff = std::make_shared<ParameterBuffer>(0);
   pbuff->SetPtr(rdata, rsize);
-  enc_flow->Control(VideoEncoder::kROICfgChange, pbuff);
+  enc_flow->Control(VideoEncoder::kROICfgChange, &pbuff);
   return 0;
 }
 
@@ -653,7 +653,7 @@ int video_encoder_set_roi_regions(std::shared_ptr<Flow> &enc_flow,
 
   auto pbuff = std::make_shared<ParameterBuffer>(0);
   pbuff->SetPtr(rdata, rsize);
-  enc_flow->Control(VideoEncoder::kROICfgChange, pbuff);
+  enc_flow->Control(VideoEncoder::kROICfgChange, &pbuff);
   return 0;
 }
 
@@ -699,7 +699,7 @@ int video_encoder_set_split(std::shared_ptr<Flow> &enc_flow, unsigned int mode,
   *(param + 1) = size;
   auto pbuff = std::make_shared<ParameterBuffer>(0);
   pbuff->SetPtr(param, 2 * sizeof(uint32_t));
-  enc_flow->Control(VideoEncoder::kSplitChange, pbuff);
+  enc_flow->Control(VideoEncoder::kSplitChange, &pbuff);
 
   return 0;
 }
@@ -716,7 +716,7 @@ int video_encoder_set_gop_mode(std::shared_ptr<Flow> &enc_flow,
   memcpy(param, mode_params, sizeof(EncGopModeParam));
   auto pbuff = std::make_shared<ParameterBuffer>(0);
   pbuff->SetPtr(param, sizeof(EncGopModeParam));
-  enc_flow->Control(VideoEncoder::kGopModeChange, pbuff);
+  enc_flow->Control(VideoEncoder::kGopModeChange, &pbuff);
 
   return 0;
 }
@@ -739,7 +739,7 @@ int video_encoder_set_avc_profile(std::shared_ptr<Flow> &enc_flow,
   *(param + 1) = level;
   auto pbuff = std::make_shared<ParameterBuffer>(0);
   pbuff->SetPtr(param, 2 * sizeof(int));
-  enc_flow->Control(VideoEncoder::kProfileChange, pbuff);
+  enc_flow->Control(VideoEncoder::kProfileChange, &pbuff);
 
   return 0;
 }
@@ -762,7 +762,7 @@ int video_encoder_set_userdata(std::shared_ptr<Flow> &enc_flow, void *data,
 
   auto pbuff = std::make_shared<ParameterBuffer>(0);
   pbuff->SetPtr(param, len + 1);
-  enc_flow->Control(VideoEncoder::kUserDataChange, pbuff);
+  enc_flow->Control(VideoEncoder::kUserDataChange, &pbuff);
 
   return 0;
 }
@@ -779,7 +779,7 @@ int video_encoder_set_resolution(std::shared_ptr<Flow> &enc_flow,
   memcpy(cfg, vid_cfg, sizeof(VideoResolutionCfg));
   auto pbuff = std::make_shared<ParameterBuffer>(0);
   pbuff->SetPtr(cfg, sizeof(VideoResolutionCfg));
-  enc_flow->Control(VideoEncoder::kResolutionChange, pbuff);
+  enc_flow->Control(VideoEncoder::kResolutionChange, &pbuff);
 
   return 0;
 }
@@ -796,7 +796,7 @@ int video_encoder_set_rotation(std::shared_ptr<Flow> &enc_flow,
   *param = rotation_cfg;
   auto pbuff = std::make_shared<ParameterBuffer>(0);
   pbuff->SetPtr(param, sizeof(int));
-  enc_flow->Control(VideoEncoder::kRotationChange, pbuff);
+  enc_flow->Control(VideoEncoder::kRotationChange, &pbuff);
 
   return 0;
 }
@@ -808,7 +808,7 @@ int video_encoder_enable_statistics(std::shared_ptr<Flow> &enc_flow,
 
   auto pbuff = std::make_shared<ParameterBuffer>(0);
   pbuff->SetValue(enable);
-  enc_flow->Control(VideoEncoder::kEnableStatistics, pbuff);
+  enc_flow->Control(VideoEncoder::kEnableStatistics, &pbuff);
 
   return 0;
 }
@@ -823,7 +823,7 @@ int video_encoder_set_super_frame(std::shared_ptr<Flow> &enc_flow,
 
   auto pbuff = std::make_shared<ParameterBuffer>(0);
   pbuff->SetPtr(cfg, sizeof(VencSuperFrmCfg));
-  enc_flow->Control(VideoEncoder::kSuperFrmChange, pbuff);
+  enc_flow->Control(VideoEncoder::kSuperFrmChange, &pbuff);
 
   return 0;
 }

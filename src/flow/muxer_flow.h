@@ -83,8 +83,10 @@ private:
   unsigned int pre_record_cache_time;
   std::deque<std::shared_ptr<MediaBuffer>> vid_cached_buffers;
   std::deque<std::shared_ptr<MediaBuffer>> aud_cached_buffers;
-  int vid_buffer_size;
-  int aud_buffer_size;
+#if PRE_RECORD_DEBUG
+  size_t vid_buffer_size;
+  size_t aud_buffer_size;
+#endif
 };
 
 class VideoRecorder {

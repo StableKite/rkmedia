@@ -10,6 +10,7 @@
 #endif
 
 #include <assert.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -28,6 +29,22 @@ static char optstr[] = "?i:d:f:b:o:t:w:h:";
 static bool eos = true;
 static int output_file_fd = -1;
 
+static bool write_all(int fd, const void *buffer, size_t size) {
+  const unsigned char *ptr = static_cast<const unsigned char *>(buffer);
+  while (size > 0) {
+    const ssize_t written = write(fd, ptr, size);
+    if (written > 0) {
+      ptr += static_cast<size_t>(written);
+      size -= static_cast<size_t>(written);
+      continue;
+    }
+    if (written < 0 && errno == EINTR)
+      continue;
+    return false;
+  }
+  return true;
+}
+
 static void dump_output(const std::shared_ptr<easymedia::MediaBuffer> &out) {
   auto out_image = std::static_pointer_cast<easymedia::ImageBuffer>(out);
   // hardware always need aligh width/height, we write the whole buffer with
@@ -37,13 +54,15 @@ static void dump_output(const std::shared_ptr<easymedia::MediaBuffer> &out) {
     fprintf(stderr, "got one frame, format: %s <%dx%d>in<%dx%d>\n",
             PixFmtToString(info.pix_fmt), info.width, info.height,
             info.vir_width, info.vir_height);
-    ssize_t count = write(output_file_fd, out_image->GetPtr(),
-                          CalPixFmtSize(out_image->GetPixelFormat(),
-                                        out_image->GetVirWidth(),
-                                        out_image->GetVirHeight()));
-    if (count < 0) {
+    const size_t output_size =
+        CalPixFmtSize(out_image->GetPixelFormat(), out_image->GetVirWidth(),
+                      out_image->GetVirHeight());
+    out_image->BeginCPUAccess(true);
+    const bool write_ok =
+        write_all(output_file_fd, out_image->GetPtr(), output_size);
+    out_image->EndCPUAccess(true);
+    if (!write_ok)
       RKMEDIA_LOGI("dump_output: write output_file_fd failed\n");
-    }
   }
 }
 
@@ -168,11 +187,13 @@ int main(int argc, char **argv) {
   if (async) {
     timeout = 200; // ms
   } else {
-    // if block, must have split data before send data to mpp
-
-    // make it no wait when getting decoded frame from mpp
+    // The synchronous CLI still uses SendInput/FetchOutput.  A non-blocking
+    // timeout is racy for short streams: the only frame may become ready a
+    // few milliseconds after the packet was queued, and the next fetch can
+    // then observe only EOS.  Use a bounded wait so one-frame/short-stream
+    // validation does not drop a valid decoded frame.
     if (split_mode)
-      timeout = 0;
+      timeout = 200; // ms
   }
   std::string param;
   PARAM_STRING_APPEND(param, KEY_INPUTDATATYPE, input_format);
@@ -182,7 +203,10 @@ int main(int argc, char **argv) {
   }
   bool only_sync_mode = false;
   if (input_format == IMAGE_JPEG) {
-    // if jpeg, make it be internally managed by mpp
+    // JPEG advanced decode is an explicit output-buffer path in MPP.  Select
+    // a deterministic output format so the external buffer size and MPP slot
+    // format agree.
+    PARAM_STRING_APPEND(param, KEY_OUTPUTDATATYPE, IMAGE_NV12);
     PARAM_STRING_APPEND_TO(param, KEY_MPP_GROUP_MAX_FRAMES, 0);
     split_mode = 0;
     // NOTE: !!now only support sync call for mpp jpeg dec
@@ -236,17 +260,26 @@ int main(int argc, char **argv) {
     auto input = easymedia::MediaBuffer::Alloc(
         len, easymedia::MediaBuffer::MemType::MEM_HARD_WARE);
     assert(input);
-    size_t out_len = UPALIGNTO16(width) * UPALIGNTO16(height) * 4;
+    ImageInfo out_info = {};
+    out_info.pix_fmt = PIX_FMT_NV12;
+    out_info.width = width;
+    out_info.height = height;
+    out_info.vir_width = UPALIGNTO16(width);
+    out_info.vir_height = UPALIGNTO16(height);
+    const size_t out_len = CalPixFmtSize(out_info);
     auto mb = easymedia::MediaBuffer::Alloc2(
         out_len, easymedia::MediaBuffer::MemType::MEM_HARD_WARE);
-    assert(mb.GetSize() > 0);
+    assert(mb.GetSize() >= out_len);
     std::shared_ptr<easymedia::MediaBuffer> output =
-        std::make_shared<easymedia::ImageBuffer>(mb);
-    assert(output && output->GetSize() == out_len);
+        std::make_shared<easymedia::ImageBuffer>(mb, out_info);
+    assert(output && output->GetSize() >= out_len);
     output->SetValidSize(output->GetSize());
-    ssize_t rsize = fread(input->GetPtr(), 1, len, single_file);
+    input->BeginCPUAccess(false);
+    const size_t rsize = fread(input->GetPtr(), 1, static_cast<size_t>(len),
+                               single_file);
+    input->EndCPUAccess(false);
     fprintf(stderr, "fread size = %d\n", (int)rsize);
-    assert(rsize == len);
+    assert(rsize == static_cast<size_t>(len));
     input->SetValidSize(rsize);
     int ret = mpp_dec->Process(input, output);
     if (ret)
@@ -344,8 +377,9 @@ int main(int argc, char **argv) {
     delete out_thread;
   }
   if (output_file_fd >= 0) {
+    if (fsync(output_file_fd) < 0)
+      RKMEDIA_LOGI("fsync output file failed\n");
     close(output_file_fd);
-    fsync(output_file_fd);
   }
   return 0;
 }
