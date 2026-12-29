@@ -58,6 +58,13 @@ if(STREAM AND FLOW AND ALSA_CAPTURE AND ALSA_PLAYBACK)
   target_compile_definitions(rkmedia_test_c_api PRIVATE RKMEDIA_TEST_ALSA)
   set_tests_properties(c_api PROPERTIES ENVIRONMENT
     "ALSA_CONFIG_PATH=${CMAKE_CURRENT_SOURCE_DIR}/alsa-null.conf")
+  if(NOT BUILD_SHARED_LIBS AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    rkmedia_test(alsa_mixer alsa_mixer.c)
+    set_property(TARGET rkmedia_test_alsa_mixer APPEND_STRING PROPERTY
+      LINK_FLAGS " -Wl,--wrap=snd_mixer_attach")
+    set_tests_properties(alsa_mixer PROPERTIES ENVIRONMENT
+      "ALSA_CONFIG_PATH=${CMAKE_CURRENT_SOURCE_DIR}/alsa-null.conf")
+  endif()
 endif()
 option(RKMEDIA_HARDWARE_TESTS "Run tests requiring Rockchip hardware" OFF)
 if(RKMEDIA_HARDWARE_TESTS AND FILTER AND ANR)

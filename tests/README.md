@@ -26,6 +26,10 @@ checks run in both static and shared builds. Playback via
 `Stream::Write(shared_ptr<MediaBuffer>)` now returns true on success and false
 on invalid or incomplete writes. A failed mixer query preserves its output
 argument. Raw stream I/O reports only whole elements transferred.
+In static Linux builds with both directions and Flow enabled, `alsa_mixer`
+uses the ALSA external control API to present a mono microphone and stereo
+playback control to the real mixer code. It tests volume scaling, round trips
+and failed writes without opening a physical card.
 
 To check the VQE adapter on a host, enable ALSA and pass
 `-DRKMEDIA_RKAP_TEST_INCLUDE_DIR=/path/to/rkap/headers`. The directory must
