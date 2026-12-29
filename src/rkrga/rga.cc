@@ -32,12 +32,12 @@ static int rga_rect_check(ImageRect *rect, int max_w, int max_h) {
     return -1;
   // check x && w
   if ((rect->x < 0) || (rect->w < 0) ||
-      ((max_w > 0) && ((rect->x + rect->w) > max_w)))
+      ((max_w > 0) && (rect->x > max_w - rect->w)))
     return -1;
 
   // check y && h
   if ((rect->y < 0) || (rect->h < 0) ||
-      ((max_h > 0) && ((rect->y + rect->h) > max_h)))
+      ((max_h > 0) && (rect->y > max_h - rect->h)))
     return -1;
 
   return 0;
@@ -81,17 +81,17 @@ RgaFilter::RgaFilter(const char *param) : rotate(0), flip(FLIP_NULL), hide(0) {
   const std::string &f = params[KEY_BUFFER_FLIP];
   if (!f.empty())
     flip = (FlipEnum)std::stoi(f);
-  memset(&region_luma, 0, sizeof(ImageRegionLuma));
 }
 
 void RgaFilter::SetRects(std::vector<ImageRect> rects) {
+  if (rects.size() != 2)
+    return;
+  AutoLockMutex lock(param_mtx);
   vec_rect = std::move(rects);
 }
 
 int RgaFilter::Process(std::shared_ptr<MediaBuffer> input,
                        std::shared_ptr<MediaBuffer> &output) {
-  if (vec_rect.size() < 2)
-    return -EINVAL;
   if (!input || input->GetType() != Type::Image)
     return -EINVAL;
   if (!output || output->GetType() != Type::Image)
@@ -105,51 +105,41 @@ int RgaFilter::Process(std::shared_ptr<MediaBuffer> input,
     return -EINVAL;
   }
 
-  ImageRect src_rect;
-  ImageRect dst_rect;
-  int cur_rotate = 0;
-  FlipEnum cur_flip = FLIP_NULL;
-  int cur_hide = 0;
-
-  memset(&src_rect, 0, sizeof(ImageRect));
-  memset(&dst_rect, 0, sizeof(ImageRect));
-  param_mtx.lock();
-  src_rect = vec_rect[0];
-  dst_rect = vec_rect[1];
-  cur_rotate = rotate;
-  cur_flip = flip;
-  std::vector<ImageBorder> cur_lines = lines;
-  cur_hide = hide;
-  std::map<int, OsdInfo> cur_osds = osds;
-  ImageRegionLuma cur_region_luma;
-  memcpy(&cur_region_luma, &region_luma, sizeof(ImageRegionLuma));
-  param_mtx.unlock();
-
-  if ((!dst_rect.w || !dst_rect.h) && !dst->IsValid()) {
-    // the same to src
-    ImageInfo info = src->GetImageInfo();
-    info.pix_fmt = dst->GetPixelFormat();
-    size_t size =
-        CalPixFmtSize(info.pix_fmt, info.vir_width, info.vir_height, 16);
-    if (size == 0)
+  ImageRect src_rect, dst_rect;
+  int cur_rotate, cur_hide;
+  FlipEnum cur_flip;
+  std::vector<ImageBorder> cur_lines;
+  std::map<int, OsdInfo> cur_osds;
+  {
+    AutoLockMutex lock(param_mtx);
+    if (vec_rect.size() < 2)
       return -EINVAL;
-    auto &&mb = MediaBuffer::Alloc2(size, MediaBuffer::MemType::MEM_HARD_WARE);
-    ImageBuffer ib(mb, info);
-    if (ib.GetSize() >= size) {
-      ib.SetValidSize(size);
-      *dst.get() = ib;
-    }
-    assert(dst->IsValid());
+    src_rect = vec_rect[0];
+    dst_rect = vec_rect[1];
+    cur_rotate = rotate;
+    cur_flip = flip;
+    cur_hide = hide;
+    cur_lines = lines;
+    cur_osds = osds;
   }
-  int ret = rga_blit(src, dst, cur_lines, cur_osds, &cur_region_luma, &src_rect,
-                     &dst_rect, cur_rotate, cur_flip, cur_hide);
-  if (cur_region_luma.region_num > 0) {
-    param_mtx.lock();
-    memcpy(&region_luma, &cur_region_luma, sizeof(ImageRegionLuma));
-    param_mtx.unlock();
-    luma_mutex.lock();
-    luma_cond.notify_all();
-    luma_mutex.unlock();
+  std::shared_ptr<ImageRegionLuma> request;
+  ImageRegionLuma result;
+  {
+    std::lock_guard<std::mutex> lock(luma_mutex);
+    request = pending_luma;
+    if (request)
+      result = *request;
+  }
+  int ret = rga_blit(src, dst, cur_lines, cur_osds, request ? &result : nullptr,
+                     &src_rect, &dst_rect, cur_rotate, cur_flip, cur_hide);
+  if (request && !ret) {
+    std::lock_guard<std::mutex> lock(luma_mutex);
+    // A timed-out request must never complete a subsequent query.
+    if (request == pending_luma) {
+      *request = result;
+      pending_luma.reset();
+      luma_cond.notify_all();
+    }
   }
   return ret;
 }
@@ -439,25 +429,22 @@ int RgaFilter::IoCtrl(unsigned long int request, ...) {
     break;
   case G_RGA_REGION_LUMA: {
     ImageRegionLuma *rl = (ImageRegionLuma *)arg;
-    param_mtx.lock();
-    memcpy(&region_luma, rl, sizeof(ImageRegionLuma));
-    param_mtx.unlock();
-    std::unique_lock<std::mutex> lck(luma_mutex);
+    if (!rl || !rl->region_num || rl->region_num > REGION_LUMA_MAX)
+      return -EINVAL;
+    std::unique_lock<std::mutex> lock(luma_mutex);
+    if (pending_luma)
+      return -EBUSY;
+    auto query = std::make_shared<ImageRegionLuma>(*rl);
+    pending_luma = query;
+    auto done = [&] { return pending_luma != query; };
     if (rl->ms <= 0) {
-      luma_cond.wait(lck);
-      memcpy(rl, &region_luma, sizeof(ImageRegionLuma));
-    } else if (rl->ms > 0) {
-      if (luma_cond.wait_for(lck, std::chrono::milliseconds(rl->ms)) ==
-          std::cv_status::timeout) {
-        RKMEDIA_LOGI("INFO: %s: G_RGA_REGION_LUMA timeout!\n", __func__);
-        memset(rl->luma_data, 0, sizeof(rl->luma_data));
-      } else {
-        memcpy(rl, &region_luma, sizeof(ImageRegionLuma));
-      }
+      luma_cond.wait(lock, done);
+    } else if (!luma_cond.wait_for(lock, std::chrono::milliseconds(rl->ms), done)) {
+      pending_luma.reset();
+      memset(rl->luma_data, 0, sizeof(rl->luma_data));
+      return -ETIMEDOUT;
     }
-    param_mtx.lock();
-    memset(&region_luma, 0, sizeof(ImageRegionLuma));
-    param_mtx.unlock();
+    *rl = *query;
     break;
   }
   default:
@@ -496,6 +483,10 @@ int rga_blit(std::shared_ptr<ImageBuffer> src, std::shared_ptr<ImageBuffer> dst,
   if (!src || !src->IsValid())
     return -EINVAL;
   if (!dst || !dst->IsValid())
+    return -EINVAL;
+  if ((src_rect && rga_rect_check(src_rect, src->GetVirWidth(), src->GetVirHeight())) ||
+      (dst_rect && rga_rect_check(dst_rect, dst->GetVirWidth(), dst->GetVirHeight())) ||
+      (region_luma && region_luma->region_num > REGION_LUMA_MAX))
     return -EINVAL;
   rga_info_t src_info, dst_info, pat_info;
   memset(&src_info, 0, sizeof(src_info));
@@ -564,10 +555,6 @@ int rga_blit(std::shared_ptr<ImageBuffer> src, std::shared_ptr<ImageBuffer> dst,
   dummp_rga_info(dst_info, "DstInfo");
 #endif
 
-  // flush cache,  2688x1520 NV12 cost 1399us, 1080P cost 905us
-  // src->BeginCPUAccess(false);
-  // src->EndCPUAccess(false);
-
   int ret;
   if (hide)
     ret = RgaFilter::gRkRga.RkRgaCollorFill(&dst_info);
@@ -580,6 +567,7 @@ int rga_blit(std::shared_ptr<ImageBuffer> src, std::shared_ptr<ImageBuffer> dst,
   if (ret) {
     dst->SetValidSize(0);
     RKMEDIA_LOGI("Fail to RkRgaBlit, ret=%d\n", ret);
+    return ret;
   } else {
     size_t valid_size = CalPixFmtSize(dst->GetPixelFormat(), dst->GetVirWidth(),
                                       dst->GetVirHeight(), 0);
@@ -629,10 +617,6 @@ int rga_blit(std::shared_ptr<ImageBuffer> src, std::shared_ptr<ImageBuffer> dst,
     RgaFilter::gRkRga.RkRgaBlit(&src_info, &src_info, &pat_info);
   }
 
-  // invalidate cache, 2688x1520 NV12 cost  1072us, 1080P cost 779us
-  // dst->BeginCPUAccess(true);
-  // dst->EndCPUAccess(true);
-
   if (region_luma && region_luma->region_num > 0) {
     int x, y, w, h;
     if (dst_rect && region_luma->offset) {
@@ -646,23 +630,28 @@ int rga_blit(std::shared_ptr<ImageBuffer> src, std::shared_ptr<ImageBuffer> dst,
       w = dst->GetWidth();
       h = dst->GetHeight();
     }
+    if (!dst->GetPtr() || dst->GetVirWidth() <= 0 || dst->GetVirHeight() <= 0 ||
+        static_cast<size_t>(dst->GetVirWidth()) > dst->GetSize() / dst->GetVirHeight())
+      return -EINVAL;
+    dst->BeginCPUAccess(true);
     memset(region_luma->luma_data, 0, sizeof(region_luma->luma_data));
     for (unsigned int i = 0; i < region_luma->region_num; i++) {
-      if (region_luma->region[i].x + region_luma->region[i].w > w ||
-          region_luma->region[i].y + region_luma->region[i].h > h)
+      auto &region = region_luma->region[i];
+      if (!region.w || !region.h || w <= 0 || h <= 0 ||
+          rga_rect_check(&region, w, h))
         continue;
-      int line_size = dst->GetVirWidth();
-      int rx = x + region_luma->region[i].x;
-      int ry = y + region_luma->region[i].y;
-      int rw = region_luma->region[i].w;
-      int rh = region_luma->region[i].h;
-      char *rect_start = (char *)dst->GetPtr() + ry * line_size + rx;
-      for (int k = 0; k < rh; k++) {
-        char *line_start = rect_start + k * line_size;
-        for (int j = 0; j < rw; j++)
-          region_luma->luma_data[i] += *(line_start + j);
+      const size_t stride = dst->GetVirWidth();
+      const auto *pixels = static_cast<const uint8_t *>(dst->GetPtr()) +
+                           (y + region.y) * stride + x + region.x;
+      uint64_t sum = 0;
+      for (int row = 0; row < region.h; ++row) {
+        const auto *line = pixels + row * stride;
+        for (int col = 0; col < region.w; ++col)
+          sum += line[col];
       }
+      region_luma->luma_data[i] = sum;
     }
+    dst->EndCPUAccess(true);
   }
 
   return ret;

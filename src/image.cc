@@ -5,6 +5,8 @@
 #include "image.h"
 
 #include <assert.h>
+#include <limits.h>
+#include <stdint.h>
 #include <string.h>
 
 #include "key_string.h"
@@ -50,26 +52,30 @@ void GetPixFmtNumDen(const PixelFormat &fmt, int &num, int &den) {
 
 int CalPixFmtSize(const PixelFormat &fmt, const int width, const int height,
                   int align) {
-  int num = 0;
-  int den = 0;
-  int extra_hdr_size = 0;
-  int pix_fmt_size = 0;
+  if (width <= 0 || height <= 0)
+    return 0;
+  int num, den;
   GetPixFmtNumDen(fmt, num, den);
-  // fbc image: fbc hdr + fbc body.
-  // fbc w,h must be 16 align, and body offset must be 4k align
-  if (fmt == PIX_FMT_FBC0 || fmt == PIX_FMT_FBC2) {
-    align = 16;
-    extra_hdr_size = UPALIGNTO(width, align) * UPALIGNTO(height, align) / 16;
-    extra_hdr_size = UPALIGNTO(extra_hdr_size, 4096);
-  }
-  // mpp always require buffer align by align value
-  if (align > 0)
-    pix_fmt_size =
-        UPALIGNTO(width, align) * UPALIGNTO(height, align) * num / den;
-  else
-    pix_fmt_size = width * height * num / den;
+  if (!num)
+    return 0;
 
-  return (extra_hdr_size + pix_fmt_size);
+  const bool fbc = fmt == PIX_FMT_FBC0 || fmt == PIX_FMT_FBC2;
+  if (fbc)
+    align = 16;
+  uint64_t w = width;
+  uint64_t h = height;
+  if (align > 1) {
+    w = (w + align - 1) / align * align;
+    h = (h + align - 1) / align * align;
+  }
+  // All supported formats take at least one byte per pixel. Bound the
+  // product before multiplying by bytes per pixel, even on 32-bit targets.
+  const uint64_t pixels = w * h;
+  if (pixels > INT_MAX)
+    return 0;
+  const uint64_t header = fbc ? (pixels / 16 + 4095) / 4096 * 4096 : 0;
+  const uint64_t size = header + (pixels * num + den - 1) / den;
+  return size <= INT_MAX ? static_cast<int>(size) : 0;
 }
 
 static const struct PixFmtStringEntry {
@@ -84,7 +90,7 @@ static const struct PixFmtStringEntry {
     {PIX_FMT_BGR565, IMAGE_BGR565},     {PIX_FMT_RGB888, IMAGE_RGB888},
     {PIX_FMT_BGR888, IMAGE_BGR888},     {PIX_FMT_ARGB8888, IMAGE_ARGB8888},
     {PIX_FMT_ABGR8888, IMAGE_ABGR8888}, {PIX_FMT_FBC0, IMAGE_FBC0},
-    {PIX_FMT_FBC0, IMAGE_FBC2}};
+    {PIX_FMT_FBC2, IMAGE_FBC2}};
 
 PixelFormat StringToPixFmt(const char *type) {
   if (!type)
@@ -137,6 +143,8 @@ std::string to_param_string(const ImageInfo &info, bool input) {
 }
 
 std::string TwoImageRectToString(const std::vector<ImageRect> &src_dst) {
+  if (src_dst.size() < 2)
+    return {};
   char r[128] = {0};
   assert(src_dst[0].x < 10000 && src_dst[0].y < 10000);
   assert(src_dst[0].w < 10000 && src_dst[0].h < 10000);

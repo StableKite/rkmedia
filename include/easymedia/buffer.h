@@ -246,7 +246,7 @@ private:
   void CopyAttribute(MediaBuffer &src_attr);
 
   void *ptr; // buffer virtual address
-  void *ptrArray[NUM_DATA_POINTERS]; // pointer to the channel planes, like
+  void *ptrArray[NUM_DATA_POINTERS] = {}; // pointer to the channel planes, like
                                      // AV_NUM_DATA_POINTERS in libavutil/frame.h
   size_t size;
   int fd;            // buffer fd
@@ -254,11 +254,11 @@ private:
   Type type;
   uint32_t user_flag;
   int64_t ustimestamp;
-  int64_t atomic_clock;
+  int64_t atomic_clock = 0;
   bool eof;
   int tsvc_level; // for avc/hevc encoder
   void *dbg_info; // Point to extra info to debug buffer. Note: user release.
-  size_t dbg_info_size; // Debug info size.
+  size_t dbg_info_size = 0; // Debug info size.
   std::shared_ptr<void> userdata;
   std::vector<std::shared_ptr<void>> related_sptrs;
 };
@@ -392,13 +392,13 @@ public:
   int PutBuffer(MediaGroupBuffer *mgb);
 
   void DumpInfo();
+  bool IsValid() const;
+  BufferPool(const BufferPool &) = delete;
+  BufferPool &operator=(const BufferPool &) = delete;
 
 private:
-  std::list<MediaGroupBuffer *> ready_buffers;
-  std::list<MediaGroupBuffer *> busy_buffers;
-  ConditionLockMutex mtx;
-  int buf_cnt;
-  int buf_size;
+  struct State;
+  std::shared_ptr<State> state;
 };
 
 } // namespace easymedia

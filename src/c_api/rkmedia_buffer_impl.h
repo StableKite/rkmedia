@@ -5,12 +5,16 @@
 #ifndef __RK_BUFFER_IMPL_
 #define __RK_BUFFER_IMPL_
 
+#include <atomic>
+
 #include "buffer.h"
 #include "flow.h"
 
 #include "rkmedia_common.h"
 
 typedef struct _rkMEDIA_BUFFER_S {
+  // Only original callback handles count against the channel depth.
+  std::atomic<RK_U32> *outstanding = nullptr;
   MB_TYPE_E type;
   void *ptr;         // Virtual address of buffer
   int fd;            // dma buffer fd

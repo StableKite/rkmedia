@@ -4,6 +4,7 @@
 
 #include "buffer.h"
 
+#include <algorithm>
 #include <assert.h>
 #include <fcntl.h>
 #include <string.h>
@@ -122,7 +123,7 @@ static MediaBuffer alloc_ion_memory(size_t size) {
   }
   ptr =
       mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_LOCKED, fd, 0);
-  if (!ptr) {
+  if (ptr == MAP_FAILED) {
     RKMEDIA_LOGI("ion mmap() failed: %m\n");
     ion_free(client, handle);
     ion_close(client);
@@ -208,7 +209,7 @@ static int drm_device_open(const char *device = nullptr) {
     snprintf(drm_dev, sizeof(drm_dev), DRM_DEV_NAME, DRM_DIR_NAME, card_index);
     device = drm_dev;
   }
-  int fd = open(device, O_RDWR);
+  int fd = open(device, O_RDWR | O_CLOEXEC);
   if (fd < 0) {
     RKMEDIA_LOGE(
         "Failed to open %s,please enable display_subsystem in the dts\n",
@@ -262,6 +263,8 @@ public:
   DrmBuffer(std::shared_ptr<DrmDevice> dev, size_t s, __u32 flags = 0)
       : device(dev), handle(0), len(UPALIGNTO(s, PAGE_SIZE)), fd(-1),
         map_ptr(nullptr) {
+    if (!s || s > UINT32_MAX - (static_cast<size_t>(PAGE_SIZE) - 1))
+      return;
     struct drm_mode_create_dumb dmcb;
     memset(&dmcb, 0, sizeof(struct drm_mode_create_dumb));
     dmcb.bpp = 8;
@@ -413,16 +416,18 @@ MediaBuffer MediaBuffer::Alloc2(size_t size, MemType type, unsigned int flag) {
 std::shared_ptr<MediaBuffer> MediaBuffer::Clone(MediaBuffer &src,
                                                 MemType dst_type) {
   size_t size = src.GetValidSize();
-  if (!size)
+  if (!size || !src.GetPtr() || size > src.GetSize())
     return nullptr;
   auto new_buffer = Alloc(size, dst_type);
   if (!new_buffer) {
     LOG_NO_MEMORY();
     return nullptr;
   }
-  if (src.IsHwBuffer() && new_buffer->IsHwBuffer())
-    LOG_TODO(); // TODO: fd -> fd by RGA
+  src.BeginCPUAccess(true);
+  new_buffer->BeginCPUAccess(false);
   memcpy(new_buffer->GetPtr(), src.GetPtr(), size);
+  new_buffer->EndCPUAccess(false);
+  src.EndCPUAccess(true);
   new_buffer->SetValidSize(size);
   new_buffer->CopyAttribute(src);
   return new_buffer;
@@ -432,6 +437,8 @@ void MediaBuffer::CopyAttribute(MediaBuffer &src_attr) {
   type = src_attr.GetType();
   user_flag = src_attr.GetUserFlag();
   ustimestamp = src_attr.GetUSTimeStamp();
+  atomic_clock = src_attr.GetAtomicClock();
+  tsvc_level = src_attr.GetTsvcLevel();
   eof = src_attr.IsEOF();
 }
 
@@ -497,182 +504,99 @@ MediaGroupBuffer *MediaGroupBuffer::Alloc(size_t size,
   }
 }
 
-BufferPool::BufferPool(int cnt, int size, MediaBuffer::MemType type) {
-  bool sucess = true;
+// A returned MediaBuffer can be copied into an ImageBuffer. Keep its backing
+// storage alive until the last such view drops its shared user data.
+struct BufferPool::State {
+  using Buffers = std::list<std::unique_ptr<MediaGroupBuffer>>;
+  Buffers ready;
+  Buffers busy;
+  std::mutex mutex;
+  std::condition_variable available;
+  bool closed = false;
 
-  if (cnt <= 0) {
-    RKMEDIA_LOGE("BufferPool: cnt:%d is invalid!\n", cnt);
-    return;
-  }
-
-  for (int i = 0; i < cnt; i++) {
-    auto mgb = MediaGroupBuffer::Alloc(size, type);
-    if (!mgb) {
-      sucess = false;
-      break;
+  int Put(MediaGroupBuffer *buffer) {
+    std::lock_guard<std::mutex> lock(mutex);
+    auto it = std::find_if(busy.begin(), busy.end(),
+                           [buffer](const std::unique_ptr<MediaGroupBuffer> &p) {
+                             return p.get() == buffer;
+                           });
+    if (it == busy.end())
+      return -1;
+    if (closed) {
+      busy.erase(it);
+    } else {
+      ready.splice(ready.end(), busy, it);
+      available.notify_one();
     }
-    mgb->SetBufferPool(this);
-    RKMEDIA_LOGD("Create: pool:%p, mgb:%p, ptr:%p, fd:%d, size:%zu\n", this,
-                 mgb, mgb->GetPtr(), mgb->GetFD(), mgb->GetSize());
-    ready_buffers.push_back(mgb);
+    return 0;
   }
+};
 
-  if (!sucess) {
-    while (ready_buffers.size() > 0)
-      ready_buffers.pop_front();
-    RKMEDIA_LOGE("BufferPool: Create buffer pool failed! Please check space is "
-                 "enough!\n");
-    return;
-  }
-  buf_cnt = cnt;
-  buf_size = size;
-  RKMEDIA_LOGD("BufferPool: Create buffer pool:%p, size:%d, cnt:%d\n", this,
-               size, cnt);
-}
+BufferPool::BufferPool(int cnt, int size, MediaBuffer::MemType type)
+    : BufferPool(cnt, size, type, ROCKCHIP_BO_CACHABLE) {}
 
 BufferPool::BufferPool(int cnt, int size, MediaBuffer::MemType type,
                        unsigned int flag) {
-  bool sucess = true;
-
-  if (cnt <= 0) {
-    RKMEDIA_LOGE("BufferPool: cnt:%d is invalid!\n", cnt);
+  if (cnt <= 0 || size <= 0)
     return;
-  }
 
-  for (int i = 0; i < cnt; i++) {
-    auto mgb = MediaGroupBuffer::Alloc(size, type, flag);
-    if (!mgb) {
-      sucess = false;
-      break;
-    }
-    mgb->SetBufferPool(this);
-    RKMEDIA_LOGD("Create: pool:%p, mgb:%p, ptr:%p, fd:%d, size:%zu\n", this,
-                 mgb, mgb->GetPtr(), mgb->GetFD(), mgb->GetSize());
-    ready_buffers.push_back(mgb);
+  auto pending = std::make_shared<State>();
+  for (int i = 0; i < cnt; ++i) {
+    std::unique_ptr<MediaGroupBuffer> buffer(
+        MediaGroupBuffer::Alloc(size, type, flag));
+    if (!buffer)
+      return;
+    buffer->SetBufferPool(this);
+    pending->ready.push_back(std::move(buffer));
   }
-
-  if (!sucess) {
-    while (ready_buffers.size() > 0)
-      ready_buffers.pop_front();
-    RKMEDIA_LOGE("BufferPool: Create buffer pool failed! Please check space is "
-                 "enough!\n");
-    return;
-  }
-  buf_cnt = cnt;
-  buf_size = size;
-  RKMEDIA_LOGD("BufferPool: Create buffer pool:%p, size:%d, cnt:%d\n", this,
-               size, cnt);
+  state = std::move(pending);
 }
+
+bool BufferPool::IsValid() const { return state != nullptr; }
 
 BufferPool::~BufferPool() {
-  int cnt = 0;
-  int wait_times = 30;
-
-  while (busy_buffers.size() > 0) {
-    if (wait_times-- <= 0) {
-      RKMEDIA_LOGE("BufferPool: waiting bufferpool free for 900ms, TimeOut!\n");
-      break;
-    }
-    easymedia::usleep(30000); // wait 30ms
-  }
-
-  MediaGroupBuffer *mgb = NULL;
-  while (ready_buffers.size() > 0) {
-    mgb = ready_buffers.front();
-    ready_buffers.pop_front();
-    RKMEDIA_LOGD("BufferPool: #%02d Destroy buffer pool(ready):[%p,%p]\n", cnt,
-                 this, mgb);
-    delete mgb;
-    cnt++;
-  }
-
-  while (busy_buffers.size() > 0) {
-    mgb = busy_buffers.front();
-    busy_buffers.pop_front();
-    RKMEDIA_LOGW("BufferPool: #%02d Destroy buffer pool(busy):[%p,%p]\n", cnt,
-                 this, mgb);
-    delete mgb;
-    cnt++;
-  }
-}
-
-static int __groupe_buffer_free(void *data) {
-  assert(data);
-  if (data == NULL) {
-    RKMEDIA_LOGE("BufferPool: free ptr is null!\n");
-    return 0;
-  }
-  MediaGroupBuffer *mgb = (MediaGroupBuffer *)data;
-  if (mgb->pool == NULL) {
-    RKMEDIA_LOGE("BufferPool: free pool ptr is null!\n");
-    return 0;
-  }
-
-  BufferPool *bp = (BufferPool *)mgb->pool;
-
-  return bp->PutBuffer(mgb);
+  if (!state)
+    return;
+  std::lock_guard<std::mutex> lock(state->mutex);
+  state->closed = true;
+  state->ready.clear();
+  for (const auto &buffer : state->busy)
+    buffer->SetBufferPool(nullptr);
+  state->available.notify_all();
 }
 
 std::shared_ptr<MediaBuffer> BufferPool::GetBuffer(bool block) {
-  AutoLockMutex _alm(mtx);
+  auto pool = state;
+  if (!pool)
+    return nullptr;
 
-  while (1) {
-    if (!ready_buffers.size()) {
-      if (block)
-        mtx.wait();
-      else
-        return nullptr;
-    }
-    // mtx.notify wake up all mtx.wait.
-    if (ready_buffers.size() > 0)
-      break;
-  }
+  std::unique_lock<std::mutex> lock(pool->mutex);
+  if (block)
+    pool->available.wait(lock, [&] { return pool->closed || !pool->ready.empty(); });
+  if (pool->closed || pool->ready.empty())
+    return nullptr;
 
-  auto mgb = ready_buffers.front();
-  ready_buffers.pop_front();
-  busy_buffers.push_back(mgb);
-
-  auto &&mb = std::make_shared<MediaBuffer>(
-      mgb->GetPtr(), mgb->GetSize(), mgb->GetFD(), mgb, __groupe_buffer_free);
+  auto *buffer = pool->ready.front().get();
+  auto mb = std::make_shared<MediaBuffer>(buffer->GetPtr(), buffer->GetSize(),
+                                          buffer->GetFD());
+  pool->busy.splice(pool->busy.end(), pool->ready, pool->ready.begin());
+  lock.unlock();
+  mb->SetUserData(std::shared_ptr<void>(buffer, [pool](MediaGroupBuffer *p) {
+    pool->Put(p);
+  }));
   return mb;
 }
 
-int BufferPool::PutBuffer(MediaGroupBuffer *mgb) {
-  std::list<MediaGroupBuffer *>::iterator it;
-  bool sucess = false;
-  AutoLockMutex _alm(mtx);
-
-  for (it = busy_buffers.begin(); it != busy_buffers.end();) {
-    if (*it == mgb) {
-      sucess = true;
-      it = busy_buffers.erase(it);
-      ready_buffers.push_back(mgb);
-      mtx.notify();
-      break;
-    }
-    it++;
-  }
-
-  if (!sucess)
-    RKMEDIA_LOGE("BufferPool: Unknow media group buffer:%p\n", mgb);
-
-  return sucess ? 0 : -1;
+int BufferPool::PutBuffer(MediaGroupBuffer *buffer) {
+  return state ? state->Put(buffer) : -1;
 }
 
 void BufferPool::DumpInfo() {
-  int id = 0;
-  RKMEDIA_LOGI("##BufferPool DumpInfo:%p\n", this);
-  RKMEDIA_LOGI("\tcnt:%d\n", buf_cnt);
-  RKMEDIA_LOGI("\tsize:%d\n", buf_size);
-  RKMEDIA_LOGI("\tready buffers(%zu):\n", ready_buffers.size());
-  for (auto dev : ready_buffers)
-    RKMEDIA_LOGI("\t  #%02d Pool:%p, mgb:%p, ptr:%p\n", id++, dev->pool, dev,
-                 dev->GetPtr());
-  RKMEDIA_LOGI("\tbusy buffers(%zu):\n", busy_buffers.size());
-  id = 0;
-  for (auto dev : busy_buffers)
-    RKMEDIA_LOGI("\t  #%02d Pool:%p, mgb:%p, ptr:%p\n", id++, dev->pool, dev,
-                 dev->GetPtr());
+  if (!state)
+    return;
+  std::lock_guard<std::mutex> lock(state->mutex);
+  RKMEDIA_LOGI("BufferPool %p: %zu ready, %zu busy\n", this,
+               state->ready.size(), state->busy.size());
 }
 
 } // namespace easymedia

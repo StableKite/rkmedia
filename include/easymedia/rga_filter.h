@@ -66,7 +66,7 @@ private:
   std::map<int, OsdInfo> osds;
   std::mutex luma_mutex;
   std::condition_variable luma_cond;
-  ImageRegionLuma region_luma;
+  std::shared_ptr<ImageRegionLuma> pending_luma;
 };
 
 int rga_blit(std::shared_ptr<ImageBuffer> src, std::shared_ptr<ImageBuffer> dst,

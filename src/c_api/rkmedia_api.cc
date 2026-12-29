@@ -132,7 +132,8 @@ typedef struct _RkmediaChannel {
   std::list<MEDIA_BUFFER> buffer_list;
   // protect by g_xxx_mtx.
   CHN_OUT_CB_STATUS rkmedia_out_cb_status;
-  RK_U32 buffer_depth;
+  std::atomic<RK_U32> buffer_depth{2};
+  std::atomic<RK_U32> outstanding{0};
 
   // used for venc osd.
   RK_BOOL bColorTblInit;
@@ -204,8 +205,6 @@ std::mutex g_muxer_mtx;
 
 static unsigned char g_sys_init;
 
-extern std::list<HANDLE_MB *> g_handle_mb;
-extern std::mutex g_handle_mb_mutex;
 
 #ifdef RKMEDIA_RKRGA_ENABLED
 static int get_rga_format(PixelFormat f) {
@@ -283,21 +282,14 @@ static MEDIA_BUFFER RkmediaChnPopBuffer(RkmediaChannel *ptrChn,
     return NULL;
 
   std::unique_lock<std::mutex> lck(ptrChn->buffer_list_mtx);
-  if (ptrChn->buffer_list.empty()) {
-    if (s32MilliSec < 0 && !ptrChn->buffer_list_quit) {
-      ptrChn->buffer_list_cond.wait(lck);
-    } else if (s32MilliSec > 0) {
-      if (ptrChn->buffer_list_cond.wait_for(
-              lck, std::chrono::milliseconds(s32MilliSec)) ==
-          std::cv_status::timeout) {
-        RKMEDIA_LOGI("INFO: %s: Mode[%s]:Chn[%d] get mediabuffer timeout!\n",
-                     __func__, ModIdToString(ptrChn->mode_id), ptrChn->chn_id);
-        return NULL;
-      }
-    } else {
-      return NULL;
-    }
-  }
+  const auto ready = [ptrChn] {
+    return ptrChn->buffer_list_quit || !ptrChn->buffer_list.empty();
+  };
+  if (s32MilliSec < 0)
+    ptrChn->buffer_list_cond.wait(lck, ready);
+  else if (s32MilliSec > 0)
+    ptrChn->buffer_list_cond.wait_for(
+        lck, std::chrono::milliseconds(s32MilliSec), ready);
 
   MEDIA_BUFFER mb = NULL;
   if (!ptrChn->buffer_list.empty()) {
@@ -354,12 +346,14 @@ static void Reset_Channel_Table(RkmediaChannel *tbl, int cnt, MOD_ID_E mid) {
     tbl[i].bind_ref_nxt = 0;
     tbl[i].bColorTblInit = RK_FALSE;
     tbl[i].bColorDichotomyEnable = RK_FALSE;
-    memset(tbl[i].u32ArgbColorTbl, 0, 0);
+    memset(tbl[i].u32ArgbColorTbl, 0, sizeof(tbl[i].u32ArgbColorTbl));
     tbl[i].buffer_depth = 2;
   }
 }
 
 RK_S32 RK_MPI_SYS_Init() {
+  static std::mutex init_mutex;
+  std::lock_guard<std::mutex> lock(init_mutex);
   if (g_sys_init)
     return -RK_ERR_SYS_OP_REPEAT;
 
@@ -446,6 +440,46 @@ RK_VOID RK_MPI_SYS_DumpChn(MOD_ID_E enModId) {
   }
 }
 
+// Check descriptors before logging or indexing a module's channel table.
+static bool ValidChannel(const MPP_CHN_S *chn) {
+  if (!chn || chn->s32ChnId < 0)
+    return false;
+
+  switch (chn->enModId) {
+  case RK_ID_VI:
+    return chn->s32ChnId < VI_MAX_CHN_NUM;
+  case RK_ID_VP:
+    return chn->s32ChnId < VP_MAX_CHN_NUM;
+  case RK_ID_VENC:
+    return chn->s32ChnId < VENC_MAX_CHN_NUM;
+  case RK_ID_VDEC:
+    return chn->s32ChnId < VDEC_MAX_CHN_NUM;
+  case RK_ID_VO:
+    return chn->s32ChnId < VO_MAX_CHN_NUM;
+  case RK_ID_AI:
+    return chn->s32ChnId < AI_MAX_CHN_NUM;
+  case RK_ID_AO:
+    return chn->s32ChnId < AO_MAX_CHN_NUM;
+  case RK_ID_AENC:
+    return chn->s32ChnId < AENC_MAX_CHN_NUM;
+  case RK_ID_ADEC:
+    return chn->s32ChnId < ADEC_MAX_CHN_NUM;
+  case RK_ID_ALGO_MD:
+    return chn->s32ChnId < ALGO_MD_MAX_CHN_NUM;
+  case RK_ID_ALGO_OD:
+    return chn->s32ChnId < ALGO_OD_MAX_CHN_NUM;
+  case RK_ID_RGA:
+    return chn->s32ChnId < RGA_MAX_CHN_NUM;
+  case RK_ID_MUXER:
+    return chn->s32ChnId < MUXER_MAX_CHN_NUM;
+  case RK_ID_VMIX:
+    return chn->s32DevId >= 0 && chn->s32DevId < VMIX_MAX_DEV_NUM &&
+           chn->s32ChnId < VMIX_MAX_CHN_NUM;
+  default:
+    return false;
+  }
+}
+
 RK_S32 RK_MPI_SYS_Bind(const MPP_CHN_S *pstSrcChn,
                        const MPP_CHN_S *pstDestChn) {
   std::shared_ptr<easymedia::Flow> src;
@@ -457,7 +491,7 @@ RK_S32 RK_MPI_SYS_Bind(const MPP_CHN_S *pstSrcChn,
   RK_S32 src_out_idx = 0;
   RK_S32 dst_in_idx = 0;
 
-  if (!pstSrcChn || !pstDestChn)
+  if (!ValidChannel(pstSrcChn) || !ValidChannel(pstDestChn))
     return -RK_ERR_SYS_ILLEGAL_PARAM;
 
   RKMEDIA_LOGI("%s: Bind Mode[%s]:Chn[%d] to Mode[%s]:Chn[%d]...\n", __func__,
@@ -483,7 +517,7 @@ RK_S32 RK_MPI_SYS_Bind(const MPP_CHN_S *pstSrcChn,
   case RK_ID_AENC:
     src = g_aenc_chns[pstSrcChn->s32ChnId].rkmedia_flow;
     src_chn = &g_aenc_chns[pstSrcChn->s32ChnId];
-    src_mutex = &g_vi_mtx;
+    src_mutex = &g_aenc_mtx;
     break;
   case RK_ID_RGA:
     src = g_rga_chns[pstSrcChn->s32ChnId].rkmedia_flow;
@@ -648,6 +682,9 @@ RK_S32 RK_MPI_SYS_UnBind(const MPP_CHN_S *pstSrcChn,
   std::mutex *src_mutex = NULL;
   std::mutex *dst_mutex = NULL;
 
+  if (!ValidChannel(pstSrcChn) || !ValidChannel(pstDestChn))
+    return -RK_ERR_SYS_ILLEGAL_PARAM;
+
   RKMEDIA_LOGI("%s: UnBind Mode[%s]:Chn[%d] to Mode[%s]:Chn[%d]...\n", __func__,
                ModIdToString(pstSrcChn->enModId), pstSrcChn->s32ChnId,
                ModIdToString(pstDestChn->enModId), pstDestChn->s32ChnId);
@@ -671,7 +708,7 @@ RK_S32 RK_MPI_SYS_UnBind(const MPP_CHN_S *pstSrcChn,
   case RK_ID_AENC:
     src = g_aenc_chns[pstSrcChn->s32ChnId].rkmedia_flow;
     src_chn = &g_aenc_chns[pstSrcChn->s32ChnId];
-    src_mutex = &g_vi_mtx;
+    src_mutex = &g_aenc_mtx;
     break;
   case RK_ID_RGA:
     src = g_rga_chns[pstSrcChn->s32ChnId].rkmedia_flow;
@@ -903,17 +940,9 @@ FlowOutputCallback(void *handle,
     return;
   }
 
-  RK_U32 depth = 0;
-  bool busy = false;
-  g_handle_mb_mutex.lock();
-  for (auto &p : g_handle_mb) {
-    if (handle == p->handle)
-      depth++;
-  }
-  if (depth >= target_chn->buffer_depth)
-    busy = true;
-  g_handle_mb_mutex.unlock();
-  if (busy)
+  auto &outstanding = target_chn->outstanding;
+  RK_U32 depth = outstanding.load(std::memory_order_relaxed);
+  if (depth >= target_chn->buffer_depth.load(std::memory_order_relaxed))
     return;
 
   MB_TYPE_E mb_type = GetBufferType(target_chn);
@@ -961,20 +990,20 @@ FlowOutputCallback(void *handle,
     mb->stImageInfo.u32Height = rkmedia_ib->GetHeight();
     mb->stImageInfo.u32HorStride = rkmedia_ib->GetVirWidth();
     mb->stImageInfo.u32VerStride = rkmedia_ib->GetVirHeight();
-    std::string strPixFmt = PixFmtToString(rkmedia_ib->GetPixelFormat());
-    mb->stImageInfo.enImgType = StringToImageType(strPixFmt);
+    const char *format = PixFmtToString(rkmedia_ib->GetPixelFormat());
+    mb->stImageInfo.enImgType = format ? StringToImageType(format) : IMAGE_TYPE_UNKNOW;
   }
 
-  HANDLE_MB *hmb = (HANDLE_MB *)malloc(sizeof(HANDLE_MB));
-  if (hmb) {
-    hmb->handle = handle;
-    hmb->mb = mb;
-    g_handle_mb_mutex.lock();
-    g_handle_mb.push_back(hmb);
-    g_handle_mb_mutex.unlock();
-  } else {
-    RKMEDIA_LOGE("%s: No space left!\n", __func__);
-  }
+  // Reserve one slot per delivered handle. A concurrent callback may have
+  // filled the last slot while the metadata was being assembled.
+  do {
+    if (depth >= target_chn->buffer_depth.load(std::memory_order_relaxed)) {
+      delete mb;
+      return;
+    }
+  } while (!outstanding.compare_exchange_weak(depth, depth + 1,
+                                             std::memory_order_relaxed));
+  mb->outstanding = &outstanding;
 
   // RK_MPI_SYS_GetMediaBuffer and output callback function,
   // can only choose one.
@@ -985,6 +1014,9 @@ FlowOutputCallback(void *handle,
 }
 
 RK_S32 RK_MPI_SYS_RegisterOutCb(const MPP_CHN_S *pstChn, OutCbFunc cb) {
+  if (!ValidChannel(pstChn))
+    return -RK_ERR_SYS_ILLEGAL_PARAM;
+
   std::shared_ptr<easymedia::Flow> flow;
   RkmediaChannel *target_chn = NULL;
 
@@ -1120,6 +1152,9 @@ static void FlowEventCallback(void *handle, void *data) {
 
 RK_S32 RK_MPI_SYS_RegisterEventCb(const MPP_CHN_S *pstChn, RK_VOID *pHandle,
                                   EventCbFunc cb) {
+  if (!ValidChannel(pstChn))
+    return -RK_ERR_SYS_ILLEGAL_PARAM;
+
   std::shared_ptr<easymedia::Flow> flow;
   RkmediaChannel *target_chn = NULL;
 
@@ -1155,6 +1190,9 @@ RK_S32 RK_MPI_SYS_RegisterEventCb(const MPP_CHN_S *pstChn, RK_VOID *pHandle,
 
 RK_S32 RK_MPI_SYS_SetMediaBufferDepth(MOD_ID_E enModID, RK_S32 s32ChnID,
                                       RK_S32 u32Depth) {
+  if (u32Depth < 0)
+    return -RK_ERR_SYS_ILLEGAL_PARAM;
+
   RkmediaChannel *target_chn = NULL;
   std::mutex *target_mutex = NULL;
 
@@ -1184,7 +1222,7 @@ RK_S32 RK_MPI_SYS_SetMediaBufferDepth(MOD_ID_E enModID, RK_S32 s32ChnID,
     target_mutex = &g_ai_mtx;
     break;
   case RK_ID_AENC:
-    if (s32ChnID < 0 || s32ChnID > AENC_MAX_CHN_NUM) {
+    if (s32ChnID < 0 || s32ChnID >= AENC_MAX_CHN_NUM) {
       RKMEDIA_LOGE("%s invalid AENC ChnID[%d]\n", __func__, s32ChnID);
       return -RK_ERR_SYS_ILLEGAL_PARAM;
     }
@@ -1192,7 +1230,7 @@ RK_S32 RK_MPI_SYS_SetMediaBufferDepth(MOD_ID_E enModID, RK_S32 s32ChnID,
     target_mutex = &g_aenc_mtx;
     break;
   case RK_ID_RGA:
-    if (s32ChnID < 0 || s32ChnID > RGA_MAX_CHN_NUM) {
+    if (s32ChnID < 0 || s32ChnID >= RGA_MAX_CHN_NUM) {
       RKMEDIA_LOGE("%s invalid RGA ChnID[%d]\n", __func__, s32ChnID);
       return -RK_ERR_SYS_ILLEGAL_PARAM;
     }
@@ -1200,7 +1238,7 @@ RK_S32 RK_MPI_SYS_SetMediaBufferDepth(MOD_ID_E enModID, RK_S32 s32ChnID,
     target_mutex = &g_rga_mtx;
     break;
   case RK_ID_ADEC:
-    if (s32ChnID < 0 || s32ChnID > ADEC_MAX_CHN_NUM) {
+    if (s32ChnID < 0 || s32ChnID >= ADEC_MAX_CHN_NUM) {
       RKMEDIA_LOGE("%s invalid RGA ChnID[%d]\n", __func__, s32ChnID);
       return -RK_ERR_SYS_ILLEGAL_PARAM;
     }
@@ -1208,7 +1246,7 @@ RK_S32 RK_MPI_SYS_SetMediaBufferDepth(MOD_ID_E enModID, RK_S32 s32ChnID,
     target_mutex = &g_adec_mtx;
     break;
   case RK_ID_VDEC:
-    if (s32ChnID < 0 || s32ChnID > VDEC_MAX_CHN_NUM) {
+    if (s32ChnID < 0 || s32ChnID >= VDEC_MAX_CHN_NUM) {
       RKMEDIA_LOGE("%s invalid RGA ChnID[%d]\n", __func__, s32ChnID);
       return -RK_ERR_SYS_ILLEGAL_PARAM;
     }
@@ -1218,7 +1256,7 @@ RK_S32 RK_MPI_SYS_SetMediaBufferDepth(MOD_ID_E enModID, RK_S32 s32ChnID,
   case RK_ID_VMIX: {
     /* VMIX ChnId used for DevId */
     RK_S32 s32DevId = s32ChnID;
-    if (s32DevId < 0 || s32DevId > VMIX_MAX_DEV_NUM)
+    if (s32DevId < 0 || s32DevId >= VMIX_MAX_DEV_NUM)
       return -RK_ERR_SYS_ILLEGAL_PARAM;
     target_chn = &g_vmix_dev[s32DevId].VmChns[0];
     target_mutex = &g_vmix_dev[s32DevId].VmMtx;
@@ -1269,7 +1307,7 @@ RK_S32 RK_MPI_SYS_StartGetMediaBuffer(MOD_ID_E enModID, RK_S32 s32ChnID) {
     target_mutex = &g_ai_mtx;
     break;
   case RK_ID_AENC:
-    if (s32ChnID < 0 || s32ChnID > AENC_MAX_CHN_NUM) {
+    if (s32ChnID < 0 || s32ChnID >= AENC_MAX_CHN_NUM) {
       RKMEDIA_LOGE("%s invalid AENC ChnID[%d]\n", __func__, s32ChnID);
       return -RK_ERR_SYS_ILLEGAL_PARAM;
     }
@@ -1277,7 +1315,7 @@ RK_S32 RK_MPI_SYS_StartGetMediaBuffer(MOD_ID_E enModID, RK_S32 s32ChnID) {
     target_mutex = &g_aenc_mtx;
     break;
   case RK_ID_RGA:
-    if (s32ChnID < 0 || s32ChnID > RGA_MAX_CHN_NUM) {
+    if (s32ChnID < 0 || s32ChnID >= RGA_MAX_CHN_NUM) {
       RKMEDIA_LOGE("%s invalid RGA ChnID[%d]\n", __func__, s32ChnID);
       return -RK_ERR_SYS_ILLEGAL_PARAM;
     }
@@ -1285,7 +1323,7 @@ RK_S32 RK_MPI_SYS_StartGetMediaBuffer(MOD_ID_E enModID, RK_S32 s32ChnID) {
     target_mutex = &g_rga_mtx;
     break;
   case RK_ID_ADEC:
-    if (s32ChnID < 0 || s32ChnID > ADEC_MAX_CHN_NUM) {
+    if (s32ChnID < 0 || s32ChnID >= ADEC_MAX_CHN_NUM) {
       RKMEDIA_LOGE("%s invalid RGA ChnID[%d]\n", __func__, s32ChnID);
       return -RK_ERR_SYS_ILLEGAL_PARAM;
     }
@@ -1293,7 +1331,7 @@ RK_S32 RK_MPI_SYS_StartGetMediaBuffer(MOD_ID_E enModID, RK_S32 s32ChnID) {
     target_mutex = &g_adec_mtx;
     break;
   case RK_ID_VDEC:
-    if (s32ChnID < 0 || s32ChnID > VDEC_MAX_CHN_NUM) {
+    if (s32ChnID < 0 || s32ChnID >= VDEC_MAX_CHN_NUM) {
       RKMEDIA_LOGE("%s invalid RGA ChnID[%d]\n", __func__, s32ChnID);
       return -RK_ERR_SYS_ILLEGAL_PARAM;
     }
@@ -1303,7 +1341,7 @@ RK_S32 RK_MPI_SYS_StartGetMediaBuffer(MOD_ID_E enModID, RK_S32 s32ChnID) {
   case RK_ID_VMIX: {
     /* VMIX ChnId used for DevId */
     RK_S32 s32DevId = s32ChnID;
-    if (s32DevId < 0 || s32DevId > VMIX_MAX_DEV_NUM)
+    if (s32DevId < 0 || s32DevId >= VMIX_MAX_DEV_NUM)
       return -RK_ERR_SYS_ILLEGAL_PARAM;
     target_chn = &g_vmix_dev[s32DevId].VmChns[0];
     target_mutex = &g_vmix_dev[s32DevId].VmMtx;
@@ -1362,7 +1400,7 @@ RK_S32 RK_MPI_SYS_StopGetMediaBuffer(MOD_ID_E enModID, RK_S32 s32ChnID) {
     target_mutex = &g_ai_mtx;
     break;
   case RK_ID_AENC:
-    if (s32ChnID < 0 || s32ChnID > AENC_MAX_CHN_NUM) {
+    if (s32ChnID < 0 || s32ChnID >= AENC_MAX_CHN_NUM) {
       RKMEDIA_LOGE("%s invalid AENC ChnID[%d]\n", __func__, s32ChnID);
       return -RK_ERR_SYS_ILLEGAL_PARAM;
     }
@@ -1370,7 +1408,7 @@ RK_S32 RK_MPI_SYS_StopGetMediaBuffer(MOD_ID_E enModID, RK_S32 s32ChnID) {
     target_mutex = &g_aenc_mtx;
     break;
   case RK_ID_RGA:
-    if (s32ChnID < 0 || s32ChnID > RGA_MAX_CHN_NUM) {
+    if (s32ChnID < 0 || s32ChnID >= RGA_MAX_CHN_NUM) {
       RKMEDIA_LOGE("%s invalid RGA ChnID[%d]\n", __func__, s32ChnID);
       return -RK_ERR_SYS_ILLEGAL_PARAM;
     }
@@ -1378,7 +1416,7 @@ RK_S32 RK_MPI_SYS_StopGetMediaBuffer(MOD_ID_E enModID, RK_S32 s32ChnID) {
     target_mutex = &g_rga_mtx;
     break;
   case RK_ID_ADEC:
-    if (s32ChnID < 0 || s32ChnID > ADEC_MAX_CHN_NUM) {
+    if (s32ChnID < 0 || s32ChnID >= ADEC_MAX_CHN_NUM) {
       RKMEDIA_LOGE("%s invalid RGA ChnID[%d]\n", __func__, s32ChnID);
       return -RK_ERR_SYS_ILLEGAL_PARAM;
     }
@@ -1386,7 +1424,7 @@ RK_S32 RK_MPI_SYS_StopGetMediaBuffer(MOD_ID_E enModID, RK_S32 s32ChnID) {
     target_mutex = &g_adec_mtx;
     break;
   case RK_ID_VDEC:
-    if (s32ChnID < 0 || s32ChnID > VDEC_MAX_CHN_NUM) {
+    if (s32ChnID < 0 || s32ChnID >= VDEC_MAX_CHN_NUM) {
       RKMEDIA_LOGE("%s invalid RGA ChnID[%d]\n", __func__, s32ChnID);
       return -RK_ERR_SYS_ILLEGAL_PARAM;
     }
@@ -1438,28 +1476,28 @@ MEDIA_BUFFER RK_MPI_SYS_GetMediaBuffer(MOD_ID_E enModID, RK_S32 s32ChnID,
     target_chn = &g_ai_chns[s32ChnID];
     break;
   case RK_ID_AENC:
-    if (s32ChnID < 0 || s32ChnID > AENC_MAX_CHN_NUM) {
+    if (s32ChnID < 0 || s32ChnID >= AENC_MAX_CHN_NUM) {
       RKMEDIA_LOGE("%s invalid AENC ChnID[%d]\n", __func__, s32ChnID);
       return NULL;
     }
     target_chn = &g_aenc_chns[s32ChnID];
     break;
   case RK_ID_RGA:
-    if (s32ChnID < 0 || s32ChnID > RGA_MAX_CHN_NUM) {
+    if (s32ChnID < 0 || s32ChnID >= RGA_MAX_CHN_NUM) {
       RKMEDIA_LOGE("%s invalid RGA ChnID[%d]\n", __func__, s32ChnID);
       return NULL;
     }
     target_chn = &g_rga_chns[s32ChnID];
     break;
   case RK_ID_ADEC:
-    if (s32ChnID < 0 || s32ChnID > ADEC_MAX_CHN_NUM) {
+    if (s32ChnID < 0 || s32ChnID >= ADEC_MAX_CHN_NUM) {
       RKMEDIA_LOGE("%s invalid RGA ChnID[%d]\n", __func__, s32ChnID);
       return NULL;
     }
     target_chn = &g_adec_chns[s32ChnID];
     break;
   case RK_ID_VDEC:
-    if (s32ChnID < 0 || s32ChnID > VDEC_MAX_CHN_NUM) {
+    if (s32ChnID < 0 || s32ChnID >= VDEC_MAX_CHN_NUM) {
       RKMEDIA_LOGE("%s invalid RGA ChnID[%d]\n", __func__, s32ChnID);
       return NULL;
     }
@@ -1468,7 +1506,7 @@ MEDIA_BUFFER RK_MPI_SYS_GetMediaBuffer(MOD_ID_E enModID, RK_S32 s32ChnID,
   case RK_ID_VMIX: {
     /* VMIX ChnId used for DevId */
     RK_S32 s32DevId = s32ChnID;
-    if (s32DevId < 0 || s32DevId > VMIX_MAX_DEV_NUM) {
+    if (s32DevId < 0 || s32DevId >= VMIX_MAX_DEV_NUM) {
       RKMEDIA_LOGE("%s invalid VMIX DevID[%d]\n", __func__, s32DevId);
       return NULL;
     }
@@ -1499,6 +1537,9 @@ MEDIA_BUFFER RK_MPI_SYS_GetMediaBuffer(MOD_ID_E enModID, RK_S32 s32ChnID,
 
 RK_S32 RK_MPI_SYS_SendMediaBuffer(MOD_ID_E enModID, RK_S32 s32ChnID,
                                   MEDIA_BUFFER buffer) {
+  if (!buffer)
+    return -RK_ERR_SYS_ILLEGAL_PARAM;
+
   RkmediaChannel *target_chn = NULL;
   std::mutex *target_mutex = NULL;
 
@@ -1510,55 +1551,55 @@ RK_S32 RK_MPI_SYS_SendMediaBuffer(MOD_ID_E enModID, RK_S32 s32ChnID,
     target_mutex = &g_venc_mtx;
     break;
   case RK_ID_AENC:
-    if (s32ChnID < 0 || s32ChnID > AENC_MAX_CHN_NUM)
+    if (s32ChnID < 0 || s32ChnID >= AENC_MAX_CHN_NUM)
       return -RK_ERR_SYS_ILLEGAL_PARAM;
     target_chn = &g_aenc_chns[s32ChnID];
     target_mutex = &g_aenc_mtx;
     break;
   case RK_ID_ALGO_MD:
-    if (s32ChnID < 0 || s32ChnID > ALGO_MD_MAX_CHN_NUM)
+    if (s32ChnID < 0 || s32ChnID >= ALGO_MD_MAX_CHN_NUM)
       return -RK_ERR_SYS_ILLEGAL_PARAM;
     target_chn = &g_algo_md_chns[s32ChnID];
     target_mutex = &g_algo_md_mtx;
     break;
   case RK_ID_ALGO_OD:
-    if (s32ChnID < 0 || s32ChnID > ALGO_OD_MAX_CHN_NUM)
+    if (s32ChnID < 0 || s32ChnID >= ALGO_OD_MAX_CHN_NUM)
       return -RK_ERR_SYS_ILLEGAL_PARAM;
     target_chn = &g_algo_od_chns[s32ChnID];
     target_mutex = &g_algo_od_mtx;
     break;
   case RK_ID_ADEC:
-    if (s32ChnID < 0 || s32ChnID > ADEC_MAX_CHN_NUM)
+    if (s32ChnID < 0 || s32ChnID >= ADEC_MAX_CHN_NUM)
       return -RK_ERR_SYS_ILLEGAL_PARAM;
     target_chn = &g_adec_chns[s32ChnID];
     target_mutex = &g_adec_mtx;
     break;
   case RK_ID_AO:
-    if (s32ChnID < 0 || s32ChnID > AO_MAX_CHN_NUM)
+    if (s32ChnID < 0 || s32ChnID >= AO_MAX_CHN_NUM)
       return -RK_ERR_SYS_ILLEGAL_PARAM;
     target_chn = &g_ao_chns[s32ChnID];
     target_mutex = &g_ao_mtx;
     break;
   case RK_ID_RGA:
-    if (s32ChnID < 0 || s32ChnID > RGA_MAX_CHN_NUM)
+    if (s32ChnID < 0 || s32ChnID >= RGA_MAX_CHN_NUM)
       return -RK_ERR_SYS_ILLEGAL_PARAM;
     target_chn = &g_rga_chns[s32ChnID];
     target_mutex = &g_rga_mtx;
     break;
   case RK_ID_VO:
-    if (s32ChnID < 0 || s32ChnID > VO_MAX_CHN_NUM)
+    if (s32ChnID < 0 || s32ChnID >= VO_MAX_CHN_NUM)
       return -RK_ERR_SYS_ILLEGAL_PARAM;
     target_chn = &g_vo_chns[s32ChnID];
     target_mutex = &g_vo_mtx;
     break;
   case RK_ID_VP:
-    if (s32ChnID < 0 || s32ChnID > VP_MAX_CHN_NUM)
+    if (s32ChnID < 0 || s32ChnID >= VP_MAX_CHN_NUM)
       return -RK_ERR_SYS_ILLEGAL_PARAM;
     target_chn = &g_vp_chns[s32ChnID];
     target_mutex = &g_vp_mtx;
     break;
   case RK_ID_VDEC:
-    if (s32ChnID < 0 || s32ChnID > VDEC_MAX_CHN_NUM)
+    if (s32ChnID < 0 || s32ChnID >= VDEC_MAX_CHN_NUM)
       return -RK_ERR_SYS_ILLEGAL_PARAM;
     target_chn = &g_vdec_chns[s32ChnID];
     target_mutex = &g_vdec_mtx;
@@ -1582,14 +1623,17 @@ RK_S32 RK_MPI_SYS_SendMediaBuffer(MOD_ID_E enModID, RK_S32 s32ChnID,
 
 RK_S32 RK_MPI_SYS_DevSendMediaBuffer(MOD_ID_E enModID, RK_S32 s32DevId,
                                      RK_S32 s32ChnID, MEDIA_BUFFER buffer) {
+  if (!buffer)
+    return -RK_ERR_SYS_ILLEGAL_PARAM;
+
   RkmediaChannel *target_chn = NULL;
   std::mutex *target_mutex = NULL;
   int target_slot = 0;
 
   switch (enModID) {
   case RK_ID_VMIX:
-    if (s32ChnID < 0 || s32ChnID > VMIX_MAX_CHN_NUM || s32DevId < 0 ||
-        s32DevId > VMIX_MAX_DEV_NUM)
+    if (s32ChnID < 0 || s32ChnID >= VMIX_MAX_CHN_NUM || s32DevId < 0 ||
+        s32DevId >= VMIX_MAX_DEV_NUM)
       return -RK_ERR_SYS_ILLEGAL_PARAM;
     target_chn = &g_vmix_dev[s32DevId].VmChns[s32ChnID];
     target_mutex = &g_vmix_dev[s32DevId].VmMtx;
@@ -1617,13 +1661,16 @@ RK_S32 RK_MPI_SYS_SetFrameRate(MOD_ID_E enModID, RK_S32 s32ChnID,
   RkmediaChannel *target_chn = NULL;
   std::mutex *target_mutex = NULL;
 
-  if (!pstFpsAttr)
+  if (!pstFpsAttr || pstFpsAttr->s32FpsInDen <= 0 || pstFpsAttr->s32FpsOutDen <= 0)
     return -RK_ERR_SYS_ILLEGAL_PARAM;
 
-  RK_S32 s32FpsInRatio = pstFpsAttr->s32FpsInNum * pstFpsAttr->s32FpsOutDen;
-  RK_S32 s32FpsOutRatio = pstFpsAttr->s32FpsOutNum * pstFpsAttr->s32FpsInDen;
+  const int64_t s32FpsInRatio =
+      static_cast<int64_t>(pstFpsAttr->s32FpsInNum) * pstFpsAttr->s32FpsOutDen;
+  const int64_t s32FpsOutRatio =
+      static_cast<int64_t>(pstFpsAttr->s32FpsOutNum) * pstFpsAttr->s32FpsInDen;
 
-  if (s32FpsInRatio < s32FpsOutRatio)
+  if (s32FpsInRatio < s32FpsOutRatio || s32FpsInRatio > INT32_MAX ||
+      s32FpsOutRatio < INT32_MIN)
     return -RK_ERR_SYS_ILLEGAL_PARAM;
 
   switch (enModID) {
@@ -1640,49 +1687,49 @@ RK_S32 RK_MPI_SYS_SetFrameRate(MOD_ID_E enModID, RK_S32 s32ChnID,
     target_mutex = &g_venc_mtx;
     break;
   case RK_ID_AENC:
-    if (s32ChnID < 0 || s32ChnID > AENC_MAX_CHN_NUM)
+    if (s32ChnID < 0 || s32ChnID >= AENC_MAX_CHN_NUM)
       return -RK_ERR_SYS_ILLEGAL_PARAM;
     target_chn = &g_aenc_chns[s32ChnID];
     target_mutex = &g_aenc_mtx;
     break;
   case RK_ID_ALGO_MD:
-    if (s32ChnID < 0 || s32ChnID > ALGO_MD_MAX_CHN_NUM)
+    if (s32ChnID < 0 || s32ChnID >= ALGO_MD_MAX_CHN_NUM)
       return -RK_ERR_SYS_ILLEGAL_PARAM;
     target_chn = &g_algo_md_chns[s32ChnID];
     target_mutex = &g_algo_md_mtx;
     break;
   case RK_ID_ALGO_OD:
-    if (s32ChnID < 0 || s32ChnID > ALGO_OD_MAX_CHN_NUM)
+    if (s32ChnID < 0 || s32ChnID >= ALGO_OD_MAX_CHN_NUM)
       return -RK_ERR_SYS_ILLEGAL_PARAM;
     target_chn = &g_algo_od_chns[s32ChnID];
     target_mutex = &g_algo_od_mtx;
     break;
   case RK_ID_ADEC:
-    if (s32ChnID < 0 || s32ChnID > ADEC_MAX_CHN_NUM)
+    if (s32ChnID < 0 || s32ChnID >= ADEC_MAX_CHN_NUM)
       return -RK_ERR_SYS_ILLEGAL_PARAM;
     target_chn = &g_adec_chns[s32ChnID];
     target_mutex = &g_adec_mtx;
     break;
   case RK_ID_AO:
-    if (s32ChnID < 0 || s32ChnID > AO_MAX_CHN_NUM)
+    if (s32ChnID < 0 || s32ChnID >= AO_MAX_CHN_NUM)
       return -RK_ERR_SYS_ILLEGAL_PARAM;
     target_chn = &g_ao_chns[s32ChnID];
     target_mutex = &g_ao_mtx;
     break;
   case RK_ID_RGA:
-    if (s32ChnID < 0 || s32ChnID > RGA_MAX_CHN_NUM)
+    if (s32ChnID < 0 || s32ChnID >= RGA_MAX_CHN_NUM)
       return -RK_ERR_SYS_ILLEGAL_PARAM;
     target_chn = &g_rga_chns[s32ChnID];
     target_mutex = &g_rga_mtx;
     break;
   case RK_ID_VO:
-    if (s32ChnID < 0 || s32ChnID > VO_MAX_CHN_NUM)
+    if (s32ChnID < 0 || s32ChnID >= VO_MAX_CHN_NUM)
       return -RK_ERR_SYS_ILLEGAL_PARAM;
     target_chn = &g_vo_chns[s32ChnID];
     target_mutex = &g_vo_mtx;
     break;
   case RK_ID_VDEC:
-    if (s32ChnID < 0 || s32ChnID > VDEC_MAX_CHN_NUM)
+    if (s32ChnID < 0 || s32ChnID >= VDEC_MAX_CHN_NUM)
       return -RK_ERR_SYS_ILLEGAL_PARAM;
     target_chn = &g_vdec_chns[s32ChnID];
     target_mutex = &g_vdec_mtx;
@@ -1727,49 +1774,49 @@ RK_S32 RK_MPI_SYS_StartRecvFrame(MOD_ID_E enModID, RK_S32 s32ChnID,
     target_mutex = &g_venc_mtx;
     break;
   case RK_ID_AENC:
-    if (s32ChnID < 0 || s32ChnID > AENC_MAX_CHN_NUM)
+    if (s32ChnID < 0 || s32ChnID >= AENC_MAX_CHN_NUM)
       return -RK_ERR_SYS_ILLEGAL_PARAM;
     target_chn = &g_aenc_chns[s32ChnID];
     target_mutex = &g_aenc_mtx;
     break;
   case RK_ID_ALGO_MD:
-    if (s32ChnID < 0 || s32ChnID > ALGO_MD_MAX_CHN_NUM)
+    if (s32ChnID < 0 || s32ChnID >= ALGO_MD_MAX_CHN_NUM)
       return -RK_ERR_SYS_ILLEGAL_PARAM;
     target_chn = &g_algo_md_chns[s32ChnID];
     target_mutex = &g_algo_md_mtx;
     break;
   case RK_ID_ALGO_OD:
-    if (s32ChnID < 0 || s32ChnID > ALGO_OD_MAX_CHN_NUM)
+    if (s32ChnID < 0 || s32ChnID >= ALGO_OD_MAX_CHN_NUM)
       return -RK_ERR_SYS_ILLEGAL_PARAM;
     target_chn = &g_algo_od_chns[s32ChnID];
     target_mutex = &g_algo_od_mtx;
     break;
   case RK_ID_ADEC:
-    if (s32ChnID < 0 || s32ChnID > ADEC_MAX_CHN_NUM)
+    if (s32ChnID < 0 || s32ChnID >= ADEC_MAX_CHN_NUM)
       return -RK_ERR_SYS_ILLEGAL_PARAM;
     target_chn = &g_adec_chns[s32ChnID];
     target_mutex = &g_adec_mtx;
     break;
   case RK_ID_AO:
-    if (s32ChnID < 0 || s32ChnID > AO_MAX_CHN_NUM)
+    if (s32ChnID < 0 || s32ChnID >= AO_MAX_CHN_NUM)
       return -RK_ERR_SYS_ILLEGAL_PARAM;
     target_chn = &g_ao_chns[s32ChnID];
     target_mutex = &g_ao_mtx;
     break;
   case RK_ID_RGA:
-    if (s32ChnID < 0 || s32ChnID > RGA_MAX_CHN_NUM)
+    if (s32ChnID < 0 || s32ChnID >= RGA_MAX_CHN_NUM)
       return -RK_ERR_SYS_ILLEGAL_PARAM;
     target_chn = &g_rga_chns[s32ChnID];
     target_mutex = &g_rga_mtx;
     break;
   case RK_ID_VO:
-    if (s32ChnID < 0 || s32ChnID > VO_MAX_CHN_NUM)
+    if (s32ChnID < 0 || s32ChnID >= VO_MAX_CHN_NUM)
       return -RK_ERR_SYS_ILLEGAL_PARAM;
     target_chn = &g_vo_chns[s32ChnID];
     target_mutex = &g_vo_mtx;
     break;
   case RK_ID_VDEC:
-    if (s32ChnID < 0 || s32ChnID > VDEC_MAX_CHN_NUM)
+    if (s32ChnID < 0 || s32ChnID >= VDEC_MAX_CHN_NUM)
       return -RK_ERR_SYS_ILLEGAL_PARAM;
     target_chn = &g_vdec_chns[s32ChnID];
     target_mutex = &g_vdec_mtx;
@@ -1797,14 +1844,17 @@ RK_S32 RK_MPI_SYS_StartRecvFrame(MOD_ID_E enModID, RK_S32 s32ChnID,
 }
 
 RK_S32 RK_MPI_LOG_SetLevelConf(LOG_LEVEL_CONF_S *pstConf) {
-  if (!strcmp(pstConf->cModName, "all")) {
+  if (!pstConf)
+    return -RK_ERR_SYS_ILLEGAL_PARAM;
+
+  if (!strncmp(pstConf->cModName, "all", sizeof(pstConf->cModName))) {
     for (int i = 0; i < RK_ID_BUTT; i++) {
       g_level_list[i] = pstConf->s32Level;
     }
     return RK_ERR_SYS_OK;
   }
 
-  if ((pstConf->enModId < 0) || (pstConf->enModId > RK_ID_BUTT))
+  if ((pstConf->enModId < 0) || (pstConf->enModId >= RK_ID_BUTT))
     return -RK_ERR_SYS_ILLEGAL_PARAM;
   g_level_list[pstConf->enModId] = pstConf->s32Level;
 
@@ -1812,7 +1862,10 @@ RK_S32 RK_MPI_LOG_SetLevelConf(LOG_LEVEL_CONF_S *pstConf) {
 }
 
 RK_S32 RK_MPI_LOG_GetLevelConf(LOG_LEVEL_CONF_S *pstConf) {
-  if ((pstConf->enModId < 0) || (pstConf->enModId > RK_ID_BUTT))
+  if (!pstConf)
+    return -RK_ERR_SYS_ILLEGAL_PARAM;
+
+  if ((pstConf->enModId < 0) || (pstConf->enModId >= RK_ID_BUTT))
     return -RK_ERR_SYS_ILLEGAL_PARAM;
   pstConf->s32Level = g_level_list[pstConf->enModId];
   int len = strlen(ModIdToString(pstConf->enModId));
@@ -1827,7 +1880,7 @@ RK_S32 RK_MPI_LOG_GetLevelConf(LOG_LEVEL_CONF_S *pstConf) {
  ********************************************************************/
 RK_S32 RK_MPI_VI_SetChnAttr(VI_PIPE ViPipe, VI_CHN ViChn,
                             const VI_CHN_ATTR_S *pstChnAttr) {
-  if ((ViPipe < 0) || (ViChn < 0) || (ViChn > VI_MAX_CHN_NUM))
+  if ((ViPipe < 0) || (ViChn < 0) || (ViChn >= VI_MAX_CHN_NUM))
     return -RK_ERR_VI_INVALID_CHNID;
 
   if (!pstChnAttr || !pstChnAttr->pcVideoNode)
@@ -1848,7 +1901,7 @@ RK_S32 RK_MPI_VI_SetChnAttr(VI_PIPE ViPipe, VI_CHN ViChn,
 
 RK_S32 RK_MPI_VI_GetChnAttr(VI_PIPE ViPipe, VI_CHN ViChn,
                             VI_CHN_ATTR_S *pstChnAttr) {
-  if ((ViPipe < 0) || (ViChn < 0) || (ViChn > VI_MAX_CHN_NUM))
+  if ((ViPipe < 0) || (ViChn < 0) || (ViChn >= VI_MAX_CHN_NUM))
     return -RK_ERR_VI_INVALID_CHNID;
 
   if (!pstChnAttr) {
@@ -1870,7 +1923,7 @@ RK_S32 RK_MPI_VI_GetChnAttr(VI_PIPE ViPipe, VI_CHN ViChn,
 }
 
 RK_S32 RK_MPI_VI_EnableChn(VI_PIPE ViPipe, VI_CHN ViChn) {
-  if ((ViPipe < 0) || (ViChn < 0) || (ViChn > VI_MAX_CHN_NUM))
+  if ((ViPipe < 0) || (ViChn < 0) || (ViChn >= VI_MAX_CHN_NUM))
     return -RK_ERR_VI_INVALID_CHNID;
 
   g_vi_mtx.lock();
@@ -1976,7 +2029,7 @@ RK_S32 RK_MPI_VI_EnableChn(VI_PIPE ViPipe, VI_CHN ViChn) {
 }
 
 RK_S32 RK_MPI_VI_DisableChn(VI_PIPE ViPipe, VI_CHN ViChn) {
-  if ((ViPipe < 0) || (ViChn < 0) || (ViChn > VI_MAX_CHN_NUM))
+  if ((ViPipe < 0) || (ViChn < 0) || (ViChn >= VI_MAX_CHN_NUM))
     return -RK_ERR_SYS_ILLEGAL_PARAM;
 
   g_vi_mtx.lock();
@@ -2026,8 +2079,9 @@ rkmediaCalculateRegionLuma(std::shared_ptr<easymedia::ImageBuffer> &rkmedia_mb,
     return 0;
   }
 
-  if (((RK_S32)(ptrRect->s32X + ptrRect->u32Width) > imgInfo.width) ||
-      ((RK_S32)(ptrRect->s32Y + ptrRect->u32Height) > imgInfo.height)) {
+  if (ptrRect->s32X < 0 || ptrRect->s32Y < 0 ||
+      static_cast<int64_t>(ptrRect->s32X) + ptrRect->u32Width > imgInfo.width ||
+      static_cast<int64_t>(ptrRect->s32Y) + ptrRect->u32Height > imgInfo.height) {
     RKMEDIA_LOGE("%s rect[%d,%d,%u,%u] out of image wxh[%d, %d]\n", __func__,
                  ptrRect->s32X, ptrRect->s32Y, ptrRect->u32Width,
                  ptrRect->u32Height, imgInfo.width, imgInfo.height);
@@ -2048,7 +2102,7 @@ rkmediaCalculateRegionLuma(std::shared_ptr<easymedia::ImageBuffer> &rkmedia_mb,
 }
 
 RK_S32 RK_MPI_VI_StartRegionLuma(VI_CHN ViChn) {
-  if ((ViChn < 0) || (ViChn > VI_MAX_CHN_NUM))
+  if ((ViChn < 0) || (ViChn >= VI_MAX_CHN_NUM))
     return -RK_ERR_VI_INVALID_CHNID;
   if (g_vi_chns[ViChn].status < CHN_STATUS_OPEN)
     return -RK_ERR_VI_NOTREADY;
@@ -2074,7 +2128,7 @@ RK_S32 RK_MPI_VI_StartRegionLuma(VI_CHN ViChn) {
 }
 
 RK_S32 RK_MPI_VI_StopRegionLuma(VI_CHN ViChn) {
-  if ((ViChn < 0) || (ViChn > VI_MAX_CHN_NUM))
+  if ((ViChn < 0) || (ViChn >= VI_MAX_CHN_NUM))
     return -RK_ERR_VI_INVALID_CHNID;
   if (g_vi_chns[ViChn].status < CHN_STATUS_OPEN)
     return -RK_ERR_VI_NOTREADY;
@@ -2101,14 +2155,15 @@ RK_S32 RK_MPI_VI_GetChnRegionLuma(VI_PIPE ViPipe, VI_CHN ViChn,
                                   RK_U64 *pu64LumaData, RK_S32 s32MilliSec) {
   RK_U32 u32ImgWidth = 0;
   RK_U32 u32ImgHeight = 0;
-  RK_U32 u32XOffset = 0;
-  RK_U32 u32YOffset = 0;
+  int64_t x_end = 0;
+  int64_t y_end = 0;
   RK_S32 s32Ret = 0;
 
-  if ((ViPipe < 0) || (ViChn < 0) || (ViChn > VI_MAX_CHN_NUM))
+  if ((ViPipe < 0) || (ViChn < 0) || (ViChn >= VI_MAX_CHN_NUM))
     return -RK_ERR_VI_INVALID_CHNID;
 
-  if (!pstRegionInfo || !pstRegionInfo->u32RegionNum || !pu64LumaData)
+  if (!pstRegionInfo || !pstRegionInfo->pstRegion ||
+      !pstRegionInfo->u32RegionNum || !pu64LumaData)
     return -RK_ERR_VI_ILLEGAL_PARAM;
 
   std::shared_ptr<easymedia::ImageBuffer> rkmedia_mb;
@@ -2121,11 +2176,13 @@ RK_S32 RK_MPI_VI_GetChnRegionLuma(VI_PIPE ViPipe, VI_CHN ViChn,
   u32ImgWidth = g_vi_chns[ViChn].vi_attr.attr.u32Width;
   u32ImgHeight = g_vi_chns[ViChn].vi_attr.attr.u32Height;
   for (RK_U32 i = 0; i < pstRegionInfo->u32RegionNum; i++) {
-    u32XOffset =
-        pstRegionInfo->pstRegion[i].s32X + pstRegionInfo->pstRegion[i].u32Width;
-    u32YOffset = pstRegionInfo->pstRegion[i].s32Y +
+    x_end =
+        static_cast<int64_t>(pstRegionInfo->pstRegion[i].s32X) +
+        pstRegionInfo->pstRegion[i].u32Width;
+    y_end = static_cast<int64_t>(pstRegionInfo->pstRegion[i].s32Y) +
                  pstRegionInfo->pstRegion[i].u32Height;
-    if ((u32XOffset > u32ImgWidth) || (u32YOffset > u32ImgHeight)) {
+    if (pstRegionInfo->pstRegion[i].s32X < 0 || pstRegionInfo->pstRegion[i].s32Y < 0 ||
+        x_end > u32ImgWidth || y_end > u32ImgHeight) {
       RKMEDIA_LOGE("[%s]: LumaRgn[%d]:<%d, %d, %d, %d> is invalid for "
                    "VI[%d]:%dx%d\n",
                    __func__, i, pstRegionInfo->pstRegion[i].s32X,
@@ -2166,18 +2223,20 @@ RK_S32 RK_MPI_VI_GetChnRegionLuma(VI_PIPE ViPipe, VI_CHN ViChn,
     target_chn->luma_rkmedia_buf.reset();
   }
 
-  if (!rkmedia_mb)
+  if (!rkmedia_mb || !rkmedia_mb->GetPtr())
     return -RK_ERR_VI_BUF_EMPTY;
+  rkmedia_mb->BeginCPUAccess(true);
 
   for (RK_U32 i = 0; i < pstRegionInfo->u32RegionNum; i++)
     *(pu64LumaData + i) =
         rkmediaCalculateRegionLuma(rkmedia_mb, (pstRegionInfo->pstRegion + i));
+  rkmedia_mb->EndCPUAccess(true);
 
   return RK_ERR_SYS_OK;
 }
 
 RK_S32 RK_MPI_VI_StartStream(VI_PIPE ViPipe, VI_CHN ViChn) {
-  if ((ViPipe < 0) || (ViChn < 0) || (ViChn > VI_MAX_CHN_NUM))
+  if ((ViPipe < 0) || (ViChn < 0) || (ViChn >= VI_MAX_CHN_NUM))
     return -RK_ERR_VI_INVALID_CHNID;
 
   g_vi_mtx.lock();
@@ -2198,7 +2257,7 @@ RK_S32 RK_MPI_VI_StartStream(VI_PIPE ViPipe, VI_CHN ViChn) {
 }
 
 RK_S32 RK_MPI_VI_SetUserPic(VI_CHN ViChn, VI_USERPIC_ATTR_S *pstUsrPicAttr) {
-  if ((ViChn < 0) || (ViChn > VI_MAX_CHN_NUM))
+  if ((ViChn < 0) || (ViChn >= VI_MAX_CHN_NUM))
     return -RK_ERR_VI_INVALID_CHNID;
 
   if (!pstUsrPicAttr || !pstUsrPicAttr->pvPicPtr)
@@ -2283,7 +2342,7 @@ RK_S32 RK_MPI_VI_SetUserPic(VI_CHN ViChn, VI_USERPIC_ATTR_S *pstUsrPicAttr) {
 }
 
 RK_S32 RK_MPI_VI_EnableUserPic(VI_CHN ViChn) {
-  if ((ViChn < 0) || (ViChn > VI_MAX_CHN_NUM))
+  if ((ViChn < 0) || (ViChn >= VI_MAX_CHN_NUM))
     return -RK_ERR_VI_INVALID_CHNID;
 
   g_vi_mtx.lock();
@@ -2305,7 +2364,7 @@ RK_S32 RK_MPI_VI_EnableUserPic(VI_CHN ViChn) {
 }
 
 RK_S32 RK_MPI_VI_DisableUserPic(VI_CHN ViChn) {
-  if ((ViChn < 0) || (ViChn > VI_MAX_CHN_NUM))
+  if ((ViChn < 0) || (ViChn >= VI_MAX_CHN_NUM))
     return -RK_ERR_VI_INVALID_CHNID;
 
   g_vi_mtx.lock();
@@ -2329,7 +2388,7 @@ RK_S32 RK_MPI_VI_DisableUserPic(VI_CHN ViChn) {
 RK_S32 RK_MPI_VI_RGN_SetCover(VI_PIPE ViPipe, VI_CHN ViChn,
                               const OSD_REGION_INFO_S *pstRgnInfo,
                               const COVER_INFO_S *pstCoverInfo) {
-  if ((ViPipe < 0) || (ViChn < 0) || (ViChn > VI_MAX_CHN_NUM))
+  if ((ViPipe < 0) || (ViChn < 0) || (ViChn >= VI_MAX_CHN_NUM))
     return -RK_ERR_VI_INVALID_CHNID;
 
   if (!pstRgnInfo) {
@@ -2377,7 +2436,7 @@ static PixelFormat get_osd_pix_format(OSD_PIXEL_FORMAT_E f) {
 RK_S32 RK_MPI_VI_RGN_SetBitMap(VI_PIPE ViPipe, VI_CHN ViChn,
                                const OSD_REGION_INFO_S *pstRgnInfo,
                                const BITMAP_S *pstBitmap) {
-  if ((ViPipe < 0) || (ViChn < 0) || (ViChn > VI_MAX_CHN_NUM))
+  if ((ViPipe < 0) || (ViChn < 0) || (ViChn >= VI_MAX_CHN_NUM))
     return -RK_ERR_VI_INVALID_CHNID;
 
   if (!pstRgnInfo) {
@@ -4417,7 +4476,7 @@ RK_S32 RK_MPI_VENC_GetFd(VENC_CHN VeChn) {
 }
 
 RK_S32 RK_MPI_VENC_QueryStatus(VENC_CHN VeChn, VENC_CHN_STATUS_S *pstStatus) {
-  if ((VeChn < 0) || (VeChn > VENC_MAX_CHN_NUM))
+  if ((VeChn < 0) || (VeChn >= VENC_MAX_CHN_NUM))
     return -RK_ERR_VENC_INVALID_CHNID;
 
   if (!pstStatus)
@@ -5124,7 +5183,7 @@ RK_S32 RK_MPI_AI_EnableChn(AI_CHN AiChn) {
 }
 
 RK_S32 RK_MPI_AI_DisableChn(AI_CHN AiChn) {
-  if ((AiChn < 0) || (AiChn > AI_MAX_CHN_NUM))
+  if ((AiChn < 0) || (AiChn >= AI_MAX_CHN_NUM))
     return RK_ERR_AI_INVALID_CHNID;
 
   RKMEDIA_LOGI("%s: Disable AI[%d] Start...\n", __func__, AiChn);
@@ -5144,7 +5203,7 @@ RK_S32 RK_MPI_AI_DisableChn(AI_CHN AiChn) {
 }
 
 RK_S32 RK_MPI_AI_SetVolume(AI_CHN AiChn, RK_S32 s32Volume) {
-  if ((AiChn < 0) || (AiChn > AI_MAX_CHN_NUM))
+  if ((AiChn < 0) || (AiChn >= AI_MAX_CHN_NUM))
     return RK_ERR_AI_INVALID_CHNID;
   g_ai_mtx.lock();
   if (g_ai_chns[AiChn].status <= CHN_STATUS_READY) {
@@ -5157,7 +5216,7 @@ RK_S32 RK_MPI_AI_SetVolume(AI_CHN AiChn, RK_S32 s32Volume) {
 }
 
 RK_S32 RK_MPI_AI_GetVolume(AI_CHN AiChn, RK_S32 *ps32Volume) {
-  if ((AiChn < 0) || (AiChn > AI_MAX_CHN_NUM))
+  if ((AiChn < 0) || (AiChn >= AI_MAX_CHN_NUM))
     return RK_ERR_AI_INVALID_CHNID;
   g_ai_mtx.lock();
   if (g_ai_chns[AiChn].status <= CHN_STATUS_READY) {
@@ -5170,7 +5229,7 @@ RK_S32 RK_MPI_AI_GetVolume(AI_CHN AiChn, RK_S32 *ps32Volume) {
 }
 
 RK_S32 RK_MPI_AI_StartStream(AI_CHN AiChn) {
-  if ((AiChn < 0) || (AiChn > AI_MAX_CHN_NUM))
+  if ((AiChn < 0) || (AiChn >= AI_MAX_CHN_NUM))
     return -RK_ERR_AI_INVALID_CHNID;
 
   g_ai_mtx.lock();
@@ -5191,7 +5250,7 @@ RK_S32 RK_MPI_AI_StartStream(AI_CHN AiChn) {
 }
 
 RK_S32 RK_MPI_AI_EnableVqe(AI_CHN AiChn) {
-  if ((AiChn < 0) || (AiChn > AI_MAX_CHN_NUM))
+  if ((AiChn < 0) || (AiChn >= AI_MAX_CHN_NUM))
     return RK_ERR_AI_INVALID_CHNID;
   g_ai_mtx.lock();
   if (g_ai_chns[AiChn].status <= CHN_STATUS_READY) {
@@ -5205,7 +5264,7 @@ RK_S32 RK_MPI_AI_EnableVqe(AI_CHN AiChn) {
 }
 
 RK_S32 RK_MPI_AI_DisableVqe(AI_CHN AiChn) {
-  if ((AiChn < 0) || (AiChn > AI_MAX_CHN_NUM))
+  if ((AiChn < 0) || (AiChn >= AI_MAX_CHN_NUM))
     return RK_ERR_AI_INVALID_CHNID;
   g_ai_mtx.lock();
   if (g_ai_chns[AiChn].status <= CHN_STATUS_READY) {
@@ -5220,7 +5279,7 @@ RK_S32 RK_MPI_AI_DisableVqe(AI_CHN AiChn) {
 
 RK_S32 RK_MPI_AI_SetTalkVqeAttr(AI_CHN AiChn,
                                 AI_TALKVQE_CONFIG_S *pstVqeConfig) {
-  if ((AiChn < 0) || (AiChn > AI_MAX_CHN_NUM))
+  if ((AiChn < 0) || (AiChn >= AI_MAX_CHN_NUM))
     return RK_ERR_AI_INVALID_CHNID;
   g_ai_mtx.lock();
   if (g_ai_chns[AiChn].status <= CHN_STATUS_READY) {
@@ -5241,7 +5300,7 @@ RK_S32 RK_MPI_AI_SetTalkVqeAttr(AI_CHN AiChn,
 
 RK_S32 RK_MPI_AI_GetTalkVqeAttr(AI_CHN AiChn,
                                 AI_TALKVQE_CONFIG_S *pstVqeConfig) {
-  if ((AiChn < 0) || (AiChn > AI_MAX_CHN_NUM))
+  if ((AiChn < 0) || (AiChn >= AI_MAX_CHN_NUM))
     return RK_ERR_AI_INVALID_CHNID;
   g_ai_mtx.lock();
   if (g_ai_chns[AiChn].status <= CHN_STATUS_READY) {
@@ -5261,7 +5320,7 @@ RK_S32 RK_MPI_AI_GetTalkVqeAttr(AI_CHN AiChn,
 
 RK_S32 RK_MPI_AI_SetRecordVqeAttr(AI_CHN AiChn,
                                   AI_RECORDVQE_CONFIG_S *pstVqeConfig) {
-  if ((AiChn < 0) || (AiChn > AI_MAX_CHN_NUM))
+  if ((AiChn < 0) || (AiChn >= AI_MAX_CHN_NUM))
     return RK_ERR_AI_INVALID_CHNID;
   g_ai_mtx.lock();
   if (g_ai_chns[AiChn].status <= CHN_STATUS_READY) {
@@ -5285,7 +5344,7 @@ RK_S32 RK_MPI_AI_SetRecordVqeAttr(AI_CHN AiChn,
 
 RK_S32 RK_MPI_AI_GetRecordVqeAttr(AI_CHN AiChn,
                                   AI_RECORDVQE_CONFIG_S *pstVqeConfig) {
-  if ((AiChn < 0) || (AiChn > AI_MAX_CHN_NUM))
+  if ((AiChn < 0) || (AiChn >= AI_MAX_CHN_NUM))
     return RK_ERR_AI_INVALID_CHNID;
   g_ai_mtx.lock();
   if (g_ai_chns[AiChn].status <= CHN_STATUS_READY) {
@@ -5360,7 +5419,7 @@ RK_S32 RK_MPI_AO_EnableChn(AO_CHN AoChn) {
 }
 
 RK_S32 RK_MPI_AO_DisableChn(AO_CHN AoChn) {
-  if ((AoChn < 0) || (AoChn > AO_MAX_CHN_NUM))
+  if ((AoChn < 0) || (AoChn >= AO_MAX_CHN_NUM))
     return -RK_ERR_AO_INVALID_CHNID;
 
   g_ao_mtx.lock();
@@ -5379,7 +5438,7 @@ RK_S32 RK_MPI_AO_DisableChn(AO_CHN AoChn) {
 }
 
 RK_S32 RK_MPI_AO_QueryChnStat(AO_CHN AoChn, AO_CHN_STATE_S *pstStatus) {
-  if ((AoChn < 0) || (AoChn > AO_MAX_CHN_NUM))
+  if ((AoChn < 0) || (AoChn >= AO_MAX_CHN_NUM))
     return -RK_ERR_AO_INVALID_CHNID;
 
   if (!pstStatus)
@@ -5408,7 +5467,7 @@ RK_S32 RK_MPI_AO_QueryChnStat(AO_CHN AoChn, AO_CHN_STATE_S *pstStatus) {
 }
 
 RK_S32 RK_MPI_AO_ClearChnBuf(AO_CHN AoChn) {
-  if ((AoChn < 0) || (AoChn > AO_MAX_CHN_NUM))
+  if ((AoChn < 0) || (AoChn >= AO_MAX_CHN_NUM))
     return -RK_ERR_AO_INVALID_CHNID;
 
   g_ao_mtx.lock();
@@ -5425,7 +5484,7 @@ RK_S32 RK_MPI_AO_ClearChnBuf(AO_CHN AoChn) {
 }
 
 RK_S32 RK_MPI_AO_SetVolume(AO_CHN AoChn, RK_S32 s32Volume) {
-  if ((AoChn < 0) || (AoChn > AO_MAX_CHN_NUM))
+  if ((AoChn < 0) || (AoChn >= AO_MAX_CHN_NUM))
     return RK_ERR_AO_INVALID_CHNID;
   g_ao_mtx.lock();
   if (g_ao_chns[AoChn].status <= CHN_STATUS_READY) {
@@ -5438,7 +5497,7 @@ RK_S32 RK_MPI_AO_SetVolume(AO_CHN AoChn, RK_S32 s32Volume) {
 }
 
 RK_S32 RK_MPI_AO_GetVolume(AO_CHN AoChn, RK_S32 *ps32Volume) {
-  if ((AoChn < 0) || (AoChn > AO_MAX_CHN_NUM))
+  if ((AoChn < 0) || (AoChn >= AO_MAX_CHN_NUM))
     return RK_ERR_AO_INVALID_CHNID;
   g_ao_mtx.lock();
   if (g_ao_chns[AoChn].status <= CHN_STATUS_READY) {
@@ -5451,7 +5510,7 @@ RK_S32 RK_MPI_AO_GetVolume(AO_CHN AoChn, RK_S32 *ps32Volume) {
 }
 
 RK_S32 RK_MPI_AO_EnableVqe(AO_CHN AoChn) {
-  if ((AoChn < 0) || (AoChn > AO_MAX_CHN_NUM))
+  if ((AoChn < 0) || (AoChn >= AO_MAX_CHN_NUM))
     return RK_ERR_AO_INVALID_CHNID;
   g_ao_mtx.lock();
   if (g_ao_chns[AoChn].status <= CHN_STATUS_READY) {
@@ -5465,7 +5524,7 @@ RK_S32 RK_MPI_AO_EnableVqe(AO_CHN AoChn) {
 }
 
 RK_S32 RK_MPI_AO_DisableVqe(AO_CHN AoChn) {
-  if ((AoChn < 0) || (AoChn > AO_MAX_CHN_NUM))
+  if ((AoChn < 0) || (AoChn >= AO_MAX_CHN_NUM))
     return RK_ERR_AO_INVALID_CHNID;
   g_ao_mtx.lock();
   if (g_ao_chns[AoChn].status <= CHN_STATUS_READY) {
@@ -5479,7 +5538,7 @@ RK_S32 RK_MPI_AO_DisableVqe(AO_CHN AoChn) {
 }
 
 RK_S32 RK_MPI_AO_SetVqeAttr(AO_CHN AoChn, AO_VQE_CONFIG_S *pstVqeConfig) {
-  if ((AoChn < 0) || (AoChn > AO_MAX_CHN_NUM))
+  if ((AoChn < 0) || (AoChn >= AO_MAX_CHN_NUM))
     return RK_ERR_AO_INVALID_CHNID;
   g_ao_mtx.lock();
   if (g_ao_chns[AoChn].status <= CHN_STATUS_READY) {
@@ -5499,7 +5558,7 @@ RK_S32 RK_MPI_AO_SetVqeAttr(AO_CHN AoChn, AO_VQE_CONFIG_S *pstVqeConfig) {
 }
 
 RK_S32 RK_MPI_AO_GetVqeAttr(AO_CHN AoChn, AO_VQE_CONFIG_S *pstVqeConfig) {
-  if ((AoChn < 0) || (AoChn > AO_MAX_CHN_NUM))
+  if ((AoChn < 0) || (AoChn >= AO_MAX_CHN_NUM))
     return RK_ERR_AO_INVALID_CHNID;
   g_ao_mtx.lock();
   if (g_ao_chns[AoChn].status <= CHN_STATUS_READY) {
@@ -5619,7 +5678,7 @@ RK_S32 RK_MPI_AENC_CreateChn(AENC_CHN AencChn, const AENC_CHN_ATTR_S *pstAttr) {
 }
 
 RK_S32 RK_MPI_AENC_DestroyChn(AENC_CHN AencChn) {
-  if ((AencChn < 0) || (AencChn > AENC_MAX_CHN_NUM))
+  if ((AencChn < 0) || (AencChn >= AENC_MAX_CHN_NUM))
     return RK_ERR_AENC_INVALID_CHNID;
 
   g_aenc_mtx.lock();
@@ -5665,7 +5724,7 @@ RK_S32 RK_MPI_AENC_GetFd(AENC_CHN AencChn) {
  ********************************************************************/
 RK_S32 RK_MPI_ALGO_MD_CreateChn(ALGO_MD_CHN MdChn,
                                 const ALGO_MD_ATTR_S *pstMDAttr) {
-  if ((MdChn < 0) || (MdChn > ALGO_MD_MAX_CHN_NUM))
+  if ((MdChn < 0) || (MdChn >= ALGO_MD_MAX_CHN_NUM))
     return -RK_ERR_ALGO_MD_INVALID_CHNID;
 
   if (!pstMDAttr)
@@ -5730,7 +5789,7 @@ RK_S32 RK_MPI_ALGO_MD_CreateChn(ALGO_MD_CHN MdChn,
 }
 
 RK_S32 RK_MPI_ALGO_MD_DestroyChn(ALGO_MD_CHN MdChn) {
-  if ((MdChn < 0) || (MdChn > ALGO_MD_MAX_CHN_NUM))
+  if ((MdChn < 0) || (MdChn >= ALGO_MD_MAX_CHN_NUM))
     return -RK_ERR_ALGO_MD_INVALID_CHNID;
 
   g_algo_md_mtx.lock();
@@ -5751,7 +5810,7 @@ RK_S32 RK_MPI_ALGO_MD_DestroyChn(ALGO_MD_CHN MdChn) {
 
 RK_S32 RK_MPI_ALGO_MD_SetRegions(ALGO_MD_CHN MdChn, RECT_S *stRoiRects,
                                  RK_S32 regionNum) {
-  if ((MdChn < 0) || (MdChn > ALGO_MD_MAX_CHN_NUM))
+  if ((MdChn < 0) || (MdChn >= ALGO_MD_MAX_CHN_NUM))
     return -RK_ERR_ALGO_MD_INVALID_CHNID;
 
   RK_S32 ret = RK_ERR_SYS_OK;
@@ -5781,7 +5840,7 @@ RK_S32 RK_MPI_ALGO_MD_SetRegions(ALGO_MD_CHN MdChn, RECT_S *stRoiRects,
 }
 
 RK_S32 RK_MPI_ALGO_MD_EnableSwitch(ALGO_MD_CHN MdChn, RK_BOOL bEnable) {
-  if ((MdChn < 0) || (MdChn > ALGO_MD_MAX_CHN_NUM))
+  if ((MdChn < 0) || (MdChn >= ALGO_MD_MAX_CHN_NUM))
     return -RK_ERR_ALGO_MD_INVALID_CHNID;
 
   g_algo_md_mtx.lock();
@@ -5804,7 +5863,7 @@ RK_S32 RK_MPI_ALGO_MD_EnableSwitch(ALGO_MD_CHN MdChn, RK_BOOL bEnable) {
  ********************************************************************/
 RK_S32 RK_MPI_ALGO_OD_CreateChn(ALGO_OD_CHN OdChn,
                                 const ALGO_OD_ATTR_S *pstChnAttr) {
-  if ((OdChn < 0) || (OdChn > ALGO_MD_MAX_CHN_NUM))
+  if ((OdChn < 0) || (OdChn >= ALGO_OD_MAX_CHN_NUM))
     return -RK_ERR_ALGO_OD_INVALID_CHNID;
 
   if (!pstChnAttr || pstChnAttr->u16RoiCnt > ALGO_OD_ROI_RET_MAX)
@@ -5881,7 +5940,7 @@ RK_S32 RK_MPI_ALGO_OD_CreateChn(ALGO_OD_CHN OdChn,
 }
 
 RK_S32 RK_MPI_ALGO_OD_DestroyChn(ALGO_OD_CHN OdChn) {
-  if ((OdChn < 0) || (OdChn > ALGO_OD_MAX_CHN_NUM))
+  if ((OdChn < 0) || (OdChn >= ALGO_OD_MAX_CHN_NUM))
     return -RK_ERR_ALGO_OD_INVALID_CHNID;
 
   g_algo_od_mtx.lock();
@@ -5898,7 +5957,7 @@ RK_S32 RK_MPI_ALGO_OD_DestroyChn(ALGO_OD_CHN OdChn) {
 }
 
 RK_S32 RK_MPI_ALGO_OD_EnableSwitch(ALGO_OD_CHN OdChn, RK_BOOL bEnable) {
-  if ((OdChn < 0) || (OdChn > ALGO_OD_MAX_CHN_NUM))
+  if ((OdChn < 0) || (OdChn >= ALGO_OD_MAX_CHN_NUM))
     return -RK_ERR_ALGO_OD_INVALID_CHNID;
 
   g_algo_od_mtx.lock();
@@ -5920,7 +5979,7 @@ RK_S32 RK_MPI_ALGO_OD_EnableSwitch(ALGO_OD_CHN OdChn, RK_BOOL bEnable) {
  * Rga api
  ********************************************************************/
 RK_S32 RK_MPI_RGA_CreateChn(RGA_CHN RgaChn, RGA_ATTR_S *pstRgaAttr) {
-  if ((RgaChn < 0) || (RgaChn > RGA_MAX_CHN_NUM))
+  if ((RgaChn < 0) || (RgaChn >= RGA_MAX_CHN_NUM))
     return -RK_ERR_RGA_INVALID_CHNID;
 
   if (!pstRgaAttr)
@@ -6014,7 +6073,7 @@ RK_S32 RK_MPI_RGA_CreateChn(RGA_CHN RgaChn, RGA_ATTR_S *pstRgaAttr) {
 }
 
 RK_S32 RK_MPI_RGA_DestroyChn(RGA_CHN RgaChn) {
-  if ((RgaChn < 0) || (RgaChn > RGA_MAX_CHN_NUM))
+  if ((RgaChn < 0) || (RgaChn >= RGA_MAX_CHN_NUM))
     return -RK_ERR_RGA_INVALID_CHNID;
 
   g_rga_mtx.lock();
@@ -6033,7 +6092,7 @@ RK_S32 RK_MPI_RGA_DestroyChn(RGA_CHN RgaChn) {
 }
 
 RK_S32 RK_MPI_RGA_SetChnAttr(RGA_CHN RgaChn, const RGA_ATTR_S *pstAttr) {
-  if ((RgaChn < 0) || (RgaChn > RGA_MAX_CHN_NUM))
+  if ((RgaChn < 0) || (RgaChn >= RGA_MAX_CHN_NUM))
     return -RK_ERR_RGA_INVALID_CHNID;
 
   if (!pstAttr)
@@ -6067,7 +6126,7 @@ RK_S32 RK_MPI_RGA_SetChnAttr(RGA_CHN RgaChn, const RGA_ATTR_S *pstAttr) {
 }
 
 RK_S32 RK_MPI_RGA_GetChnAttr(RGA_CHN RgaChn, RGA_ATTR_S *pstAttr) {
-  if ((RgaChn < 0) || (RgaChn > RGA_MAX_CHN_NUM))
+  if ((RgaChn < 0) || (RgaChn >= RGA_MAX_CHN_NUM))
     return -RK_ERR_RGA_INVALID_CHNID;
 
   if (!pstAttr)
@@ -6111,7 +6170,7 @@ RK_S32 RK_MPI_RGA_GetChnAttr(RGA_CHN RgaChn, RGA_ATTR_S *pstAttr) {
 RK_S32 RK_MPI_RGA_RGN_SetBitMap(RGA_CHN RgaChn,
                                 const OSD_REGION_INFO_S *pstRgnInfo,
                                 const BITMAP_S *pstBitmap) {
-  if ((RgaChn < 0) || (RgaChn > RGA_MAX_CHN_NUM))
+  if ((RgaChn < 0) || (RgaChn >= RGA_MAX_CHN_NUM))
     return -RK_ERR_RGA_INVALID_CHNID;
 
   if (!pstRgnInfo || !pstBitmap)
@@ -6153,27 +6212,24 @@ RK_S32 RK_MPI_RGA_RGN_SetBitMap(RGA_CHN RgaChn,
 RK_S32 RK_MPI_RGA_GetChnRegionLuma(RGA_CHN RgaChn,
                                    const VIDEO_REGION_INFO_S *pstRegionInfo,
                                    RK_U64 *pu64LumaData, RK_S32 s32MilliSec) {
-  if ((RgaChn < 0) || (RgaChn > RGA_MAX_CHN_NUM))
+  if ((RgaChn < 0) || (RgaChn >= RGA_MAX_CHN_NUM))
     return -RK_ERR_RGA_INVALID_CHNID;
 
-  if (!pstRegionInfo || !pu64LumaData)
+  if (!pstRegionInfo || !pu64LumaData || !pstRegionInfo->pstRegion ||
+      !pstRegionInfo->u32RegionNum || pstRegionInfo->u32RegionNum > REGION_LUMA_MAX)
     return -RK_ERR_RGA_ILLEGAL_PARAM;
 
-  g_rga_mtx.lock();
-  if (g_rga_chns[RgaChn].status < CHN_STATUS_OPEN) {
-    g_rga_mtx.unlock();
+  // Sending the next frame needs the same channel mutex. Keep only a
+  // reference to the flow while waiting for the result.
+  std::shared_ptr<easymedia::Flow> flow;
+  {
+    std::lock_guard<std::mutex> lock(g_rga_mtx);
+    if (g_rga_chns[RgaChn].status < CHN_STATUS_OPEN)
+      return -RK_ERR_RGA_NOTREADY;
+    flow = g_rga_chns[RgaChn].rkmedia_flow;
+  }
+  if (!flow)
     return -RK_ERR_RGA_NOTREADY;
-  }
-
-  if (!g_rga_chns[RgaChn].rkmedia_flow) {
-    g_rga_mtx.unlock();
-    return -RK_ERR_RGA_BUSY;
-  }
-
-  if (pstRegionInfo->u32RegionNum > REGION_LUMA_MAX) {
-    g_rga_mtx.unlock();
-    return -RK_ERR_RGA_ILLEGAL_PARAM;
-  }
 
   ImageRegionLuma region_luma;
   memset(&region_luma, 0, sizeof(ImageRegionLuma));
@@ -6185,25 +6241,18 @@ RK_S32 RK_MPI_RGA_GetChnRegionLuma(RGA_CHN RgaChn,
     region_luma.region[i].w = pstRegionInfo->pstRegion[i].u32Width;
     region_luma.region[i].h = pstRegionInfo->pstRegion[i].u32Height;
   }
-  int ret =
-      g_rga_chns[RgaChn].rkmedia_flow->Control(G_RGA_REGION_LUMA, &region_luma);
-  if (ret) {
-    g_rga_mtx.unlock();
+  if (flow->Control(G_RGA_REGION_LUMA, &region_luma))
     return -RK_ERR_RGA_ILLEGAL_PARAM;
-  }
 
   memcpy(pu64LumaData, region_luma.luma_data,
          sizeof(RK_U64) * region_luma.region_num);
-
-  g_rga_mtx.unlock();
-
   return RK_ERR_SYS_OK;
 }
 
 RK_S32 RK_MPI_RGA_RGN_SetCover(RGA_CHN RgaChn,
                                const OSD_REGION_INFO_S *pstRgnInfo,
                                const COVER_INFO_S *pstCoverInfo) {
-  if ((RgaChn < 0) || (RgaChn > RGA_MAX_CHN_NUM))
+  if ((RgaChn < 0) || (RgaChn >= RGA_MAX_CHN_NUM))
     return -RK_ERR_RGA_INVALID_CHNID;
 
   if (!pstRgnInfo)
@@ -6314,7 +6363,7 @@ RK_S32 RK_MPI_ADEC_CreateChn(ADEC_CHN AdecChn, const ADEC_CHN_ATTR_S *pstAttr) {
 }
 
 RK_S32 RK_MPI_ADEC_DestroyChn(ADEC_CHN AdecChn) {
-  if ((AdecChn < 0) || (AdecChn > ADEC_MAX_CHN_NUM))
+  if ((AdecChn < 0) || (AdecChn >= ADEC_MAX_CHN_NUM))
     return RK_ERR_ADEC_INVALID_CHNID;
 
   g_adec_mtx.lock();
@@ -6670,7 +6719,8 @@ RK_S32 RK_MPI_VMIX_CreateDev(VMIX_DEV VmDev, VMIX_DEV_INFO_S *pstDevInfo) {
   if ((VmDev < 0) || (VmDev >= VMIX_MAX_DEV_NUM))
     return -RK_ERR_VMIX_INVALID_DEVID;
 
-  if (!pstDevInfo)
+  if (!pstDevInfo || !pstDevInfo->u16ChnCnt ||
+      pstDevInfo->u16ChnCnt > VMIX_MAX_CHN_NUM)
     return -RK_ERR_VMIX_ILLEGAL_PARAM;
 
   g_vmix_dev[VmDev].VmMtx.lock();
@@ -6678,8 +6728,6 @@ RK_S32 RK_MPI_VMIX_CreateDev(VMIX_DEV VmDev, VMIX_DEV_INFO_S *pstDevInfo) {
     g_vmix_dev[VmDev].VmMtx.unlock();
     return -RK_ERR_VMIX_EXIST;
   }
-
-  // Parames Check. ToDo...
 
   // Create N-In and 1-Out filter flow.
   std::string param;
@@ -6758,10 +6806,10 @@ RK_S32 RK_MPI_VMIX_DestroyDev(VMIX_DEV VmDev) {
 }
 
 RK_S32 RK_MPI_VMIX_EnableChn(VMIX_DEV VmDev, VMIX_CHN VmChn) {
-  if ((VmDev < 0) || (VmDev > VMIX_MAX_DEV_NUM))
+  if ((VmDev < 0) || (VmDev >= VMIX_MAX_DEV_NUM))
     return -RK_ERR_VMIX_INVALID_DEVID;
 
-  if ((VmChn < 0) || (VmChn > VMIX_MAX_CHN_NUM))
+  if ((VmChn < 0) || (VmChn >= VMIX_MAX_CHN_NUM))
     return -RK_ERR_VMIX_INVALID_CHNID;
 
   g_vmix_dev[VmDev].VmMtx.lock();
@@ -6784,10 +6832,10 @@ RK_S32 RK_MPI_VMIX_EnableChn(VMIX_DEV VmDev, VMIX_CHN VmChn) {
 }
 
 RK_S32 RK_MPI_VMIX_DisableChn(VMIX_DEV VmDev, VMIX_CHN VmChn) {
-  if ((VmDev < 0) || (VmDev > VMIX_MAX_DEV_NUM))
+  if ((VmDev < 0) || (VmDev >= VMIX_MAX_DEV_NUM))
     return -RK_ERR_VMIX_INVALID_DEVID;
 
-  if ((VmChn < 0) || (VmChn > VMIX_MAX_CHN_NUM))
+  if ((VmChn < 0) || (VmChn >= VMIX_MAX_CHN_NUM))
     return -RK_ERR_VMIX_INVALID_CHNID;
 
   g_vmix_dev[VmDev].VmMtx.lock();
@@ -6810,10 +6858,10 @@ RK_S32 RK_MPI_VMIX_DisableChn(VMIX_DEV VmDev, VMIX_CHN VmChn) {
 
 RK_S32 RK_MPI_VMIX_SetLineInfo(VMIX_DEV VmDev, VMIX_CHN VmChn,
                                VMIX_LINE_INFO_S VmLine) {
-  if ((VmDev < 0) || (VmDev > VMIX_MAX_DEV_NUM))
+  if ((VmDev < 0) || (VmDev >= VMIX_MAX_DEV_NUM))
     return -RK_ERR_VMIX_INVALID_DEVID;
 
-  if ((VmChn < 0) || (VmChn > VMIX_MAX_CHN_NUM))
+  if ((VmChn < 0) || (VmChn >= VMIX_MAX_CHN_NUM))
     return -RK_ERR_VMIX_INVALID_CHNID;
 
   g_vmix_dev[VmDev].VmMtx.lock();
@@ -6845,7 +6893,7 @@ RK_S32 RK_MPI_VMIX_SetLineInfo(VMIX_DEV VmDev, VMIX_CHN VmChn,
 }
 
 RK_S32 RK_MPI_MUXER_EnableChn(MUXER_CHN VmChn, MUXER_CHN_ATTR_S *pstAttr) {
-  if ((VmChn < 0) || (VmChn > MUXER_MAX_CHN_NUM))
+  if ((VmChn < 0) || (VmChn >= MUXER_MAX_CHN_NUM))
     return -RK_ERR_MUXER_INVALID_CHNID;
 
   if (!pstAttr)
@@ -7028,7 +7076,7 @@ RK_S32 RK_MPI_MUXER_EnableChn(MUXER_CHN VmChn, MUXER_CHN_ATTR_S *pstAttr) {
 }
 
 RK_S32 RK_MPI_MUXER_DisableChn(MUXER_CHN VmChn) {
-  if ((VmChn < 0) || (VmChn > MUXER_MAX_CHN_NUM))
+  if ((VmChn < 0) || (VmChn >= MUXER_MAX_CHN_NUM))
     return -RK_ERR_MUXER_INVALID_CHNID;
 
   g_muxer_mtx.lock();
@@ -7056,7 +7104,8 @@ RK_S32 RK_MPI_MUXER_Bind(const MPP_CHN_S *pstSrcChn,
   RK_S32 src_out_idx = 0;
   RK_S32 dst_in_idx = 0;
 
-  if (!pstSrcChn || !pstDestChn)
+  if (!ValidChannel(pstSrcChn) || !pstDestChn || pstDestChn->s32ChnId < 0 ||
+      pstDestChn->s32ChnId >= MUXER_MAX_CHN_NUM)
     return -RK_ERR_MUXER_ILLEGAL_PARAM;
 
   RKMEDIA_LOGI("%s: Bind Mode[%s]:Chn[%d] to Mode[%s]:Chn[%d]...\n", __func__,
@@ -7072,7 +7121,7 @@ RK_S32 RK_MPI_MUXER_Bind(const MPP_CHN_S *pstSrcChn,
   case RK_ID_AENC:
     src = g_aenc_chns[pstSrcChn->s32ChnId].rkmedia_flow;
     src_chn = &g_aenc_chns[pstSrcChn->s32ChnId];
-    src_mutex = &g_vi_mtx;
+    src_mutex = &g_aenc_mtx;
     break;
   default:
     return -RK_ERR_MUXER_NOTSUPPORT;
@@ -7149,7 +7198,8 @@ RK_S32 RK_MPI_MUXER_UnBind(const MPP_CHN_S *pstSrcChn,
   std::mutex *src_mutex = NULL;
   std::mutex *dst_mutex = NULL;
 
-  if (!pstSrcChn || !pstDestChn)
+  if (!ValidChannel(pstSrcChn) || !pstDestChn || pstDestChn->s32ChnId < 0 ||
+      pstDestChn->s32ChnId >= MUXER_MAX_CHN_NUM)
     return -RK_ERR_MUXER_ILLEGAL_PARAM;
 
   RKMEDIA_LOGI("%s: Bind Mode[%s]:Chn[%d] to Mode[%s]:Chn[%d]...\n", __func__,
@@ -7165,7 +7215,7 @@ RK_S32 RK_MPI_MUXER_UnBind(const MPP_CHN_S *pstSrcChn,
   case RK_ID_AENC:
     src = g_aenc_chns[pstSrcChn->s32ChnId].rkmedia_flow;
     src_chn = &g_aenc_chns[pstSrcChn->s32ChnId];
-    src_mutex = &g_vi_mtx;
+    src_mutex = &g_aenc_mtx;
     break;
   default:
     return -RK_ERR_MUXER_NOTSUPPORT;
@@ -7213,7 +7263,7 @@ RK_S32 RK_MPI_MUXER_UnBind(const MPP_CHN_S *pstSrcChn,
 }
 
 RK_S32 RK_MPI_MUXER_StreamStart(MUXER_CHN VmChn) {
-  if ((VmChn < 0) || (VmChn > MUXER_MAX_CHN_NUM))
+  if ((VmChn < 0) || (VmChn >= MUXER_MAX_CHN_NUM))
     return -RK_ERR_MUXER_INVALID_CHNID;
 
   g_muxer_mtx.lock();
@@ -7235,7 +7285,7 @@ RK_S32 RK_MPI_MUXER_StreamStart(MUXER_CHN VmChn) {
 }
 
 RK_S32 RK_MPI_MUXER_StreamStop(MUXER_CHN VmChn) {
-  if ((VmChn < 0) || (VmChn > MUXER_MAX_CHN_NUM))
+  if ((VmChn < 0) || (VmChn >= MUXER_MAX_CHN_NUM))
     return -RK_ERR_MUXER_INVALID_CHNID;
 
   g_muxer_mtx.lock();
@@ -7258,7 +7308,7 @@ RK_S32 RK_MPI_MUXER_StreamStop(MUXER_CHN VmChn) {
 
 RK_S32 RK_MPI_MUXER_ManualSplit(MUXER_CHN VmChn,
                                 MUXER_MANUAL_SPLIT_ATTR_S *pstSplitAttr) {
-  if ((VmChn < 0) || (VmChn > MUXER_MAX_CHN_NUM))
+  if ((VmChn < 0) || (VmChn >= MUXER_MAX_CHN_NUM))
     return -RK_ERR_MUXER_INVALID_CHNID;
 
   if (pstSplitAttr->enManualType != MUXER_PRE_MANUAL_SPLIT) {
@@ -7287,10 +7337,10 @@ RK_S32 RK_MPI_MUXER_ManualSplit(MUXER_CHN VmChn,
 }
 
 RK_S32 RK_MPI_VMIX_ShowChn(VMIX_DEV VmDev, VMIX_CHN VmChn) {
-  if ((VmDev < 0) || (VmDev > VMIX_MAX_DEV_NUM))
+  if ((VmDev < 0) || (VmDev >= VMIX_MAX_DEV_NUM))
     return -RK_ERR_VMIX_INVALID_DEVID;
 
-  if ((VmChn < 0) || (VmChn > VMIX_MAX_CHN_NUM))
+  if ((VmChn < 0) || (VmChn >= VMIX_MAX_CHN_NUM))
     return -RK_ERR_VMIX_INVALID_CHNID;
 
   g_vmix_dev[VmDev].VmMtx.lock();
@@ -7307,10 +7357,10 @@ RK_S32 RK_MPI_VMIX_ShowChn(VMIX_DEV VmDev, VMIX_CHN VmChn) {
 }
 
 RK_S32 RK_MPI_VMIX_HideChn(VMIX_DEV VmDev, VMIX_CHN VmChn) {
-  if ((VmDev < 0) || (VmDev > VMIX_MAX_DEV_NUM))
+  if ((VmDev < 0) || (VmDev >= VMIX_MAX_DEV_NUM))
     return -RK_ERR_VMIX_INVALID_DEVID;
 
-  if ((VmChn < 0) || (VmChn > VMIX_MAX_CHN_NUM))
+  if ((VmChn < 0) || (VmChn >= VMIX_MAX_CHN_NUM))
     return -RK_ERR_VMIX_INVALID_CHNID;
 
   g_vmix_dev[VmDev].VmMtx.lock();
@@ -7329,10 +7379,10 @@ RK_S32 RK_MPI_VMIX_HideChn(VMIX_DEV VmDev, VMIX_CHN VmChn) {
 RK_S32 RK_MPI_VMIX_RGN_SetBitMap(VMIX_DEV VmDev, VMIX_CHN VmChn,
                                  const OSD_REGION_INFO_S *pstRgnInfo,
                                  const BITMAP_S *pstBitmap) {
-  if ((VmDev < 0) || (VmDev > VMIX_MAX_DEV_NUM))
+  if ((VmDev < 0) || (VmDev >= VMIX_MAX_DEV_NUM))
     return -RK_ERR_VMIX_INVALID_DEVID;
 
-  if ((VmChn < 0) || (VmChn > VMIX_MAX_CHN_NUM))
+  if ((VmChn < 0) || (VmChn >= VMIX_MAX_CHN_NUM))
     return -RK_ERR_VMIX_INVALID_CHNID;
 
   g_vmix_dev[VmDev].VmMtx.lock();
@@ -7367,25 +7417,27 @@ RK_S32 _RK_MPI_VMIX_GetChnRegionLuma(VMIX_DEV VmDev, VMIX_CHN VmChn,
                                      const VIDEO_REGION_INFO_S *pstRegionInfo,
                                      RK_U64 *pu64LumaData, RK_S32 s32MilliSec,
                                      RK_S32 offset) {
-  if ((VmDev < 0) || (VmDev > VMIX_MAX_DEV_NUM))
+  if ((VmDev < 0) || (VmDev >= VMIX_MAX_DEV_NUM))
     return -RK_ERR_VMIX_INVALID_DEVID;
 
-  if ((VmChn < 0) || (VmChn > VMIX_MAX_CHN_NUM))
+  if ((VmChn < 0) || (VmChn >= VMIX_MAX_CHN_NUM))
     return -RK_ERR_VMIX_INVALID_CHNID;
 
-  if (!pstRegionInfo || !pu64LumaData)
+  if (!pstRegionInfo || !pu64LumaData || !pstRegionInfo->pstRegion ||
+      !pstRegionInfo->u32RegionNum || pstRegionInfo->u32RegionNum > REGION_LUMA_MAX)
     return -RK_ERR_VMIX_ILLEGAL_PARAM;
 
-  g_vmix_dev[VmDev].VmMtx.lock();
-  if (g_vmix_dev[VmDev].VmChns[VmChn].status < CHN_STATUS_OPEN) {
-    g_vmix_dev[VmDev].VmMtx.unlock();
+  // Sending the next frame needs the same channel mutex. Keep only a
+  // reference to the flow while waiting for the result.
+  std::shared_ptr<easymedia::Flow> flow;
+  {
+    std::lock_guard<std::mutex> lock(g_vmix_dev[VmDev].VmMtx);
+    if (g_vmix_dev[VmDev].VmChns[VmChn].status < CHN_STATUS_OPEN)
+      return -RK_ERR_VMIX_NOTOPEN;
+    flow = g_vmix_dev[VmDev].rkmedia_flow;
+  }
+  if (!flow)
     return -RK_ERR_VMIX_NOTOPEN;
-  }
-
-  if (pstRegionInfo->u32RegionNum > REGION_LUMA_MAX) {
-    g_vmix_dev[VmDev].VmMtx.unlock();
-    return -RK_ERR_VMIX_ILLEGAL_PARAM;
-  }
 
   ImageRegionLuma region_luma;
   memset(&region_luma, 0, sizeof(ImageRegionLuma));
@@ -7399,18 +7451,11 @@ RK_S32 _RK_MPI_VMIX_GetChnRegionLuma(VMIX_DEV VmDev, VMIX_CHN VmChn,
     region_luma.region[i].w = pstRegionInfo->pstRegion[i].u32Width;
     region_luma.region[i].h = pstRegionInfo->pstRegion[i].u32Height;
   }
-  int ret =
-      g_vmix_dev[VmDev].rkmedia_flow->Control(G_RGA_REGION_LUMA, &region_luma);
-  if (ret) {
-    g_vmix_dev[VmDev].VmMtx.unlock();
+  if (flow->Control(G_RGA_REGION_LUMA, &region_luma))
     return -RK_ERR_VMIX_ILLEGAL_PARAM;
-  }
 
   memcpy(pu64LumaData, region_luma.luma_data,
          sizeof(RK_U64) * region_luma.region_num);
-
-  g_vmix_dev[VmDev].VmMtx.unlock();
-
   return RK_ERR_SYS_OK;
 }
 
@@ -7424,7 +7469,14 @@ RK_S32 RK_MPI_VMIX_GetChnRegionLuma(VMIX_DEV VmDev, VMIX_CHN VmChn,
 RK_S32 RK_MPI_VMIX_GetRegionLuma(VMIX_DEV VmDev,
                                  const VIDEO_REGION_INFO_S *pstRegionInfo,
                                  RK_U64 *pu64LumaData, RK_S32 s32MilliSec) {
-  return _RK_MPI_VMIX_GetChnRegionLuma(VmDev, g_vmix_dev[VmDev].u16RefCnt - 1,
+  if (VmDev < 0 || VmDev >= VMIX_MAX_DEV_NUM)
+    return -RK_ERR_VMIX_INVALID_DEVID;
+  int channel;
+  {
+    std::lock_guard<std::mutex> lock(g_vmix_dev[VmDev].VmMtx);
+    channel = g_vmix_dev[VmDev].u16RefCnt - 1;
+  }
+  return _RK_MPI_VMIX_GetChnRegionLuma(VmDev, channel,
                                        pstRegionInfo, pu64LumaData, s32MilliSec,
                                        0);
 }
@@ -7432,10 +7484,10 @@ RK_S32 RK_MPI_VMIX_GetRegionLuma(VMIX_DEV VmDev,
 RK_S32 RK_MPI_VMIX_RGN_SetCover(VMIX_DEV VmDev, VMIX_CHN VmChn,
                                 const OSD_REGION_INFO_S *pstRgnInfo,
                                 const COVER_INFO_S *pstCoverInfo) {
-  if ((VmDev < 0) || (VmDev > VMIX_MAX_DEV_NUM))
+  if ((VmDev < 0) || (VmDev >= VMIX_MAX_DEV_NUM))
     return -RK_ERR_VMIX_INVALID_DEVID;
 
-  if ((VmChn < 0) || (VmChn > VMIX_MAX_CHN_NUM))
+  if ((VmChn < 0) || (VmChn >= VMIX_MAX_CHN_NUM))
     return -RK_ERR_VMIX_INVALID_CHNID;
 
   if (!pstRgnInfo)
@@ -7475,7 +7527,7 @@ RK_S32 RK_MPI_VMIX_RGN_SetCover(VMIX_DEV VmDev, VMIX_CHN VmChn,
  ********************************************************************/
 RK_S32 RK_MPI_VP_SetChnAttr(VP_PIPE VpPipe, VP_CHN VpChn,
                             const VP_CHN_ATTR_S *pstChnAttr) {
-  if ((VpPipe < 0) || (VpChn < 0) || (VpChn > VP_MAX_CHN_NUM))
+  if ((VpPipe < 0) || (VpChn < 0) || (VpChn >= VP_MAX_CHN_NUM))
     return -RK_ERR_VP_INVALID_CHNID;
 
   if (!pstChnAttr || !pstChnAttr->pcVideoNode)
@@ -7495,7 +7547,7 @@ RK_S32 RK_MPI_VP_SetChnAttr(VP_PIPE VpPipe, VP_CHN VpChn,
 }
 
 RK_S32 RK_MPI_VP_EnableChn(VP_PIPE VpPipe, VP_CHN VpChn) {
-  if ((VpPipe < 0) || (VpChn < 0) || (VpChn > VP_MAX_CHN_NUM))
+  if ((VpPipe < 0) || (VpChn < 0) || (VpChn >= VP_MAX_CHN_NUM))
     return -RK_ERR_VP_INVALID_CHNID;
 
   g_vp_mtx.lock();
@@ -7578,7 +7630,7 @@ RK_S32 RK_MPI_VP_EnableChn(VP_PIPE VpPipe, VP_CHN VpChn) {
 }
 
 RK_S32 RK_MPI_VP_DisableChn(VP_PIPE VpPipe, VP_CHN VpChn) {
-  if ((VpPipe < 0) || (VpChn < 0) || (VpChn > VP_MAX_CHN_NUM))
+  if ((VpPipe < 0) || (VpChn < 0) || (VpChn >= VP_MAX_CHN_NUM))
     return -RK_ERR_SYS_ILLEGAL_PARAM;
 
   g_vp_mtx.lock();
