@@ -71,7 +71,7 @@ private:
   int64_t last_ts;
   bool file_time_en;
   bool is_use_customio;
-  bool enable_streaming;
+  std::atomic<bool> enable_streaming;
   // get file name frome callback
   GET_FILE_NAMES_CB file_name_cb;
   void *file_name_handle;

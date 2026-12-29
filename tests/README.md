@@ -15,6 +15,17 @@ The core tests cover pixel formats, buffer sizes and metadata, C channel
 validation, pool exhaustion, copies held past pool shutdown, and eight concurrent
 workers sharing four buffers. Checks remain active in Release builds.
 
+On Linux, `logging` checks live level changes, concurrent API access and
+descriptor cleanup. `LOG_INIT` starts at most one monitor per process.
+`LOG_DEINIT` wakes and joins it. The default control file is `/tmp/loglevel`.
+Set `RKMEDIA_LOG_FILE` before initialization to select a dedicated control
+file. Its contents are replaced at startup. The logging test uses a new
+temporary file. Tests starting channels use separate files in the build
+directory. A command such as `vmix=3` takes effect when the writer closes
+the file. Use the log API or macros for concurrent access. Existing client
+binaries that read the exported array directly need rebuilding to use the
+atomic reads in the updated macros.
+
 Set `ALSA_CAPTURE` and `ALSA_PLAYBACK` to
 `ON` to exercise capture, playback and queue shutdown through an isolated
 ALSA null PCM. The test-specific configuration only applies to the CTest
@@ -73,6 +84,40 @@ stream closed. File input rejects truncating modes. The reader sends an EOS
 event without emitting a zero-byte buffer. Subsampled images require even
 dimensions on the subsampled axes. Use `path` as a directory and `file_prefix`
 as a basename for single-frame output.
+
+### Motion, occlusion and channel events
+
+The host test `detection_adapter` requires a static build with Flow, both
+vendor detectors disabled and `RKMEDIA_DETECTION_TEST_INCLUDE_DIR` set to
+the SDK include root containing `move_detect/` and `occlusion_detect/`.
+It compiles the two detection flows into the test executable with local
+test doubles. Tests cover invalid rectangles, initialization errors, rapid
+updates, sensitivity, YUYV/UYVY, padded NV12, short buffers, a full list of
+4096 motion results, timeouts and eviction. The test doubles do not assess
+the algorithms themselves.
+
+With the real SDK, `OCCLUSION_DETECTION=ON` enables `occlusion`.
+`MOVE_DETECTION=ON` and `RKMEDIA_HARDWARE_TESTS=ON` enable `motion` on
+Rockchip hardware. Both use a synthetic 640×480 grid followed by a uniform
+frame and check C++ delivery, C channel registration, data and teardown.
+These tests do not require a physical camera. The C test sends pooled
+frames one at a time so that calibration frames cannot be dropped.
+
+The C and C++ region limits are 4096 for motion and 10 for occlusion.
+An initial count of zero is supported. A runtime replacement must contain
+at least one valid region and is applied as a whole. Coordinates refer to
+the image supplied to the detector. An initial sensitivity of zero keeps the
+SDK default. Runtime values range from 1 to 100. Input with a contiguous
+Y plane uses the original mapping. Padded and packed input uses a reusable
+Y buffer. Motion metadata uses a CPU pointer. Legacy builds with MPP
+`KEY_MV_LIST` still try a hardware allocation first.
+
+The `mux_events` test opens and closes a video channel and calls back into
+the API from the start notification. It does not encode frames or validate
+container files. Event delivery snapshots the function and its handle.
+Passing a null callback unregisters future notifications. Keep the user
+handle alive until any in-flight call finishes. Closing a detector or muxer
+from its own event callback returns the module's busy error.
 
 With FFmpeg development libraries installed, add `-DFFMPEG=ON` in a fresh
 directory to exercise the audio FIFO, resampling, AAC and padded NV12 video.

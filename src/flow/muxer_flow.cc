@@ -143,7 +143,7 @@ MuxerFlow::MuxerFlow(const char *param)
     else
       enable_streaming = true;
   }
-  RKMEDIA_LOGI("Muxer:: enable_streaming is %d\n", enable_streaming);
+  RKMEDIA_LOGI("Muxer:: enable_streaming is %d\n", enable_streaming.load());
 
   ffmpeg_avdictionary = params[KEY_MUXER_FFMPEG_AVDICTIONARY];
 
@@ -360,13 +360,12 @@ int MuxerFlow::Control(unsigned long int request, ...) {
 }
 
 void MuxerFlow::StartStream() {
-  if (event_callback_ && !enable_streaming) {
+  if (!enable_streaming.exchange(true)) {
     MuxerEvent muxer_event;
     memset(&muxer_event, 0, sizeof(MuxerEvent));
     muxer_event.type = MUX_EVENT_STREAM_START;
-    event_callback_(event_handler2_, (void *)&muxer_event);
+    DispatchEvent(&muxer_event);
   }
-  enable_streaming = true;
 }
 
 void MuxerFlow::StopStream() {
@@ -376,11 +375,11 @@ void MuxerFlow::StopStream() {
     video_extra = nullptr;
 
     // Send Stream Stop event
-    if (event_callback_) {
+    {
       MuxerEvent muxer_event;
       memset(&muxer_event, 0, sizeof(MuxerEvent));
       muxer_event.type = MUX_EVENT_STREAM_STOP;
-      event_callback_(event_handler2_, (void *)&muxer_event);
+      DispatchEvent(&muxer_event);
     }
   }
 
@@ -720,9 +719,7 @@ void VideoRecorder::ProcessEvent(MuxerEventType event_type, int value) {
       record_path.copy(muxer_event.file_name, sizeof(muxer_event.file_name) - 1);
       muxer_event.value = value;
     }
-    if (muxer_flow->event_callback_)
-      muxer_flow->event_callback_(muxer_flow->event_handler2_,
-                                  (void *)&muxer_event);
+    muxer_flow->DispatchEvent(&muxer_event);
   }
 }
 

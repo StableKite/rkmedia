@@ -86,8 +86,6 @@ typedef struct _RkmediaVDECAttr {
   VDEC_CHN_ATTR_S attr;
 } RkmediaVDECAttr;
 
-typedef ALGO_MD_ATTR_S RkmediaMDAttr;
-typedef ALGO_OD_ATTR_S RkmediaODAttr;
 typedef VO_CHN_ATTR_S RkmediaVOAttr;
 
 #define RKMEDIA_CHNNAL_BUFFER_LIMIT 2
@@ -107,8 +105,6 @@ typedef struct _RkmediaChannel {
   // rkmedia_flow_list : venc flow : file save flow.
   std::list<std::shared_ptr<easymedia::Flow>> rkmedia_flow_list;
   OutCbFunc out_cb;
-  EventCbFunc event_cb;
-  RK_VOID *event_handle;
 
   union {
     RkmediaVIAttr vi_attr;
@@ -117,8 +113,10 @@ typedef struct _RkmediaChannel {
     RkmediaAIAttr ai_attr;
     RkmediaAOAttr ao_attr;
     RkmediaAENCAttr aenc_attr;
-    RkmediaMDAttr md_attr;
-    RkmediaODAttr od_attr;
+    struct {
+      RK_U32 u32Width;
+      RK_U32 u32Height;
+    } md_attr;
     RkmediaADECAttr adec_attr;
     RkmediaVOAttr vo_attr;
     RkmediaVDECAttr vdec_attr;
@@ -341,8 +339,6 @@ static void Reset_Channel_Table(RkmediaChannel *tbl, int cnt, MOD_ID_E mid) {
     tbl[i].chn_id = i;
     tbl[i].status = CHN_STATUS_CLOSED;
     tbl[i].out_cb = nullptr;
-    tbl[i].event_cb = nullptr;
-    tbl[i].event_handle = nullptr;
     tbl[i].bind_ref_pre = 0;
     tbl[i].bind_ref_nxt = 0;
     tbl[i].bColorTblInit = RK_FALSE;
@@ -401,7 +397,6 @@ RK_VOID RK_MPI_SYS_DumpChn(MOD_ID_E enModId) {
         RKMEDIA_LOGI("  Chn[%d]->bind_ref_pre:%d\n", i, pChns[i].bind_ref_pre);
         RKMEDIA_LOGI("  Chn[%d]->bind_ref_nxt:%d\n", i, pChns[i].bind_ref_nxt);
         // RKMEDIA_LOGI("  Chn[%d]->output_cb:%p\n", i, pChns[i].out_cb);
-        // RKMEDIA_LOGI("  Chn[%d]->event_cb:%p\n\n", i, pChns[i].event_cb);
       }
     }
 
@@ -436,8 +431,6 @@ RK_VOID RK_MPI_SYS_DumpChn(MOD_ID_E enModId) {
     RKMEDIA_LOGI("  Chn[%d]->bind_ref_pre:%d\n", i, pChns[i].bind_ref_pre);
     RKMEDIA_LOGI("  Chn[%d]->bind_ref_nxt:%d\n", i, pChns[i].bind_ref_nxt);
     RKMEDIA_LOGI("  Chn[%d]->output_cb:%p\n", i, pChns[i].out_cb);
-    RKMEDIA_LOGI("  Chn[%d]->event_cb:%p\n\n", i, pChns[i].event_cb);
-    RKMEDIA_LOGI("  Chn[%d]->event_handle:%p\n\n", i, pChns[i].event_handle);
   }
 }
 
@@ -1071,82 +1064,78 @@ RK_S32 RK_MPI_SYS_RegisterOutCb(const MPP_CHN_S *pstChn, OutCbFunc cb) {
   return RK_ERR_SYS_OK;
 }
 
+// Each delivery retains a single callback/handle pair, even while the
+// application replaces the registration or closes and reopens its channel.
+struct EventRegistration {
+  MOD_ID_E module;
+  int id;
+  RK_VOID *handle;
+  EventCbFunc callback;
+};
+
+static thread_local const EventRegistration *active_event = nullptr;
+
+static bool InEvent(MOD_ID_E module, int id) {
+  return active_event && active_event->module == module && active_event->id == id;
+}
+
 static void FlowEventCallback(void *handle, void *data) {
-  if (!data)
+  auto binding = static_cast<EventRegistration *>(handle);
+  if (!binding || !data)
     return;
-
-  if (!handle) {
-    RKMEDIA_LOGE("%s without handle!\n", __func__);
-    return;
-  }
-
-  RkmediaChannel *target_chn = (RkmediaChannel *)handle;
-  if (target_chn->status < CHN_STATUS_OPEN) {
-    RKMEDIA_LOGE("%s chn[mode:%d] in status[%d] should not call output "
-                 "callback!\n",
-                 __func__, target_chn->mode_id, target_chn->status);
-    return;
-  }
-
-  if (!target_chn->event_cb) {
-    RKMEDIA_LOGE("%s chn[mode:%d] in has no callback!\n", __func__,
-                 target_chn->mode_id);
-    return;
-  }
-
-  switch (target_chn->mode_id) {
+  auto deliver = [binding](void *event) {
+    auto previous = active_event;
+    active_event = binding;
+    binding->callback(binding->handle, event);
+    active_event = previous;
+  };
+  switch (binding->module) {
   case RK_ID_ALGO_MD: {
-    // rkmedia c++ struct
-    MoveDetectEvent *rkmedia_md_event = (MoveDetectEvent *)data;
-    MoveDetecInfo *rkmedia_md_info = rkmedia_md_event->data;
-    // rkmedia c struct
-    MD_EVENT_S stMdEvent;
-    stMdEvent.u16Cnt = rkmedia_md_event->info_cnt;
-    stMdEvent.u32Width = rkmedia_md_event->ori_width;
-    stMdEvent.u32Height = rkmedia_md_event->ori_height;
-    for (int i = 0; i < rkmedia_md_event->info_cnt; i++) {
-      stMdEvent.stRects[i].s32X = (RK_S32)rkmedia_md_info[i].x;
-      stMdEvent.stRects[i].s32Y = (RK_S32)rkmedia_md_info[i].y;
-      stMdEvent.stRects[i].u32Width = (RK_U32)rkmedia_md_info[i].w;
-      stMdEvent.stRects[i].u32Height = (RK_U32)rkmedia_md_info[i].h;
+    auto &src = *static_cast<MoveDetectEvent *>(data);
+    if (src.info_cnt > ALGO_MD_ROI_RET_MAX)
+      return;
+    MD_EVENT_S event{};
+    event.u16Cnt = src.info_cnt;
+    event.u32Width = src.ori_width;
+    event.u32Height = src.ori_height;
+    for (int i = 0; i < src.info_cnt; ++i) {
+      auto &r = src.data[i];
+      event.stRects[i] = {r.x, r.y, r.w, r.h};
     }
-    target_chn->event_cb(target_chn->event_handle, &stMdEvent);
-  } break;
+    deliver(&event);
+    break;
+  }
   case RK_ID_ALGO_OD: {
-    // rkmedia c++ struct
-    OcclusionDetectEvent *rkmedia_od_event = (OcclusionDetectEvent *)data;
-    OcclusionDetecInfo *rkmedia_od_info = rkmedia_od_event->data;
-    // rkmedia c struct
-    OD_EVENT_S stOdEvent;
-    stOdEvent.u16Cnt = rkmedia_od_event->info_cnt;
-    stOdEvent.u32Width = rkmedia_od_event->img_width;
-    stOdEvent.u32Height = rkmedia_od_event->img_height;
-    for (int i = 0; i < rkmedia_od_event->info_cnt; i++) {
-      stOdEvent.stRects[i].s32X = (RK_S32)rkmedia_od_info[i].x;
-      stOdEvent.stRects[i].s32Y = (RK_S32)rkmedia_od_info[i].y;
-      stOdEvent.stRects[i].u32Width = (RK_U32)rkmedia_od_info[i].w;
-      stOdEvent.stRects[i].u32Height = (RK_U32)rkmedia_od_info[i].h;
-      stOdEvent.u16Occlusion[i] = (RK_U16)rkmedia_od_info[i].occlusion;
+    auto &src = *static_cast<OcclusionDetectEvent *>(data);
+    if (src.info_cnt > ALGO_OD_ROI_RET_MAX)
+      return;
+    OD_EVENT_S event{};
+    event.u16Cnt = src.info_cnt;
+    event.u32Width = src.img_width;
+    event.u32Height = src.img_height;
+    for (int i = 0; i < src.info_cnt; ++i) {
+      auto &r = src.data[i];
+      event.stRects[i] = {r.x, r.y, r.w, r.h};
+      event.u16Occlusion[i] = r.occlusion;
     }
-    target_chn->event_cb(target_chn->event_handle, &stOdEvent);
-  } break;
+    deliver(&event);
+    break;
+  }
   case RK_ID_MUXER: {
-    MuxerEvent *rkmedia_muxer_event = (MuxerEvent *)data;
-    MUXER_EVENT_INFO_S stMuxerEvent;
-    memset(&stMuxerEvent, 0, sizeof(stMuxerEvent));
-    stMuxerEvent.enEvent = (MUXER_EVENT_E)rkmedia_muxer_event->type;
-    if (strlen(rkmedia_muxer_event->file_name) > 0) {
-      memcpy(stMuxerEvent.unEventInfo.stFileInfo.asFileName,
-             rkmedia_muxer_event->file_name,
-             strlen(rkmedia_muxer_event->file_name));
-      stMuxerEvent.unEventInfo.stFileInfo.u32Duration =
-          rkmedia_muxer_event->value;
+    auto &src = *static_cast<MuxerEvent *>(data);
+    MUXER_EVENT_INFO_S event{};
+    event.enEvent = static_cast<MUXER_EVENT_E>(src.type);
+    if (src.file_name[0]) {
+      auto &info = event.unEventInfo.stFileInfo;
+      auto len = strnlen(src.file_name, sizeof(src.file_name));
+      memcpy(info.asFileName, src.file_name,
+             std::min(len, sizeof(info.asFileName) - 1));
+      info.u32Duration = src.value;
     }
-    target_chn->event_cb(target_chn->event_handle, &stMuxerEvent);
-  } break;
+    deliver(&event);
+    break;
+  }
   default:
-    RKMEDIA_LOGE("Channle Mode ID:%d not support event callback!\n",
-                 target_chn->mode_id);
     break;
   }
 }
@@ -1156,36 +1145,35 @@ RK_S32 RK_MPI_SYS_RegisterEventCb(const MPP_CHN_S *pstChn, RK_VOID *pHandle,
   if (!ValidChannel(pstChn))
     return -RK_ERR_SYS_ILLEGAL_PARAM;
 
-  std::shared_ptr<easymedia::Flow> flow;
-  RkmediaChannel *target_chn = NULL;
-
+  int id = pstChn->s32ChnId;
+  RkmediaChannel *channel;
+  std::mutex *mutex;
   switch (pstChn->enModId) {
   case RK_ID_ALGO_MD:
-    if (g_algo_md_chns[pstChn->s32ChnId].status < CHN_STATUS_OPEN)
-      return -RK_ERR_SYS_NOTREADY;
-    flow = g_algo_md_chns[pstChn->s32ChnId].rkmedia_flow;
-    target_chn = &g_algo_md_chns[pstChn->s32ChnId];
+    channel = &g_algo_md_chns[id];
+    mutex = &g_algo_md_mtx;
     break;
   case RK_ID_ALGO_OD:
-    if (g_algo_od_chns[pstChn->s32ChnId].status < CHN_STATUS_OPEN)
-      return -RK_ERR_SYS_NOTREADY;
-    flow = g_algo_od_chns[pstChn->s32ChnId].rkmedia_flow;
-    target_chn = &g_algo_od_chns[pstChn->s32ChnId];
+    channel = &g_algo_od_chns[id];
+    mutex = &g_algo_od_mtx;
     break;
   case RK_ID_MUXER:
-    if (g_muxer_chns[pstChn->s32ChnId].status < CHN_STATUS_OPEN)
-      return -RK_ERR_SYS_NOTREADY;
-    flow = g_muxer_chns[pstChn->s32ChnId].rkmedia_flow;
-    target_chn = &g_muxer_chns[pstChn->s32ChnId];
+    channel = &g_muxer_chns[id];
+    mutex = &g_muxer_mtx;
     break;
   default:
     return -RK_ERR_SYS_NOT_SUPPORT;
   }
-
-  target_chn->event_cb = cb;
-  target_chn->event_handle = pHandle;
-  flow->SetEventCallBack(target_chn, FlowEventCallback);
-
+  std::lock_guard<std::mutex> guard(*mutex);
+  if (channel->status < CHN_STATUS_OPEN || !channel->rkmedia_flow)
+    return -RK_ERR_SYS_NOTREADY;
+  if (cb) {
+    auto binding = std::make_shared<EventRegistration>(
+        EventRegistration{pstChn->enModId, id, pHandle, cb});
+    channel->rkmedia_flow->SetOwnedEventCallBack(binding, FlowEventCallback);
+  } else {
+    channel->rkmedia_flow->SetEventCallBack(nullptr, nullptr);
+  }
   return RK_ERR_SYS_OK;
 }
 
@@ -1845,19 +1833,20 @@ RK_S32 RK_MPI_SYS_StartRecvFrame(MOD_ID_E enModID, RK_S32 s32ChnID,
 }
 
 RK_S32 RK_MPI_LOG_SetLevelConf(LOG_LEVEL_CONF_S *pstConf) {
-  if (!pstConf)
+  if (!pstConf || pstConf->s32Level < SHRT_MIN || pstConf->s32Level > SHRT_MAX)
     return -RK_ERR_SYS_ILLEGAL_PARAM;
 
   if (!strncmp(pstConf->cModName, "all", sizeof(pstConf->cModName))) {
     for (int i = 0; i < RK_ID_BUTT; i++) {
-      g_level_list[i] = pstConf->s32Level;
+      __atomic_store_n(&g_level_list[i], pstConf->s32Level, __ATOMIC_RELAXED);
     }
     return RK_ERR_SYS_OK;
   }
 
   if ((pstConf->enModId < 0) || (pstConf->enModId >= RK_ID_BUTT))
     return -RK_ERR_SYS_ILLEGAL_PARAM;
-  g_level_list[pstConf->enModId] = pstConf->s32Level;
+  __atomic_store_n(&g_level_list[pstConf->enModId], pstConf->s32Level,
+                   __ATOMIC_RELAXED);
 
   return RK_ERR_SYS_OK;
 }
@@ -1868,11 +1857,10 @@ RK_S32 RK_MPI_LOG_GetLevelConf(LOG_LEVEL_CONF_S *pstConf) {
 
   if ((pstConf->enModId < 0) || (pstConf->enModId >= RK_ID_BUTT))
     return -RK_ERR_SYS_ILLEGAL_PARAM;
-  pstConf->s32Level = g_level_list[pstConf->enModId];
-  int len = strlen(ModIdToString(pstConf->enModId));
-  if (len >= 15)
-    len = 15;
-  strncpy(pstConf->cModName, ModIdToString(pstConf->enModId), len + 1);
+  pstConf->s32Level =
+      __atomic_load_n(&g_level_list[pstConf->enModId], __ATOMIC_RELAXED);
+  snprintf(pstConf->cModName, sizeof(pstConf->cModName), "%s",
+           ModIdToString(pstConf->enModId));
   return RK_ERR_SYS_OK;
 }
 
@@ -5718,154 +5706,54 @@ RK_S32 RK_MPI_AENC_GetFd(AENC_CHN AencChn) {
 /********************************************************************
  * Algorithm::Move Detection api
  ********************************************************************/
-RK_S32 RK_MPI_ALGO_MD_CreateChn(ALGO_MD_CHN MdChn,
-                                const ALGO_MD_ATTR_S *pstMDAttr) {
-  if ((MdChn < 0) || (MdChn >= ALGO_MD_MAX_CHN_NUM))
-    return -RK_ERR_ALGO_MD_INVALID_CHNID;
-
-  if (!pstMDAttr)
-    return -RK_ERR_ALGO_MD_ILLEGAL_PARAM;
-
-  if (pstMDAttr->u16Sensitivity > 100) {
-    RKMEDIA_LOGE("MD: invalid sensitivity(%d), should be <= 100\n",
-                 pstMDAttr->u16Sensitivity);
-    return -RK_ERR_ALGO_MD_ILLEGAL_PARAM;
-  }
-
-  g_algo_md_mtx.lock();
-  if (g_algo_md_chns[MdChn].status != CHN_STATUS_CLOSED) {
-    g_algo_md_mtx.unlock();
-    return -RK_ERR_ALGO_MD_EXIST;
-  }
-
-  RKMEDIA_LOGI("%s: Enable MD[%d] Start...\n", __func__, MdChn);
-
-  std::string flow_name = "move_detec";
-  std::string flow_param = "";
-  PARAM_STRING_APPEND(flow_param, KEY_NAME, "move_detec");
-  PARAM_STRING_APPEND(flow_param, KEY_INPUTDATATYPE,
-                      ImageTypeToString(pstMDAttr->imageType));
-  PARAM_STRING_APPEND(flow_param, KEY_OUTPUTDATATYPE, "NULL");
-  std::string md_param = "";
-  PARAM_STRING_APPEND_TO(md_param, KEY_MD_SINGLE_REF, 1);
-  PARAM_STRING_APPEND_TO(md_param, KEY_MD_SENSITIVITY,
-                         pstMDAttr->u16Sensitivity);
-  PARAM_STRING_APPEND_TO(md_param, KEY_MD_ORI_WIDTH, pstMDAttr->u32Width);
-  PARAM_STRING_APPEND_TO(md_param, KEY_MD_ORI_HEIGHT, pstMDAttr->u32Height);
-  PARAM_STRING_APPEND_TO(md_param, KEY_MD_DS_WIDTH, pstMDAttr->u32Width);
-  PARAM_STRING_APPEND_TO(md_param, KEY_MD_DS_HEIGHT, pstMDAttr->u32Height);
-  PARAM_STRING_APPEND_TO(md_param, KEY_MD_ROI_CNT, pstMDAttr->u16RoiCnt);
-  std::string strRects;
-  for (int i = 0; i < pstMDAttr->u16RoiCnt; i++) {
-    strRects.append("(");
-    strRects.append(std::to_string(pstMDAttr->stRoiRects[i].s32X));
-    strRects.append(",");
-    strRects.append(std::to_string(pstMDAttr->stRoiRects[i].s32Y));
-    strRects.append(",");
-    strRects.append(std::to_string(pstMDAttr->stRoiRects[i].u32Width));
-    strRects.append(",");
-    strRects.append(std::to_string(pstMDAttr->stRoiRects[i].u32Height));
-    strRects.append(")");
-  }
-  PARAM_STRING_APPEND(md_param, KEY_MD_ROI_RECT, strRects.c_str());
-  flow_param = easymedia::JoinFlowParam(flow_param, 1, md_param);
-  RKMEDIA_LOGD("#MoveDetection flow param:\n%s\n", flow_param.c_str());
-  g_algo_md_chns[MdChn].rkmedia_flow = easymedia::REFLECTOR(
-      Flow)::Create<easymedia::Flow>(flow_name.c_str(), flow_param.c_str());
-  if (!g_algo_md_chns[MdChn].rkmedia_flow) {
-    g_algo_md_mtx.unlock();
-    return -RK_ERR_ALGO_MD_BUSY;
-  }
-  g_algo_md_chns[MdChn].status = CHN_STATUS_OPEN;
-
-  g_algo_md_mtx.unlock();
-  RKMEDIA_LOGI("%s: Enable MD[%d] END...\n", __func__, MdChn);
-
-  return RK_ERR_SYS_OK;
+static bool DetectionRect(const RECT_S &r, RK_U32 width, RK_U32 height) {
+  return r.s32X >= 0 && r.s32Y >= 0 && r.u32Width && r.u32Height &&
+         r.u32Width <= width && r.u32Height <= height &&
+         static_cast<RK_U32>(r.s32X) <= width - r.u32Width &&
+         static_cast<RK_U32>(r.s32Y) <= height - r.u32Height;
 }
 
-RK_S32 RK_MPI_ALGO_MD_DestroyChn(ALGO_MD_CHN MdChn) {
-  if ((MdChn < 0) || (MdChn >= ALGO_MD_MAX_CHN_NUM))
-    return -RK_ERR_ALGO_MD_INVALID_CHNID;
+static ImageRect ToImageRect(const RECT_S &r) {
+  return {r.s32X, r.s32Y, static_cast<int>(r.u32Width),
+          static_cast<int>(r.u32Height)};
+}
 
-  g_algo_md_mtx.lock();
-  if (g_algo_md_chns[MdChn].status == CHN_STATUS_BIND) {
-    g_algo_md_mtx.unlock();
-    return -RK_ERR_ALGO_MD_BUSY;
+static std::shared_ptr<Flow>
+CreateDetector(bool motion, IMAGE_TYPE_E type, RK_U32 width, RK_U32 height,
+               RK_U16 sensitivity, const RECT_S *rects, int count) {
+  auto name = motion ? "move_detec" : "occlusion_detec";
+  std::string outer, args, regions;
+  PARAM_STRING_APPEND(outer, KEY_NAME, name);
+  PARAM_STRING_APPEND(outer, KEY_INPUTDATATYPE, ImageTypeToString(type));
+  PARAM_STRING_APPEND(outer, KEY_OUTPUTDATATYPE, "NULL");
+  for (int i = 0; i < count; ++i)
+    regions += ImageRectToString(ToImageRect(rects[i]));
+  if (motion) {
+    PARAM_STRING_APPEND_TO(args, KEY_MD_SINGLE_REF, 1);
+    PARAM_STRING_APPEND_TO(args, KEY_MD_SENSITIVITY, sensitivity);
+    PARAM_STRING_APPEND_TO(args, KEY_MD_ORI_WIDTH, width);
+    PARAM_STRING_APPEND_TO(args, KEY_MD_ORI_HEIGHT, height);
+    PARAM_STRING_APPEND_TO(args, KEY_MD_DS_WIDTH, width);
+    PARAM_STRING_APPEND_TO(args, KEY_MD_DS_HEIGHT, height);
+    PARAM_STRING_APPEND_TO(args, KEY_MD_ROI_CNT, count);
+    PARAM_STRING_APPEND(args, KEY_MD_ROI_RECT, regions);
+  } else {
+    PARAM_STRING_APPEND_TO(args, KEY_OD_SENSITIVITY, sensitivity);
+    PARAM_STRING_APPEND_TO(args, KEY_OD_WIDTH, width);
+    PARAM_STRING_APPEND_TO(args, KEY_OD_HEIGHT, height);
+    PARAM_STRING_APPEND_TO(args, KEY_OD_ROI_CNT, count);
+    PARAM_STRING_APPEND(args, KEY_OD_ROI_RECT, regions);
   }
-
-  RKMEDIA_LOGI("%s: Disable MD[%d] Start...\n", __func__, MdChn);
-  if (g_algo_md_chns[MdChn].rkmedia_flow)
-    g_algo_md_chns[MdChn].rkmedia_flow.reset();
-  g_algo_md_chns[MdChn].status = CHN_STATUS_CLOSED;
-  g_algo_md_mtx.unlock();
-  RKMEDIA_LOGI("%s: Disable MD[%d] End...\n", __func__, MdChn);
-
-  return RK_ERR_SYS_OK;
+  auto param = JoinFlowParam(outer, 1, args);
+  return REFLECTOR(Flow)::Create<Flow>(name, param.c_str());
 }
 
-RK_S32 RK_MPI_ALGO_MD_SetRegions(ALGO_MD_CHN MdChn, RECT_S *stRoiRects,
-                                 RK_S32 regionNum) {
-  if ((MdChn < 0) || (MdChn >= ALGO_MD_MAX_CHN_NUM))
-    return -RK_ERR_ALGO_MD_INVALID_CHNID;
-
-  RK_S32 ret = RK_ERR_SYS_OK;
-  g_algo_md_mtx.lock();
-  do {
-    if (g_algo_md_chns[MdChn].status < CHN_STATUS_OPEN) {
-      ret = -RK_ERR_ALGO_MD_INVALID_CHNID;
-      break;
-    }
-    if (g_algo_md_chns[MdChn].rkmedia_flow) {
-      ImageRect *rectAttr =
-          (ImageRect *)malloc((sizeof(ImageRect) * regionNum));
-      for (RK_S32 i = 0; i < regionNum; i++) {
-        rectAttr[i].x = (int)stRoiRects[i].s32X;
-        rectAttr[i].y = (int)stRoiRects[i].s32Y;
-        rectAttr[i].w = (int)stRoiRects[i].u32Width;
-        rectAttr[i].h = (int)stRoiRects[i].u32Height;
-      }
-      video_move_detect_set_rects(g_algo_md_chns[MdChn].rkmedia_flow, rectAttr,
-                                  regionNum);
-      free(rectAttr);
-    }
-  } while (0);
-  RKMEDIA_LOGI("%s: set MD[%d] region End(%d)...\n", __func__, MdChn, ret);
-  g_algo_md_mtx.unlock();
-  return ret;
-}
-
-RK_S32 RK_MPI_ALGO_MD_EnableSwitch(ALGO_MD_CHN MdChn, RK_BOOL bEnable) {
-  if ((MdChn < 0) || (MdChn >= ALGO_MD_MAX_CHN_NUM))
-    return -RK_ERR_ALGO_MD_INVALID_CHNID;
-
-  g_algo_md_mtx.lock();
-  if (g_algo_md_chns[MdChn].status < CHN_STATUS_OPEN) {
-    g_algo_md_mtx.unlock();
-    return -RK_ERR_ALGO_MD_INVALID_CHNID;
-  }
-  RK_S32 s32Enable = bEnable ? 1 : 0;
-  RKMEDIA_LOGI("%s: MoveDetection[%d]:set status to %s.\n", __func__, MdChn,
-               s32Enable ? "Enable" : "Disable");
-  if (g_algo_md_chns[MdChn].rkmedia_flow)
-    g_algo_md_chns[MdChn].rkmedia_flow->Control(easymedia::S_MD_ROI_ENABLE,
-                                                s32Enable);
-  g_algo_md_mtx.unlock();
-  return RK_ERR_SYS_OK;
-}
-
-/********************************************************************
- * Algorithm::Occlusion Detection api
- ********************************************************************/
-RK_S32 RK_MPI_ALGO_OD_CreateChn(ALGO_OD_CHN OdChn,
-                                const ALGO_OD_ATTR_S *pstChnAttr) {
-  if ((OdChn < 0) || (OdChn >= ALGO_OD_MAX_CHN_NUM))
-    return -RK_ERR_ALGO_OD_INVALID_CHNID;
-
-  if (!pstChnAttr || pstChnAttr->u16RoiCnt > ALGO_OD_ROI_RET_MAX)
-    return -RK_ERR_ALGO_OD_ILLEGAL_PARAM;
-
-  switch (pstChnAttr->enImageType) {
+static bool ValidDetector(IMAGE_TYPE_E type, RK_U32 width, RK_U32 height,
+                          RK_U16 sensitivity, const RECT_S *rects, int count) {
+  if (!width || !height || width > UINT16_MAX || height > UINT16_MAX ||
+      width > INT_MAX / height || sensitivity > 100)
+    return false;
+  switch (type) {
   case IMAGE_TYPE_NV12:
   case IMAGE_TYPE_NV21:
   case IMAGE_TYPE_NV16:
@@ -5874,101 +5762,143 @@ RK_S32 RK_MPI_ALGO_OD_CreateChn(ALGO_OD_CHN OdChn,
   case IMAGE_TYPE_YUV422P:
   case IMAGE_TYPE_YV12:
   case IMAGE_TYPE_YV16:
+  case IMAGE_TYPE_YUYV422:
+  case IMAGE_TYPE_UYVY422:
     break;
   default:
-    RKMEDIA_LOGE("OD: ImageType:not support!\n");
-    return -RK_ERR_ALGO_OD_ILLEGAL_PARAM;
+    return false;
   }
+  for (int i = 0; i < count; ++i)
+    if (!DetectionRect(rects[i], width, height))
+      return false;
+  return true;
+}
 
-  if (pstChnAttr->u16Sensitivity > 100) {
-    RKMEDIA_LOGE("OD: sensitivity(%d) invalid, shlould be <= 100.\n",
-                 pstChnAttr->u16Sensitivity);
-    return -RK_ERR_ALGO_OD_ILLEGAL_PARAM;
+RK_S32 RK_MPI_ALGO_MD_CreateChn(ALGO_MD_CHN MdChn,
+                                const ALGO_MD_ATTR_S *attr) {
+  if (MdChn < 0 || MdChn >= ALGO_MD_MAX_CHN_NUM)
+    return -RK_ERR_ALGO_MD_INVALID_CHNID;
+  if (!attr || attr->u16RoiCnt > ALGO_MD_ROI_RET_MAX ||
+      !ValidDetector(attr->imageType, attr->u32Width, attr->u32Height,
+                     attr->u16Sensitivity, attr->stRoiRects, attr->u16RoiCnt))
+    return -RK_ERR_ALGO_MD_ILLEGAL_PARAM;
+  std::lock_guard<std::mutex> guard(g_algo_md_mtx);
+  auto &channel = g_algo_md_chns[MdChn];
+  if (channel.status != CHN_STATUS_CLOSED)
+    return -RK_ERR_ALGO_MD_EXIST;
+  channel.rkmedia_flow = CreateDetector(
+      true, attr->imageType, attr->u32Width, attr->u32Height,
+      attr->u16Sensitivity, attr->stRoiRects, attr->u16RoiCnt);
+  if (!channel.rkmedia_flow)
+    return -RK_ERR_ALGO_MD_BUSY;
+  channel.md_attr.u32Width = attr->u32Width;
+  channel.md_attr.u32Height = attr->u32Height;
+  channel.status = CHN_STATUS_OPEN;
+  return RK_ERR_SYS_OK;
+}
+
+RK_S32 RK_MPI_ALGO_MD_DestroyChn(ALGO_MD_CHN MdChn) {
+  if (MdChn < 0 || MdChn >= ALGO_MD_MAX_CHN_NUM)
+    return -RK_ERR_ALGO_MD_INVALID_CHNID;
+  if (InEvent(RK_ID_ALGO_MD, MdChn))
+    return -RK_ERR_ALGO_MD_BUSY;
+  // Release the channel lock before joining a worker calling into the C API.
+  std::shared_ptr<Flow> retired;
+  std::lock_guard<std::mutex> guard(g_algo_md_mtx);
+  auto &channel = g_algo_md_chns[MdChn];
+  if (channel.status == CHN_STATUS_BIND)
+    return -RK_ERR_ALGO_MD_BUSY;
+  retired.swap(channel.rkmedia_flow);
+  if (retired)
+    retired->SetEventCallBack(nullptr, nullptr);
+  channel.status = CHN_STATUS_CLOSED;
+  return RK_ERR_SYS_OK;
+}
+
+RK_S32 RK_MPI_ALGO_MD_SetRegions(ALGO_MD_CHN MdChn, RECT_S *stRoiRects,
+                                 RK_S32 regionNum) {
+  if (MdChn < 0 || MdChn >= ALGO_MD_MAX_CHN_NUM)
+    return -RK_ERR_ALGO_MD_INVALID_CHNID;
+  if (!stRoiRects || regionNum <= 0 || regionNum > ALGO_MD_ROI_RET_MAX)
+    return -RK_ERR_ALGO_MD_ILLEGAL_PARAM;
+  std::lock_guard<std::mutex> guard(g_algo_md_mtx);
+  auto &channel = g_algo_md_chns[MdChn];
+  if (channel.status < CHN_STATUS_OPEN || !channel.rkmedia_flow)
+    return -RK_ERR_ALGO_MD_INVALID_CHNID;
+
+  std::vector<ImageRect> rects;
+  rects.reserve(regionNum);
+  for (int i = 0; i < regionNum; ++i) {
+    if (!DetectionRect(stRoiRects[i], channel.md_attr.u32Width,
+                       channel.md_attr.u32Height))
+      return -RK_ERR_ALGO_MD_ILLEGAL_PARAM;
+    rects.push_back(ToImageRect(stRoiRects[i]));
   }
+  if (video_move_detect_set_rects(channel.rkmedia_flow, rects.data(), regionNum))
+    return -RK_ERR_ALGO_MD_ILLEGAL_PARAM;
+  return RK_ERR_SYS_OK;
+}
 
-  g_algo_od_mtx.lock();
-  if (g_algo_od_chns[OdChn].status != CHN_STATUS_CLOSED) {
-    g_algo_od_mtx.unlock();
+RK_S32 RK_MPI_ALGO_MD_EnableSwitch(ALGO_MD_CHN MdChn, RK_BOOL bEnable) {
+  if (MdChn < 0 || MdChn >= ALGO_MD_MAX_CHN_NUM)
+    return -RK_ERR_ALGO_MD_INVALID_CHNID;
+  std::lock_guard<std::mutex> guard(g_algo_md_mtx);
+  auto &channel = g_algo_md_chns[MdChn];
+  if (channel.status < CHN_STATUS_OPEN || !channel.rkmedia_flow)
+    return -RK_ERR_ALGO_MD_INVALID_CHNID;
+  return channel.rkmedia_flow->Control(S_MD_ROI_ENABLE, bEnable ? 1 : 0)
+             ? -RK_ERR_ALGO_MD_BUSY
+             : RK_ERR_SYS_OK;
+}
+
+RK_S32 RK_MPI_ALGO_OD_CreateChn(ALGO_OD_CHN OdChn,
+                                const ALGO_OD_ATTR_S *attr) {
+  if (OdChn < 0 || OdChn >= ALGO_OD_MAX_CHN_NUM)
+    return -RK_ERR_ALGO_OD_INVALID_CHNID;
+  if (!attr || attr->u16RoiCnt > ALGO_OD_ROI_RET_MAX ||
+      !ValidDetector(attr->enImageType, attr->u32Width, attr->u32Height,
+                     attr->u16Sensitivity, attr->stRoiRects, attr->u16RoiCnt))
+    return -RK_ERR_ALGO_OD_ILLEGAL_PARAM;
+  std::lock_guard<std::mutex> guard(g_algo_od_mtx);
+  auto &channel = g_algo_od_chns[OdChn];
+  if (channel.status != CHN_STATUS_CLOSED)
     return -RK_ERR_ALGO_OD_EXIST;
-  }
-
-  memcpy(&g_algo_od_chns[OdChn].od_attr, pstChnAttr, sizeof(ALGO_OD_ATTR_S));
-
-  std::string flow_name = "occlusion_detec";
-  std::string flow_param = "";
-  PARAM_STRING_APPEND(flow_param, KEY_NAME, "occlusion_detec");
-  PARAM_STRING_APPEND(flow_param, KEY_INPUTDATATYPE,
-                      ImageTypeToString(pstChnAttr->enImageType));
-  PARAM_STRING_APPEND(flow_param, KEY_OUTPUTDATATYPE, "NULL");
-  std::string od_param = "";
-  PARAM_STRING_APPEND_TO(od_param, KEY_OD_SENSITIVITY,
-                         pstChnAttr->u16Sensitivity);
-  PARAM_STRING_APPEND_TO(od_param, KEY_OD_WIDTH, pstChnAttr->u32Width);
-  PARAM_STRING_APPEND_TO(od_param, KEY_OD_HEIGHT, pstChnAttr->u32Height);
-  PARAM_STRING_APPEND_TO(od_param, KEY_OD_ROI_CNT, pstChnAttr->u16RoiCnt);
-  std::string strRects = "";
-  for (int i = 0; i < pstChnAttr->u16RoiCnt; i++) {
-    strRects.append("(");
-    strRects.append(std::to_string(pstChnAttr->stRoiRects[i].s32X));
-    strRects.append(",");
-    strRects.append(std::to_string(pstChnAttr->stRoiRects[i].s32Y));
-    strRects.append(",");
-    strRects.append(std::to_string(pstChnAttr->stRoiRects[i].u32Width));
-    strRects.append(",");
-    strRects.append(std::to_string(pstChnAttr->stRoiRects[i].u32Height));
-    strRects.append(")");
-  }
-  PARAM_STRING_APPEND(od_param, KEY_OD_ROI_RECT, strRects);
-  flow_param = easymedia::JoinFlowParam(flow_param, 1, od_param);
-
-  RKMEDIA_LOGD("#OcclusionDetection flow param:\n%s\n", flow_param.c_str());
-  g_algo_od_chns[OdChn].rkmedia_flow = easymedia::REFLECTOR(
-      Flow)::Create<easymedia::Flow>(flow_name.c_str(), flow_param.c_str());
-  if (!g_algo_od_chns[OdChn].rkmedia_flow) {
-    g_algo_od_mtx.unlock();
+  channel.rkmedia_flow = CreateDetector(
+      false, attr->enImageType, attr->u32Width, attr->u32Height,
+      attr->u16Sensitivity, attr->stRoiRects, attr->u16RoiCnt);
+  if (!channel.rkmedia_flow)
     return -RK_ERR_ALGO_OD_BUSY;
-  }
-
-  g_algo_od_chns[OdChn].status = CHN_STATUS_OPEN;
-  g_algo_od_mtx.unlock();
-
+  channel.status = CHN_STATUS_OPEN;
   return RK_ERR_SYS_OK;
 }
 
 RK_S32 RK_MPI_ALGO_OD_DestroyChn(ALGO_OD_CHN OdChn) {
-  if ((OdChn < 0) || (OdChn >= ALGO_OD_MAX_CHN_NUM))
+  if (OdChn < 0 || OdChn >= ALGO_OD_MAX_CHN_NUM)
     return -RK_ERR_ALGO_OD_INVALID_CHNID;
-
-  g_algo_od_mtx.lock();
-  if (g_algo_od_chns[OdChn].status == CHN_STATUS_BIND) {
-    g_algo_od_mtx.unlock();
+  if (InEvent(RK_ID_ALGO_OD, OdChn))
     return -RK_ERR_ALGO_OD_BUSY;
-  }
-
-  g_algo_od_chns[OdChn].rkmedia_flow.reset();
-  g_algo_od_chns[OdChn].status = CHN_STATUS_CLOSED;
-  g_algo_od_mtx.unlock();
-
+  std::shared_ptr<Flow> retired;
+  std::lock_guard<std::mutex> guard(g_algo_od_mtx);
+  auto &channel = g_algo_od_chns[OdChn];
+  if (channel.status == CHN_STATUS_BIND)
+    return -RK_ERR_ALGO_OD_BUSY;
+  retired.swap(channel.rkmedia_flow);
+  if (retired)
+    retired->SetEventCallBack(nullptr, nullptr);
+  channel.status = CHN_STATUS_CLOSED;
   return RK_ERR_SYS_OK;
 }
 
 RK_S32 RK_MPI_ALGO_OD_EnableSwitch(ALGO_OD_CHN OdChn, RK_BOOL bEnable) {
-  if ((OdChn < 0) || (OdChn >= ALGO_OD_MAX_CHN_NUM))
+  if (OdChn < 0 || OdChn >= ALGO_OD_MAX_CHN_NUM)
     return -RK_ERR_ALGO_OD_INVALID_CHNID;
-
-  g_algo_od_mtx.lock();
-  if (g_algo_od_chns[OdChn].status < CHN_STATUS_OPEN) {
-    g_algo_od_mtx.unlock();
+  std::lock_guard<std::mutex> guard(g_algo_od_mtx);
+  auto &channel = g_algo_od_chns[OdChn];
+  if (channel.status < CHN_STATUS_OPEN || !channel.rkmedia_flow)
     return -RK_ERR_ALGO_OD_INVALID_CHNID;
-  }
-  RK_S32 s32Enable = bEnable ? 1 : 0;
-  RKMEDIA_LOGI("%s: OcclusionDetection[%d]:set status to %s.\n", __func__,
-               OdChn, s32Enable ? "Enable" : "Disable");
-  if (g_algo_od_chns[OdChn].rkmedia_flow)
-    g_algo_od_chns[OdChn].rkmedia_flow->Control(easymedia::S_OD_ROI_ENABLE,
-                                                s32Enable);
-  g_algo_od_mtx.unlock();
-  return RK_ERR_SYS_OK;
+  return channel.rkmedia_flow->Control(S_OD_ROI_ENABLE, bEnable ? 1 : 0)
+             ? -RK_ERR_ALGO_OD_BUSY
+             : RK_ERR_SYS_OK;
 }
 
 /********************************************************************
@@ -6899,6 +6829,8 @@ RK_S32 RK_MPI_MUXER_EnableChn(MUXER_CHN VmChn, MUXER_CHN_ATTR_S *pstAttr) {
   PARAM_STRING_APPEND(MuxerParamStr, KEY_NAME, "muxer_flow");
   PARAM_STRING_APPEND(MuxerParamStr, KEY_ENABLE_STREAMING, "false");
   if (pstAttr->enMode == MUXER_MODE_SINGLE) {
+    if (!pstAttr->pcOutputFile || !pstAttr->pcOutputFile[0])
+      return -RK_ERR_MUXER_ILLEGAL_PARAM;
     RKMEDIA_LOGD("[%s]: muxer mode: single!\n", __func__);
     PARAM_STRING_APPEND(MuxerParamStr, KEY_PATH, pstAttr->pcOutputFile);
   } else if (pstAttr->enMode == MUXER_MODE_AUTOSPLIT) {
@@ -6923,6 +6855,9 @@ RK_S32 RK_MPI_MUXER_EnableChn(MUXER_CHN VmChn, MUXER_CHN_ATTR_S *pstAttr) {
      * SPLIT NAME TYPE: AUTO/CALLBACK
      * ********************************************************/
     if (pstAttr->stSplitAttr.enSplitNameType == MUXER_SPLIT_NAME_TYPE_AUTO) {
+      if (!pstAttr->stSplitAttr.stNameAutoAttr.pcBaseDir ||
+          !pstAttr->stSplitAttr.stNameAutoAttr.pcBaseDir[0])
+        return -RK_ERR_MUXER_ILLEGAL_PARAM;
       RKMEDIA_LOGD("[%s]: auto split with [name auto] type.\n", __func__);
       PARAM_STRING_APPEND(MuxerParamStr, KEY_PATH,
                           pstAttr->stSplitAttr.stNameAutoAttr.pcBaseDir);
@@ -6935,6 +6870,8 @@ RK_S32 RK_MPI_MUXER_EnableChn(MUXER_CHN VmChn, MUXER_CHN_ATTR_S *pstAttr) {
                             pstAttr->stSplitAttr.stNameAutoAttr.pcPrefix);
     } else if (pstAttr->stSplitAttr.enSplitNameType ==
                MUXER_SPLIT_NAME_TYPE_CALLBACK) {
+      if (!pstAttr->stSplitAttr.stNameCallBackAttr.pcbRequestFileNames)
+        return -RK_ERR_MUXER_ILLEGAL_PARAM;
       // KEY_PATH no use for this mode. but must exist.
       PARAM_STRING_APPEND(MuxerParamStr, KEY_PATH, "/tmp/");
       // Callbakc func will set by flow->Control()
@@ -7046,7 +6983,8 @@ RK_S32 RK_MPI_MUXER_EnableChn(MUXER_CHN VmChn, MUXER_CHN_ATTR_S *pstAttr) {
     return -RK_ERR_MUXER_ILLEGAL_PARAM;
   }
 
-  if (pstAttr->stSplitAttr.enSplitNameType == MUXER_SPLIT_NAME_TYPE_CALLBACK) {
+  if (pstAttr->enMode == MUXER_MODE_AUTOSPLIT &&
+      pstAttr->stSplitAttr.enSplitNameType == MUXER_SPLIT_NAME_TYPE_CALLBACK) {
     RKMEDIA_LOGD(
         "[%s]: auto split with [name callback] type. cb:%p, handle:%p\n",
         __func__, pstAttr->stSplitAttr.stNameCallBackAttr.pcbRequestFileNames,
@@ -7075,17 +7013,16 @@ RK_S32 RK_MPI_MUXER_DisableChn(MUXER_CHN VmChn) {
   if ((VmChn < 0) || (VmChn >= MUXER_MAX_CHN_NUM))
     return -RK_ERR_MUXER_INVALID_CHNID;
 
-  g_muxer_mtx.lock();
-  if (g_muxer_chns[VmChn].status == CHN_STATUS_BIND) {
-    g_muxer_mtx.unlock();
+  if (InEvent(RK_ID_MUXER, VmChn))
     return -RK_ERR_MUXER_BUSY;
-  }
-
-  g_muxer_chns[VmChn].rkmedia_flow.reset();
-  RkmediaChnClearBuffer(&g_muxer_chns[VmChn]);
-  g_muxer_chns[VmChn].status = CHN_STATUS_CLOSED;
-  g_muxer_mtx.unlock();
-
+  std::shared_ptr<Flow> retired;
+  std::lock_guard<std::mutex> guard(g_muxer_mtx);
+  auto &channel = g_muxer_chns[VmChn];
+  if (channel.status == CHN_STATUS_BIND)
+    return -RK_ERR_MUXER_BUSY;
+  retired.swap(channel.rkmedia_flow);
+  RkmediaChnClearBuffer(&channel);
+  channel.status = CHN_STATUS_CLOSED;
   return RK_ERR_SYS_OK;
 }
 
@@ -7262,21 +7199,17 @@ RK_S32 RK_MPI_MUXER_StreamStart(MUXER_CHN VmChn) {
   if ((VmChn < 0) || (VmChn >= MUXER_MAX_CHN_NUM))
     return -RK_ERR_MUXER_INVALID_CHNID;
 
-  g_muxer_mtx.lock();
-  if (g_muxer_chns[VmChn].status < CHN_STATUS_OPEN) {
-    g_muxer_mtx.unlock();
-    return -RK_ERR_MUXER_NOTREADY;
+  std::shared_ptr<Flow> flow;
+  {
+    std::lock_guard<std::mutex> guard(g_muxer_mtx);
+    if (g_muxer_chns[VmChn].status < CHN_STATUS_OPEN)
+      return -RK_ERR_MUXER_NOTREADY;
+    flow = g_muxer_chns[VmChn].rkmedia_flow;
   }
-
-  if (!g_muxer_chns[VmChn].rkmedia_flow) {
-    g_muxer_mtx.unlock();
+  if (!flow)
     return -RK_ERR_MUXER_BUSY;
-  }
-
-  int ret =
-      g_muxer_chns[VmChn].rkmedia_flow->Control(easymedia::S_START_SRTEAM, 1);
-  g_muxer_mtx.unlock();
-
+  // StartStream can invoke the application callback synchronously.
+  int ret = flow->Control(easymedia::S_START_SRTEAM, 1);
   return (ret == 0) ? RK_ERR_SYS_OK : RK_ERR_MUXER_ILLEGAL_PARAM;
 }
 
@@ -7307,6 +7240,8 @@ RK_S32 RK_MPI_MUXER_ManualSplit(MUXER_CHN VmChn,
   if ((VmChn < 0) || (VmChn >= MUXER_MAX_CHN_NUM))
     return -RK_ERR_MUXER_INVALID_CHNID;
 
+  if (!pstSplitAttr)
+    return -RK_ERR_MUXER_ILLEGAL_PARAM;
   if (pstSplitAttr->enManualType != MUXER_PRE_MANUAL_SPLIT) {
     RKMEDIA_LOGE("[%s]: Unsupported manual split type: %d\n", __func__,
                  pstSplitAttr->enManualType);

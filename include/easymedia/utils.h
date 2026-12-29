@@ -28,7 +28,8 @@ extern const char *mod_tag_list[RK_ID_BUTT];
 
 #define LOG_LEVEL_JUDGE(FILTER_LEVEL)                                          \
   {                                                                            \
-    if (g_level_list[MOD_TAG] < FILTER_LEVEL)                                  \
+    if (__atomic_load_n(&g_level_list[MOD_TAG], __ATOMIC_RELAXED) <            \
+        FILTER_LEVEL)                                                          \
       break;                                                                   \
   }
 

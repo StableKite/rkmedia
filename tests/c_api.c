@@ -33,6 +33,37 @@ static void test_channels(void) {
   CHECK(RK_MPI_LOG_GetLevelConf(NULL) != 0);
 }
 
+static void test_detection_attributes(void) {
+  ALGO_MD_ATTR_S md = {0};
+  ALGO_OD_ATTR_S od = {0};
+  RECT_S roi = {0, 0, 640, 480};
+  md.u32Width = od.u32Width = 640;
+  md.u32Height = od.u32Height = 480;
+  md.imageType = od.enImageType = IMAGE_TYPE_NV12;
+  md.stRoiRects[0] = od.stRoiRects[0] = roi;
+  md.u16RoiCnt = ALGO_MD_ROI_RET_MAX + 1;
+  od.u16RoiCnt = ALGO_OD_ROI_RET_MAX + 1;
+  CHECK(RK_MPI_ALGO_MD_CreateChn(0, &md) == -RK_ERR_ALGO_MD_ILLEGAL_PARAM);
+  CHECK(RK_MPI_ALGO_OD_CreateChn(0, &od) == -RK_ERR_ALGO_OD_ILLEGAL_PARAM);
+  md.u16RoiCnt = od.u16RoiCnt = 1;
+  md.u16Sensitivity = od.u16Sensitivity = 101;
+  CHECK(RK_MPI_ALGO_MD_CreateChn(0, &md) == -RK_ERR_ALGO_MD_ILLEGAL_PARAM);
+  CHECK(RK_MPI_ALGO_OD_CreateChn(0, &od) == -RK_ERR_ALGO_OD_ILLEGAL_PARAM);
+  md.u16Sensitivity = od.u16Sensitivity = 0;
+  md.stRoiRects[0].s32X = -1;
+  od.stRoiRects[0].u32Height = UINT_MAX;
+  CHECK(RK_MPI_ALGO_MD_CreateChn(0, &md) == -RK_ERR_ALGO_MD_ILLEGAL_PARAM);
+  CHECK(RK_MPI_ALGO_OD_CreateChn(0, &od) == -RK_ERR_ALGO_OD_ILLEGAL_PARAM);
+  CHECK(RK_MPI_ALGO_MD_SetRegions(0, &roi, -1) == -RK_ERR_ALGO_MD_ILLEGAL_PARAM);
+  CHECK(RK_MPI_ALGO_MD_SetRegions(0, NULL, 1) == -RK_ERR_ALGO_MD_ILLEGAL_PARAM);
+  CHECK(RK_MPI_ALGO_MD_SetRegions(0, &roi, ALGO_MD_ROI_RET_MAX + 1) ==
+        -RK_ERR_ALGO_MD_ILLEGAL_PARAM);
+  CHECK(RK_MPI_ALGO_MD_EnableSwitch(0, RK_TRUE) != 0);
+  CHECK(RK_MPI_ALGO_OD_EnableSwitch(0, RK_FALSE) != 0);
+  CHECK(RK_MPI_ALGO_MD_DestroyChn(-1) == -RK_ERR_ALGO_MD_INVALID_CHNID);
+  CHECK(RK_MPI_ALGO_OD_DestroyChn(-1) == -RK_ERR_ALGO_OD_INVALID_CHNID);
+}
+
 static void test_audio_attributes(void) {
   char device[] = "null";
   AI_CHN_ATTR_S ai = {device, RK_SAMPLE_FMT_S16, 1, 16000, 256, AI_LAYOUT_NORMAL};
@@ -164,6 +195,7 @@ static void test_buffers(void) {
 
 int main(void) {
   test_channels();
+  test_detection_attributes();
   test_audio_attributes();
   test_buffers();
   return 0;

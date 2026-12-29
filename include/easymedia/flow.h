@@ -152,10 +152,10 @@ public:
     user_callback_ = callback;
   }
   void SetOutputCallBack(CallBackHandler handler, OutputCallBack callback);
-  void SetEventCallBack(CallBackHandler handler, EventCallBack callback) {
-    event_handler2_ = handler;
-    event_callback_ = callback;
-  }
+  void SetEventCallBack(CallBackHandler handler, EventCallBack callback);
+  void SetOwnedEventCallBack(std::shared_ptr<void> owner, EventCallBack callback);
+  // A positive size also sends a private copy to the asynchronous hook.
+  void DispatchEvent(void *data, int id = 0, size_t size = 0);
   CallBackHandler GetUserHandler() { return user_handler_; }
   UserCallBack GetUserCallBack() { return user_callback_; }
 

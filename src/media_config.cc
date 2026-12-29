@@ -103,10 +103,6 @@ bool ParseMediaConfigFromMap(std::map<std::string, std::string> &params,
     GET_STRING_TO_INT(img_cfg.rect_info.y, params, KEY_RECT_Y, 0);
     GET_STRING_TO_INT(img_cfg.rect_info.w, params, KEY_RECT_W, 0);
     GET_STRING_TO_INT(img_cfg.rect_info.h, params, KEY_RECT_H, 0);
-    RKMEDIA_LOGE("%s: rect_x = %d, rect_y = %d, rect.w = %d, rect.h = %d \n",
-                          __func__,
-                          img_cfg.rect_info.x, img_cfg.rect_info.y,
-                          img_cfg.rect_info.w, img_cfg.rect_info.h);
   } else {
     // audio
     AudioConfig &aud_cfg = mc.aud_cfg;
@@ -659,9 +655,8 @@ int video_encoder_set_roi_regions(std::shared_ptr<Flow> &enc_flow,
 
 int video_move_detect_set_rects(std::shared_ptr<Flow> &md_flow,
                                 ImageRect *rects, int rect_cnt) {
-  if (!md_flow || !rects || !rect_cnt)
+  if (!md_flow || !rects || rect_cnt <= 0)
     return -EINVAL;
-
   return md_flow->Control(easymedia::S_MD_ROI_RECTS, rects, rect_cnt);
 }
 
@@ -669,24 +664,11 @@ int video_move_detect_set_rects(std::shared_ptr<Flow> &md_flow,
                                 std::string rects_param) {
   if (!md_flow)
     return -EINVAL;
-
-  std::vector<ImageRect> rect_vector;
-  rect_vector = StringToImageRect(rects_param);
-  if (rect_vector.empty())
+  auto rects = StringToImageRect(rects_param);
+  if (rects.empty() || rects.size() > sizeof(MoveDetectEvent::data) /
+                                          sizeof(MoveDetecInfo))
     return -EINVAL;
-
-  int rect_cnt = (int)rect_vector.size();
-  ImageRect *rects = (ImageRect *)malloc(rect_cnt * sizeof(ImageRect));
-  if (!rects)
-    return -ENOSPC;
-
-  int i = 0;
-  for (auto iter : rect_vector)
-    memcpy((void *)&rects[i++], (void *)&iter, sizeof(ImageRect));
-
-  int ret = md_flow->Control(easymedia::S_MD_ROI_RECTS, rects, rect_cnt);
-  free(rects);
-  return ret;
+  return video_move_detect_set_rects(md_flow, rects.data(), rects.size());
 }
 
 int video_encoder_set_split(std::shared_ptr<Flow> &enc_flow, unsigned int mode,

@@ -340,6 +340,7 @@ const FunctionProcess Flow::void_transaction00 = void_transaction<0, 0>;
 
 struct Flow::EventSlot {
   std::shared_ptr<EventHandler> handler;
+  std::shared_ptr<void> callback_owner;
 };
 
 Flow::Flow()
@@ -366,6 +367,56 @@ void Flow::SetDisable() {
     AutoLockMutex source_guard(*source_start_cond_mtx);
     source_start_cond_mtx->notify();
   }
+}
+
+void Flow::SetEventCallBack(CallBackHandler handler, EventCallBack callback) {
+  std::shared_ptr<void> retired;
+  AutoLockMutex guard(cond_mtx);
+  if (event_handler_)
+    retired.swap(event_handler_->callback_owner);
+  event_handler2_ = handler;
+  event_callback_ = callback;
+}
+
+void Flow::SetOwnedEventCallBack(std::shared_ptr<void> owner,
+                                 EventCallBack callback) {
+  AutoLockMutex guard(cond_mtx);
+  if (!event_handler_)
+    event_handler_.reset(new EventSlot);
+  event_handler2_ = owner.get();
+  event_callback_ = callback;
+  owner.swap(event_handler_->callback_owner);
+}
+
+void Flow::DispatchEvent(void *data, int id, size_t size) {
+  if (!data || size > INT_MAX)
+    return;
+  CallBackHandler handler;
+  EventCallBack callback;
+  std::shared_ptr<EventHandler> queue;
+  std::shared_ptr<void> retained;
+  {
+    AutoLockMutex guard(cond_mtx);
+    handler = event_handler2_;
+    callback = event_callback_;
+    if (event_handler_) {
+      retained = event_handler_->callback_owner;
+      if (size)
+        queue = event_handler_->handler;
+    }
+  }
+  if (queue) {
+    auto param = std::make_shared<EventParam>(id);
+    if (auto copy = malloc(size)) {
+      memcpy(copy, data, size);
+      param->SetParams(copy, static_cast<int>(size));
+      queue->NotifyToEventHandler(std::make_shared<EventMessage>(this, param));
+    } else {
+      LOG_NO_MEMORY();
+    }
+  }
+  if (callback)
+    callback(handler, data);
 }
 
 void Flow::SetOutputCallBack(CallBackHandler handler, OutputCallBack callback) {

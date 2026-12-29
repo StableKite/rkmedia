@@ -106,7 +106,7 @@ bool encode(Flow *f, MediaBufferVector &input_vector) {
           vf->md_flow->LookForMdResult(src->GetAtomicClock(), maximum_timeout);
       if (md_info) {
 #ifndef NDEBUG
-        RKMEDIA_LOGD("VEnc Flow: get md info(cnt=%d): %p, %zuBytes\n",
+        RKMEDIA_LOGD("VEnc Flow: get md info(cnt=%zu): %p, %zuBytes\n",
                      md_info->GetValidSize() / sizeof(INFO_LIST), md_info.get(),
                      md_info->GetValidSize());
 #endif

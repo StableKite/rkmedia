@@ -152,7 +152,39 @@ static void ReplaceFromWorker() {
 }
 #endif
 
+static void DispatchDuringReplacement() {
+  auto flow = std::make_shared<Events>();
+  std::atomic<int> calls{0};
+  auto one = [](void *p, void *data) {
+    CHECK(*static_cast<int *>(p) == 1);
+    ++*static_cast<std::atomic<int> *>(data);
+  };
+  auto two = [](void *p, void *data) {
+    CHECK(*static_cast<int *>(p) == 2);
+    ++*static_cast<std::atomic<int> *>(data);
+  };
+  flow->SetOwnedEventCallBack(std::make_shared<int>(1), one);
+  std::thread sender([&] {
+    for (int i = 0; i < 2000; ++i)
+      flow->DispatchEvent(&calls);
+  });
+  for (int i = 0; i < 1000; ++i) {
+    flow->SetOwnedEventCallBack(std::make_shared<int>(2), two);
+    flow->SetOwnedEventCallBack(std::make_shared<int>(1), one);
+  }
+  sender.join();
+  CHECK(calls == 2000);
+  flow->SetOwnedEventCallBack(std::make_shared<int>(3), [](void *p, void *data) {
+    static_cast<Flow *>(data)->SetEventCallBack(nullptr, nullptr);
+    CHECK(*static_cast<int *>(p) == 3);
+  });
+  flow->DispatchEvent(static_cast<Flow *>(flow.get()));
+  flow->DispatchEvent(&calls);
+  CHECK(calls == 2000);
+}
+
 int main() {
+  DispatchDuringReplacement();
 #ifdef TEST_EVENT_HANDLER
   ReplaceFromWorker();
 #endif
