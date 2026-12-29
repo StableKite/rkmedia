@@ -335,3 +335,9 @@ if(COMPILES_EXAMPLES)
 endif()
 
 option(COMPILES_UVC_EXAMPLE "Enable compiles uvc example" OFF)
+
+option(RKMEDIA_BUILD_TESTS "Build standalone RKMedia regression tests" OFF)
+if(RKMEDIA_BUILD_TESTS)
+  enable_testing()
+  add_subdirectory(tests)
+endif()

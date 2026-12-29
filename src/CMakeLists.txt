@@ -165,7 +165,7 @@ if(FILTER)
   endif()
 endif()
 
-  add_subdirectory(c_api)
+add_subdirectory(c_api)
 
 if(MOVE_DETECTION)
 add_definitions(-DRK_MOVE_DETECTION)
@@ -237,26 +237,47 @@ endif()
 # cmake-format: on
 
 install(TARGETS ${LIBRARY_NAME}
-        ARCHIVE DESTINATION "lib"
-        LIBRARY DESTINATION "lib"
-        PUBLIC_HEADER DESTINATION "include/easymedia")
+        ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+        LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+        PUBLIC_HEADER DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/easymedia")
 
-if(BUILD_SHARED_LIBS)
-  set(RKMEDIA_PC_EASYMEDIA_LIBS "-leasymedia")
-elseif(UNIX)
+# Static registrars need the entire archive, followed by its dependencies.
+# Strip build-time SDK paths so the installed .pc also works in a sysroot.
+set(RKMEDIA_PC_EASYMEDIA_LIBS "-leasymedia")
+if(NOT BUILD_SHARED_LIBS AND UNIX)
   set(RKMEDIA_PC_EASYMEDIA_LIBS "-Wl,--whole-archive -leasymedia -Wl,--no-whole-archive")
-else()
-  set(RKMEDIA_PC_EASYMEDIA_LIBS "-leasymedia")
+  foreach(dep IN LISTS EASY_MEDIA_DEPENDENT_LIBS)
+    if(TARGET "${dep}")
+      get_target_property(location "${dep}" IMPORTED_LOCATION)
+      if(NOT location)
+        get_target_property(location "${dep}" IMPORTED_LIBNAME)
+      endif()
+      set(dep "${location}")
+    endif()
+    if(IS_ABSOLUTE "${dep}")
+      get_filename_component(dep "${dep}" NAME)
+      string(REGEX REPLACE "^lib(.*)[.](so([.][0-9]+)*|a)$" "\\1" dep "${dep}")
+    endif()
+    if(dep AND NOT dep MATCHES "^-")
+      set(dep "-l${dep}")
+    endif()
+    if(dep)
+      string(APPEND RKMEDIA_PC_EASYMEDIA_LIBS " ${dep}")
+    endif()
+  endforeach()
+  string(APPEND RKMEDIA_PC_EASYMEDIA_LIBS " -lstdc++ -lm")
 endif()
+file(RELATIVE_PATH RKMEDIA_PC_TO_PREFIX
+     "${CMAKE_INSTALL_FULL_LIBDIR}/pkgconfig" "${CMAKE_INSTALL_PREFIX}")
 configure_file("libeasymedia.pc.cmake" "libeasymedia.pc" @ONLY)
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/libeasymedia.pc"
-        DESTINATION "lib/pkgconfig/")
+        DESTINATION "${CMAKE_INSTALL_LIBDIR}/pkgconfig")
 
 if(COMPILES_MINIMEDIA)
   install(TARGETS ${MINI_LIBRARY_NAME}
-          ARCHIVE DESTINATION "lib"
-          LIBRARY DESTINATION "lib")
+          ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+          LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}")
   configure_file("libminimedia.pc.cmake" "libminimedia.pc" @ONLY)
   install(FILES "${CMAKE_CURRENT_BINARY_DIR}/libminimedia.pc"
-          DESTINATION "lib/pkgconfig/")
+          DESTINATION "${CMAKE_INSTALL_LIBDIR}/pkgconfig")
 endif()
