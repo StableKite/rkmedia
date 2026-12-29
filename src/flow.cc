@@ -6,8 +6,10 @@
 
 #include <algorithm>
 #include <assert.h>
+#include <climits>
+#include <cmath>
+#include <sstream>
 #include <sys/prctl.h>
-#include <sched.h>
 
 #include "buffer.h"
 #include "key_string.h"
@@ -23,9 +25,7 @@ public:
   void Bind(std::vector<int> &in, std::vector<int> &out);
   bool Start();
   void RunOnce();
-  int GetCachedBufferCnt();
   bool IsProcessing();
-  void ClearCachedBuffers();
 
 private:
   void WhileRun();
@@ -52,9 +52,7 @@ private:
   std::vector<int> out_slots;
   std::thread *th;
   FunctionProcess th_run;
-  bool is_processing;
-  bool clear_buffers_enable;
-  ConditionLockMutex clear_buffers_mtx;
+  std::atomic<bool> is_processing;
 
   MediaBufferVector in_vector;
   decltype(&FlowCoroutine::SyncFetchInput) fetch_input_func;
@@ -71,8 +69,7 @@ public:
 FlowCoroutine::FlowCoroutine(Flow *f, Model sync_model, FunctionProcess func,
                              float inter)
     : flow(f), model(sync_model), interval(inter), th(nullptr), th_run(func),
-      is_processing(false), clear_buffers_enable(false),
-      expect_process_time(0) {}
+      is_processing(false), expect_process_time(0) {}
 
 FlowCoroutine::~FlowCoroutine() {
   if (th) {
@@ -135,6 +132,13 @@ static void check_consume_time(const char *name, int expect, int exactly) {
 void FlowCoroutine::RunOnce() {
   bool ret = true;
   (this->*fetch_input_func)(in_vector);
+  if (!flow->enable) {
+    for (auto &buffer : in_vector)
+      buffer.reset();
+    is_processing = false;
+    return;
+  }
+  is_processing = true;
 
 #ifdef RKMEDIA_TIMESTAMP_DEBUG
   for (unsigned int i = 0; i < in_vector.size(); i++) {
@@ -150,9 +154,7 @@ void FlowCoroutine::RunOnce() {
     {
       AutoDuration ad;
 #endif
-      is_processing = true;
       ret = (*th_run)(flow, in_vector);
-      is_processing = false;
 #ifndef NDEBUG
       if (expect_process_time > 0)
         check_consume_time(name.c_str(), expect_process_time,
@@ -172,33 +174,29 @@ void FlowCoroutine::RunOnce() {
   for (auto &buffer : in_vector)
     buffer.reset();
 
-  sched_yield();
+  is_processing = false;
 }
 
 void FlowCoroutine::WhileRun() {
   prctl(PR_SET_NAME, this->name.c_str());
   RKMEDIA_LOGD("flow-name %s\n", this->name.c_str());
-  while (!flow->quit)
+  while (!flow->quit && flow->enable)
     RunOnce();
 }
 
 void FlowCoroutine::WhileRunSleep() {
-  int64_t times = 0;
-  AutoDuration ad;
-  assert(interval > 0);
+  using namespace std::chrono;
+  const auto period = duration_cast<steady_clock::duration>(
+      duration<double, std::milli>(interval));
+  auto next = steady_clock::now();
   prctl(PR_SET_NAME, this->name.c_str());
   RKMEDIA_LOGD("flow-name %s\n", this->name.c_str());
 
-  while (!flow->quit) {
-    if (times == 0)
-      ad.Reset();
+  while (flow->enable) {
     RunOnce();
-    ++times;
-    int64_t remain = interval * times - ad.Get() / 1000.0;
-    if (remain > 0)
-      msleep((int)remain);
-    if (times >= 10000)
-      times = 0;
+    next += period;
+    AutoLockMutex guard(flow->cond_mtx);
+    flow->cond_mtx.wait_until(next, [this] { return !flow->enable; });
   }
 }
 
@@ -212,49 +210,33 @@ void FlowCoroutine::SyncFetchInput(MediaBufferVector &in) {
 }
 
 void FlowCoroutine::ASyncFetchInputCommon(MediaBufferVector &in) {
-  flow->cond_mtx.lock();
-  bool empty = true;
-  for (size_t i = 0; i < in_slots.size(); i++) {
-    int idx = in_slots[i];
-    auto &input = flow->v_input[idx];
-    auto &v = input.cached_buffers;
-    if (!v.empty())
-      empty = false;
-  }
-
-  if (clear_buffers_enable) {
-    clear_buffers_mtx.lock();
-    clear_buffers_enable = false;
-    for (size_t i = 0; i < in_slots.size(); i++) {
-      int idx = in_slots[i];
-      auto &input = flow->v_input[idx];
-      auto &v = input.cached_buffers;
-      v.clear();
-    }
-    clear_buffers_mtx.unlock();
-    empty = true;
-  }
-
-  if (empty && !flow->quit)
+  // The condition and every queue it observes share one lock. A producer
+  // waiting for space must also wake on clear, disable and shutdown.
+  AutoLockMutex guard(flow->cond_mtx);
+  auto has_input = [this](int idx) {
+    return !flow->v_input[idx].cached_buffers.empty();
+  };
+  while (flow->enable && !flow->quit &&
+         !std::any_of(in_slots.begin(), in_slots.end(), has_input))
     flow->cond_mtx.wait();
-  flow->cond_mtx.unlock();
+  if (!flow->enable || flow->quit)
+    return;
 
-  for (size_t i = 0; i < in_slots.size(); i++) {
-    int idx = in_slots[i];
-    auto &input = flow->v_input[idx];
-    auto &v = input.cached_buffers;
-    if (v.empty()) {
+  bool wake_producer = false;
+  is_processing = true;
+  for (size_t i = 0; i < in_slots.size(); ++i) {
+    auto &input = flow->v_input[in_slots[i]];
+    auto &queue = input.cached_buffers;
+    if (queue.empty())
       continue;
-    }
-    if (!flow->enable) {
-      in.assign(in_slots.size(), nullptr);
-      break;
-    }
-    AutoLockMutex _alm(input.mtx);
-    assert(!v.empty());
-    in[i] = v.front();
-    v.pop_front();
+    if (input.mode_when_full == InputMode::BLOCKING && input.max_cache_num > 0 &&
+        queue.size() == static_cast<size_t>(input.max_cache_num))
+      wake_producer = true;
+    in[i] = std::move(queue.front());
+    queue.pop_front();
   }
+  if (wake_producer)
+    flow->cond_mtx.notify();
 }
 
 void FlowCoroutine::ASyncFetchInputAtomic(MediaBufferVector &in) {
@@ -287,21 +269,21 @@ void FlowCoroutine::SendBufferDown(Flow::FlowMap &fm,
                                    std::list<Flow::FlowInputMap> &flows,
                                    bool process_ret) {
   if (!process_ret) {
+    fm.cached_buffer.reset();
     SendNullBufferDown(fm, in, flows);
     return;
   }
+  OutputHoldRelated(fm, fm.cached_buffer, in);
   // send to sync flow first
   for (auto &f : flows) {
     auto &input = f.flow->v_input[f.index_of_in];
     if (input.thread_model == Model::SYNC) {
-      OutputHoldRelated(fm, fm.cached_buffer, in);
       f.flow->SendInput(fm.cached_buffer, f.index_of_in);
     }
   }
   for (auto &f : flows) {
     auto &input = f.flow->v_input[f.index_of_in];
     if (input.thread_model != Model::SYNC) {
-      OutputHoldRelated(fm, fm.cached_buffer, in);
       f.flow->SendInput(fm.cached_buffer, f.index_of_in);
     }
   }
@@ -313,6 +295,7 @@ void FlowCoroutine::SendBufferDownFromDeque(
     Flow::FlowMap &fm, const MediaBufferVector &in,
     std::list<Flow::FlowInputMap> &flows, bool process_ret) {
   if (!process_ret) {
+    fm.cached_buffers.clear();
     SendNullBufferDown(fm, in, flows);
     return;
   }
@@ -338,6 +321,8 @@ size_t
 FlowCoroutine::OutputHoldRelated(Flow::FlowMap &fm,
                                  std::shared_ptr<MediaBuffer> &out_buffer,
                                  const MediaBufferVector &input_vector) {
+  if (!out_buffer)
+    return 0;
   if (fm.hold_input == HoldInputMode::HOLD_INPUT)
     return FlowOutputHoldInput(out_buffer, input_vector);
   else if (fm.hold_input == HoldInputMode::INHERIT_FORM_INPUT)
@@ -345,23 +330,7 @@ FlowCoroutine::OutputHoldRelated(Flow::FlowMap &fm,
   return 0;
 }
 
-int FlowCoroutine::GetCachedBufferCnt() {
-  int cnt = 0;
-  for (auto inv : in_vector) {
-    if (inv)
-      cnt++;
-  }
-
-  return cnt;
-}
-
 bool FlowCoroutine::IsProcessing() { return is_processing; }
-
-void FlowCoroutine::ClearCachedBuffers() {
-  clear_buffers_mtx.lock();
-  clear_buffers_enable = true;
-  clear_buffers_mtx.unlock();
-}
 
 DEFINE_REFLECTOR(Flow)
 DEFINE_FACTORY_COMMON_PARSE(Flow)
@@ -373,7 +342,9 @@ Flow::Flow()
     : out_slot_num(0), input_slot_num(0), down_flow_num(0),
       waite_down_flow(true), event_handler2_(nullptr), event_callback_(nullptr),
       fps_in(-1), fps_out(-1), fps_cnt(-1), enable(true), quit(false),
-      event_handler_(nullptr), play_video_handler_(nullptr),
+      event_handler_(nullptr), link_video_handler_(nullptr),
+      link_audio_handler_(nullptr), link_capture_handler_(nullptr),
+      play_video_handler_(nullptr),
       play_audio_handler_(nullptr), user_handler_(nullptr),
       user_callback_(nullptr), out_handler_(nullptr), out_callback_(nullptr),
       run_times(-1) {}
@@ -381,90 +352,66 @@ Flow::Flow()
 Flow::~Flow() { StopAllThread(); }
 
 void Flow::StopAllThread() {
-  cond_mtx.lock();
+  // Joining a worker may require cond_mtx or a callback to query the queue.
+  decltype(coroutines) stopping;
+  AutoLockMutex guard(cond_mtx);
   enable = false;
   quit = true;
+  stopping.swap(coroutines);
   cond_mtx.notify();
-  cond_mtx.unlock();
-  for (auto &coroutine : coroutines)
-    coroutine.reset();
-  coroutines.clear();
 }
 
 bool Flow::IsAllBuffEmpty() {
-#ifndef NDEBUG
-  int i = 0;
-
-  for (auto &input : v_input) {
-    RKMEDIA_LOGI("#FLOW v_input-%d cached_buffers size:%zu\n", i,
-                 input.cached_buffers.size());
-    RKMEDIA_LOGI("#FLOW v_input-%d cached_buffer :%s\n", i++,
-                 input.cached_buffer ? "NotNull" : "Null");
-  }
-
-  i = 0;
-  for (auto &coroutin : coroutines) {
-    RKMEDIA_LOGI("#FLOW coroutin-%d in_vector size:%d\n", i++,
-                 coroutin->GetCachedBufferCnt());
-  }
-
-  i = 0;
-  for (auto &fm : downflowmap) {
-    RKMEDIA_LOGI("#FLOW downflowmap-%d cached_buffers size:%zu\n", i,
-                 fm.cached_buffers.size());
-    RKMEDIA_LOGI("#FLOW downflowmap-%d cached_buffer : %s\n", i++,
-                 fm.cached_buffer ? "NotNull" : "Null");
-  }
-#endif
-
-  for (auto &input : v_input) {
-    if (input.cached_buffers.size() || input.cached_buffer)
-      return false;
-  }
-
-  for (auto &coroutin : coroutines) {
-    if (coroutin->GetCachedBufferCnt())
-      return false;
-  }
-
-  for (auto &fm : downflowmap) {
-    if (fm.cached_buffers.size() || fm.cached_buffer)
-      return false;
-  }
-
-  return true;
+  unsigned int total, used;
+  GetCachedBufferNum(total, used);
+  return used == 0;
 }
 
 int Flow::GetCachedBufferNum(unsigned int &total, unsigned int &used) {
-  unsigned int buf_used_cnt = 0;
-  unsigned int buf_total_cnt = 0;
+  AutoLockMutex guard(cond_mtx);
+  total = used = 0;
   for (auto &input : v_input) {
-    if (input.cached_buffers.size() > 0)
-      buf_used_cnt += input.cached_buffers.size();
-    else if (input.cached_buffer)
-      buf_used_cnt += 1;
-
-    buf_total_cnt += (input.max_cache_num + 1);
+    if (!input.valid)
+      continue;
+    if (input.thread_model == Model::ASYNCCOMMON) {
+      used += input.cached_buffers.size();
+      total += input.max_cache_num > 0 ? input.max_cache_num
+                                       : input.cached_buffers.size();
+    } else if (input.thread_model == Model::ASYNCATOMIC) {
+      AutoLockMutex lock(input.spin_mtx);
+      used += input.cached_buffer ? 1 : 0;
+      ++total;
+    }
+    ++total;
   }
-
-  for (auto &coroutin : coroutines) {
-    if (coroutin->IsProcessing())
-      buf_used_cnt++;
-  }
-
-  total = buf_total_cnt;
-  used = buf_used_cnt;
-
+  for (auto &worker : coroutines)
+    if (worker->IsProcessing())
+      ++used;
   return 0;
 }
 
 void Flow::ClearCachedBuffers() {
-  for (auto &coroutin : coroutines) {
-    coroutin->ClearCachedBuffers();
+  // Retire references after unlocking. A buffer deleter may call back into
+  // the flow, and input submitted after this call must never be discarded.
+  std::vector<std::deque<std::shared_ptr<MediaBuffer>>> retired(v_input.size());
+  AutoLockMutex guard(cond_mtx);
+  for (size_t i = 0; i < v_input.size(); ++i) {
+    auto &input = v_input[i];
+    if (!input.valid)
+      continue;
+    if (input.thread_model == Model::ASYNCCOMMON) {
+      retired[i].swap(input.cached_buffers);
+    } else if (input.thread_model == Model::ASYNCATOMIC) {
+      AutoLockMutex lock(input.spin_mtx);
+      retired[i].push_back(std::move(input.cached_buffer));
+    }
   }
+  cond_mtx.notify();
 }
 
 void Flow::StartStream() {
+  if (!source_start_cond_mtx)
+    return;
   source_start_cond_mtx->lock();
   waite_down_flow = false;
   source_start_cond_mtx->notify();
@@ -473,91 +420,60 @@ void Flow::StartStream() {
 
 int Flow::SetRunTimes(int _run_times) {
   run_times = _run_times;
-  RKMEDIA_LOGD("Flow:%s set run_times to %d\n", flow_tag.c_str(), run_times);
-  return run_times;
+  RKMEDIA_LOGD("Flow:%s set run_times to %d\n", flow_tag.c_str(), _run_times);
+  return _run_times;
 }
 
 int Flow::GetRunTimesRemaining() {
   int remaining_value = run_times;
 
-  if (run_times > 0)
-    run_times--;
+  while (remaining_value > 0 &&
+         !run_times.compare_exchange_weak(remaining_value, remaining_value - 1)) {
+  }
 
   return remaining_value;
 }
 
 void Flow::DumpBase(std::string &dump_info) {
-  int idx = 0;
-  char str_line[1024] = {0};
-
-  dump_info = "";
-  sprintf(str_line, "#Dump Flow(%s) base info:\r\n", GetFlowTag());
-  dump_info.append(str_line);
-  memset(str_line, 0, sizeof(str_line));
-  sprintf(str_line, "  InSlotNum: %d\r\n", input_slot_num);
-  dump_info.append(str_line);
-  memset(str_line, 0, sizeof(str_line));
-  sprintf(str_line, "  OutSlotNum: %d\r\n", out_slot_num);
-  dump_info.append(str_line);
-
-  for (auto &input : v_input) {
-    memset(str_line, 0, sizeof(str_line));
-    sprintf(str_line, "  ->Input[%d] info:\r\n", idx);
-    dump_info.append(str_line);
-    memset(str_line, 0, sizeof(str_line));
-    sprintf(str_line, "    Valid: %s\r\n", input.valid ? "True" : "False");
-    dump_info.append(str_line);
-    memset(str_line, 0, sizeof(str_line));
-    if (input.thread_model == Model::ASYNCCOMMON)
-      sprintf(str_line, "    ThreadMode: ASYNCCOMMON\r\n");
-    else if (input.thread_model == Model::ASYNCATOMIC)
-      sprintf(str_line, "    ThreadMode: ASYNCATOMIC\r\n");
-    else if (input.thread_model == Model::SYNC)
-      sprintf(str_line, "    ThreadMode: SYNC\r\n");
-    else
-      sprintf(str_line, "    ThreadMode: NONE\r\n");
-    dump_info.append(str_line);
-    memset(str_line, 0, sizeof(str_line));
-    if (input.mode_when_full == InputMode::BLOCKING)
-      sprintf(str_line, "    InputMode: BLOCKING\r\n");
-    else if (input.mode_when_full == InputMode::DROPCURRENT)
-      sprintf(str_line, "    InputMode: DROPCURRENT\r\n");
-    else if (input.mode_when_full == InputMode::DROPFRONT)
-      sprintf(str_line, "    InputMode: DROPFRONT\r\n");
-    else
-      sprintf(str_line, "    InputMode: NONE\r\n");
-    dump_info.append(str_line);
-    memset(str_line, 0, sizeof(str_line));
-    sprintf(str_line, "    BufferCnt: current:%zu, max:%d\r\n",
-            input.cached_buffers.size(), input.max_cache_num);
-    dump_info.append(str_line);
-  }
-
-  idx = 0;
-  for (auto &fm : downflowmap) {
-    memset(str_line, 0, sizeof(str_line));
-    sprintf(str_line, "  ->FlowMap[%d] info:\r\n", idx);
-    dump_info.append(str_line);
-    memset(str_line, 0, sizeof(str_line));
-    sprintf(str_line, "    Valid: %s\r\n", fm.valid ? "True" : "False");
-    dump_info.append(str_line);
-    memset(str_line, 0, sizeof(str_line));
-    sprintf(str_line, "    BufferCnt: %zu\r\n", fm.cached_buffers.size());
-    dump_info.append(str_line);
-
-    dump_info.append("    NextFlow: ");
-    for (auto &nflow : fm.flows) {
-      dump_info.append(nflow.flow->GetFlowTag());
-      dump_info.append(" ");
+  static const char *models[] = {"NONE", "ASYNCCOMMON", "ASYNCATOMIC", "SYNC"};
+  static const char *modes[] = {"NONE", "BLOCKING", "DROPFRONT", "DROPCURRENT"};
+  std::ostringstream dump;
+  dump << "#Dump Flow(" << GetFlowTag() << ") base info:\r\n"
+       << "  InSlotNum: " << input_slot_num << "\r\n"
+       << "  OutSlotNum: " << out_slot_num << "\r\n";
+  {
+    AutoLockMutex guard(cond_mtx);
+    for (size_t i = 0; i < v_input.size(); ++i) {
+      auto &input = v_input[i];
+      dump << "  ->Input[" << i << "] info:\r\n"
+           << "    Valid: " << (input.valid ? "True" : "False") << "\r\n";
+      if (!input.valid)
+        continue;
+      dump << "    ThreadMode: " << models[static_cast<int>(input.thread_model)]
+           << "\r\n    InputMode: " << modes[static_cast<int>(input.mode_when_full)]
+           << "\r\n    BufferCnt: current:" << input.cached_buffers.size()
+           << ", max:" << input.max_cache_num << "\r\n";
     }
-    dump_info.append("\r\n");
   }
+  for (size_t i = 0; i < downflowmap.size(); ++i) {
+    auto &fm = downflowmap[i];
+    AutoLockMutex guard(fm.list_mtx);
+    dump << "  ->FlowMap[" << i << "] info:\r\n"
+         << "    Valid: " << (fm.valid ? "True" : "False")
+         << "\r\n    NextFlow: ";
+    for (auto &next : fm.flows)
+      dump << next.flow->GetFlowTag() << " ";
+    dump << "\r\n";
+  }
+  dump_info = dump.str();
 }
 
 static bool check_slots(std::vector<int> &slots, const char *debugstr) {
   if (slots.empty())
     return true;
   std::sort(slots.begin(), slots.end());
+  if (slots.front() < 0 || slots.back() == INT_MAX)
+    return false;
   auto iend = std::unique(slots.begin(), slots.end());
   if (iend != slots.end()) {
     RKMEDIA_LOGI("%s slot duplicate :", debugstr);
@@ -571,7 +487,7 @@ static bool check_slots(std::vector<int> &slots, const char *debugstr) {
   return true;
 }
 
-Flow::FlowMap::FlowMap(FlowMap &&fm) {
+Flow::FlowMap::FlowMap(FlowMap &&fm) : FlowMap() {
   if (fm.valid) {
     RKMEDIA_LOGI("Flow::FlowMap is not copyable and moveable after inited\n");
     assert(0);
@@ -597,7 +513,7 @@ void Flow::FlowMap::SetOutputToQueueBehavior(
   cached_buffers.push_back(output);
 }
 
-Flow::Input::Input(Input &&in) {
+Flow::Input::Input(Input &&in) : Input() {
   if (in.valid) {
     RKMEDIA_LOGI("Flow::Input is not copyable and moveable after inited\n");
     assert(0);
@@ -666,6 +582,16 @@ bool Flow::InstallSlotMap(SlotMap &map, const std::string &mark,
                (int)map.thread_model, (int)map.mode_when_full);
   // parameters validity check
   auto &in_slots = map.input_slots;
+  if (!map.process || map.thread_model <= Model::NONE ||
+      map.thread_model > Model::SYNC || map.mode_when_full < InputMode::NONE ||
+      map.mode_when_full > InputMode::DROPCURRENT ||
+      (map.thread_model == Model::ASYNCATOMIC &&
+       (!std::isfinite(map.interval) || map.interval < 0.000001f ||
+        static_cast<double>(map.interval) > INT_MAX)) ||
+      (map.thread_model == Model::ASYNCCOMMON &&
+       (map.input_maxcachenum.size() < in_slots.size() ||
+        map.mode_when_full == InputMode::NONE)))
+    return false;
   if (in_slots.size() > 1 && map.thread_model == Model::SYNC) {
     RKMEDIA_LOGI("More than 1 input to flow, can not set sync input\n");
     return false;
@@ -737,22 +663,16 @@ bool Flow::InstallSlotMap(SlotMap &map, const std::string &mark,
 
   c->SetMarkName(mark);
   c->SetExpectProcessTime(exp_process_time);
-  c->Start();
-  return true;
+  return c->Start();
 }
 
 void Flow::FlowMap::AddFlow(std::shared_ptr<Flow> flow, int index) {
   AutoLockMutex _lg(list_mtx);
 
-  // Same down flow and same index is not allowed
-  auto i = std::find(flows.begin(), flows.end(), flow);
-  if ((i != flows.end()) && (i->index_of_in == index)) {
-    RKMEDIA_LOGI("repeatedly add, update index\n");
-    i->index_of_in = index;
-    return;
-  }
-
-  // TODO: sort by sync type in downflow
+  // A downstream flow may have several distinct input slots.
+  for (const auto &connection : flows)
+    if (connection.flow == flow && connection.index_of_in == index)
+      return;
   flows.emplace_back(flow, index);
 }
 
@@ -763,11 +683,15 @@ void Flow::FlowMap::RemoveFlow(std::shared_ptr<Flow> flow) {
 
 bool Flow::AddDownFlow(std::shared_ptr<Flow> down, int out_slot_index,
                        int in_slot_index_of_down) {
-  if (out_slot_num <= 0 || (int)downflowmap.size() != out_slot_num) {
+  if (out_slot_num <= 0) {
     RKMEDIA_LOGI("Uncompleted or final flow\n");
     return false;
   }
-  if (out_slot_index >= (int)downflowmap.size()) {
+  if (!down || out_slot_index < 0 || in_slot_index_of_down < 0 ||
+      in_slot_index_of_down >= static_cast<int>(down->v_input.size()) ||
+      !down->v_input[in_slot_index_of_down].valid ||
+      out_slot_index >= static_cast<int>(downflowmap.size()) ||
+      !downflowmap[out_slot_index].valid) {
     RKMEDIA_LOGI("output slot index exceed max\n");
     return false;
   }
@@ -776,62 +700,58 @@ bool Flow::AddDownFlow(std::shared_ptr<Flow> down, int out_slot_index,
     return false;
   }
   downflowmap[out_slot_index].AddFlow(down, in_slot_index_of_down);
-  if (source_start_cond_mtx) {
-    source_start_cond_mtx->lock();
-    down_flow_num++;
-    source_start_cond_mtx->notify();
-    source_start_cond_mtx->unlock();
-  }
+  UpdateDownFlowCount();
   return true;
 }
 
 void Flow::RemoveDownFlow(std::shared_ptr<Flow> down) {
-  if (out_slot_num <= 0 || (int)downflowmap.size() != out_slot_num)
+  if (!down || out_slot_num <= 0)
     return;
-  // if (down->down_flow_num > 0)
-  //   RKMEDIA_LOGI("the removing flow has down flows, remove them first\n");
+  for (auto &dm : downflowmap)
+    if (dm.valid)
+      dm.RemoveFlow(down);
+  UpdateDownFlowCount();
+}
+
+void Flow::UpdateDownFlowCount() {
+  if (!source_start_cond_mtx)
+    return;
+  // A removal can drop several edges or none. Count actual connections
+  // under the same lock used by a source waiting for its first consumer.
+  AutoLockMutex guard(*source_start_cond_mtx);
+  down_flow_num = 0;
   for (auto &dm : downflowmap) {
     if (!dm.valid)
       continue;
-    dm.RemoveFlow(down);
-    if (source_start_cond_mtx) {
-      source_start_cond_mtx->lock();
-      down_flow_num--;
-      source_start_cond_mtx->notify();
-      source_start_cond_mtx->unlock();
-    }
+    AutoLockMutex lock(dm.list_mtx);
+    down_flow_num += dm.flows.size();
   }
+  if (down_flow_num)
+    source_start_cond_mtx->notify();
 }
 
 void Flow::SendInput(std::shared_ptr<MediaBuffer> &input, int in_slot_index) {
-  int drop_by_fps_ctrl = 0;
-
-  if (in_slot_index < 0 || in_slot_index >= input_slot_num) {
+  if (in_slot_index < 0 || in_slot_index >= static_cast<int>(v_input.size()) ||
+      !v_input[in_slot_index].valid) {
     errno = EINVAL;
-    RKMEDIA_LOGE("Input slot[%d] is vaild!\n", in_slot_index);
+    RKMEDIA_LOGE("Input slot[%d] is invalid!\n", in_slot_index);
     return;
   }
   if (enable) {
-    // fps control
-    if (fps_out == 0) {
-      RKMEDIA_LOGD("%s: %s: drop all buffer(fps_out=0)\n", GetFlowTag(),
-                   __func__);
-      return;
-    } else if ((fps_in > 0) && (fps_out > 0)) {
-      if (fps_cnt < 0)
-        fps_cnt = fps_in - fps_out;
-
-      fps_cnt += fps_out;
-      if (fps_cnt < fps_in)
-        drop_by_fps_ctrl = 1;
-      else
-        fps_cnt -= fps_in;
-    }
-
-    if (drop_by_fps_ctrl) {
-      RKMEDIA_LOGD("%s: %s: drop buffer by fps ctrl(%d --> %d)\n", GetFlowTag(),
-                   __func__, fps_in, fps_out);
-      return;
+    {
+      AutoLockMutex guard(cond_mtx);
+      if (fps_out == 0)
+        return;
+      if (fps_in > 0 && fps_out > 0) {
+        if (fps_cnt < 0)
+          fps_cnt = fps_in - fps_out;
+        int64_t next = static_cast<int64_t>(fps_cnt) + fps_out;
+        if (next < fps_in) {
+          fps_cnt = static_cast<int>(next);
+          return;
+        }
+        fps_cnt = static_cast<int>(next - fps_in);
+      }
     }
 
     auto &in = v_input[in_slot_index];
@@ -847,19 +767,31 @@ void Flow::SendInput(std::shared_ptr<MediaBuffer> &input, int in_slot_index) {
 
 bool Flow::SetOutput(const std::shared_ptr<MediaBuffer> &output,
                      int out_slot_index) {
-  if (out_slot_index < 0 || out_slot_index >= out_slot_num) {
+  if (out_slot_index < 0 ||
+      out_slot_index >= static_cast<int>(downflowmap.size()) ||
+      !downflowmap[out_slot_index].valid) {
     errno = EINVAL;
-    RKMEDIA_LOGE("Output slot[%d] is vaild!\n", out_slot_index);
+    RKMEDIA_LOGE("Output slot[%d] is invalid!\n", out_slot_index);
     return false;
   }
 
 #ifdef RKMEDIA_TIMESTAMP_DEBUG
   std::string node_name = std::string(GetFlowTag()) + ":SetOutput";
-  output->TimeStampRecord(node_name, gettimeofday());
+  if (output)
+    output->TimeStampRecord(node_name, gettimeofday());
 #endif // RKMEDIA_TIMESTAMP_DEBUG
 
-  if (out_callback_ && output)
-    out_callback_(out_handler_, output);
+  if (output) {
+    OutputCallBack callback;
+    CallBackHandler handler;
+    {
+      AutoLockMutex guard(cond_mtx);
+      callback = out_callback_;
+      handler = out_handler_;
+    }
+    if (callback)
+      callback(handler, output);
+  }
 
   if (enable) {
     auto &out = downflowmap[out_slot_index];
@@ -934,6 +866,7 @@ EventParamPtr Flow::GetEventParam(MessagePtr msg) {
 }
 
 void Flow::Input::SyncSendInputBehavior(std::shared_ptr<MediaBuffer> &input) {
+  AutoLockMutex lock(mtx);
   cached_buffer = input;
   coroutine->RunOnce();
   cached_buffer.reset();
@@ -941,58 +874,48 @@ void Flow::Input::SyncSendInputBehavior(std::shared_ptr<MediaBuffer> &input) {
 
 void Flow::Input::ASyncSendInputCommonBehavior(
     std::shared_ptr<MediaBuffer> &input) {
-  mtx.lock();
-  if (max_cache_num > 0 && max_cache_num <= (int)cached_buffers.size()) {
-    bool ret = (this->*async_full_behavior)(flow->enable);
-    if (!ret) {
-      mtx.unlock();
+  std::shared_ptr<MediaBuffer> retired;
+  AutoLockMutex guard(flow->cond_mtx);
+  if (!flow->enable)
+    return;
+  if (max_cache_num > 0 &&
+      cached_buffers.size() >= static_cast<size_t>(max_cache_num)) {
+    // Preserve the original callback type. The flag is local, never shared
+    // between threads. Release any discarded buffer outside the queue lock.
+    bool drop_front = false;
+    if (!(this->*async_full_behavior)(drop_front))
       return;
+    if (drop_front) {
+      retired = std::move(cached_buffers.front());
+      cached_buffers.pop_front();
     }
   }
   cached_buffers.push_back(input);
-  mtx.unlock();
-  AutoLockMutex _alm(flow->cond_mtx);
-  flow->cond_mtx.notify();
-  sched_yield();
+  if (cached_buffers.size() == 1)
+    flow->cond_mtx.notify();
 }
 
 void Flow::Input::ASyncSendInputAtomicBehavior(
     std::shared_ptr<MediaBuffer> &input) {
-  AutoLockMutex _alm(spin_mtx);
-  cached_buffer = input;
+  std::shared_ptr<MediaBuffer> next(input);
+  AutoLockMutex guard(spin_mtx);
+  if (flow->enable)
+    cached_buffer.swap(next);
 }
 
-bool Flow::Input::ASyncFullBlockingBehavior(volatile bool &pred) {
-#ifndef NDEBUG
-  AutoDuration ad;
-#endif
-  do {
-    mtx.unlock();
-    msleep(5);
-    if (max_cache_num > (int)cached_buffers.size()) {
-      mtx.lock();
-      break;
-    }
-    mtx.lock();
-  } while (pred);
-#ifndef NDEBUG
-  if (ad.Get() > 100000 /*ms*/)
-    RKMEDIA_LOGW("Flow[%s]: Input[block mode]: block too long(%.2fms) > 5ms\n",
-                 flow ? flow->GetFlowTag() : "Name is null", ad.Get() / 1000.0);
-#endif
-  return pred;
+bool Flow::Input::ASyncFullBlockingBehavior(volatile bool &) {
+  while (flow->enable &&
+         cached_buffers.size() >= static_cast<size_t>(max_cache_num))
+    flow->cond_mtx.wait();
+  return flow->enable;
 }
 
-bool Flow::Input::ASyncFullDropFrontBehavior(volatile bool &pred _UNUSED) {
-  RKMEDIA_LOGW("Flow[%s]: Input: drop front buffer!\n",
-               flow ? flow->GetFlowTag() : "Name is null");
-  cached_buffers.pop_front();
+bool Flow::Input::ASyncFullDropFrontBehavior(volatile bool &drop_front) {
+  drop_front = true;
   return true;
 }
 
-bool Flow::Input::ASyncFullDropCurrentBehavior(volatile bool &pred _UNUSED) {
-  RKMEDIA_LOGW("Flow[%s]: Input: drop current buffer!\n",
-               flow ? flow->GetFlowTag() : "Name Is Null");
+bool Flow::Input::ASyncFullDropCurrentBehavior(volatile bool &) {
   return false;
 }
 
@@ -1054,7 +977,8 @@ size_t FlowOutputHoldInput(std::shared_ptr<MediaBuffer> &out_buffer,
   assert(out_buffer);
   size_t i = 0;
   for (; i < input_vector.size(); i++)
-    out_buffer->SetRelatedSPtr(input_vector[i], i);
+    if (out_buffer != input_vector[i])
+      out_buffer->SetRelatedSPtr(input_vector[i], i);
   return i;
 }
 
@@ -1064,6 +988,8 @@ size_t FlowOutputInheritFromInput(std::shared_ptr<MediaBuffer> &out_buffer,
   size_t ret = 0;
   auto &vec = out_buffer->GetRelatedSPtrs();
   for (size_t i = 0; i < input_vector.size(); i++) {
+    if (!input_vector[i] || input_vector[i] == out_buffer)
+      continue;
     auto &input_vec = input_vector[i]->GetRelatedSPtrs();
     ret += input_vec.size();
     vec.insert(vec.end(), input_vec.begin(), input_vec.end());

@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 #include <algorithm>
+#include <climits>
 #include <condition_variable>
 #include <fcntl.h>
 #include <mutex>
@@ -5129,34 +5130,55 @@ create_alsa_flow(std::string aud_in_path, SampleInfo &info, bool capture,
   return audio_source_flow;
 }
 
+// Keep the device name valid between SetChnAttr and EnableChn.
+static std::string g_ai_nodes[AI_MAX_CHN_NUM];
+static std::string g_ao_nodes[AO_MAX_CHN_NUM];
+
+static void CopyVqePath(char (&dst)[MAX_FILE_PATH_LEN],
+                        const char (&src)[MAX_FILE_PATH_LEN]) {
+  const size_t n = strnlen(src, sizeof(dst) - 1);
+  memcpy(dst, src, n);
+  memset(dst + n, 0, sizeof(dst) - n);
+}
+
+template <typename Attr>
+static bool ValidAudioAttr(const Attr &attr) {
+  return attr.enSampleFormat >= RK_SAMPLE_FMT_U8 &&
+         attr.enSampleFormat < RK_SAMPLE_FMT_NB && attr.u32Channels &&
+         attr.u32Channels <= INT_MAX && attr.u32SampleRate &&
+         attr.u32SampleRate <= INT_MAX && attr.u32NbSamples <= INT_MAX;
+}
+
 RK_S32 RK_MPI_AI_SetChnAttr(AI_CHN AiChn, const AI_CHN_ATTR_S *pstAttr) {
   if ((AiChn < 0) || (AiChn >= AI_MAX_CHN_NUM))
     return -RK_ERR_AI_INVALID_CHNID;
 
-  g_ai_mtx.lock();
+  std::lock_guard<std::mutex> lock(g_ai_mtx);
   if (!pstAttr || !pstAttr->pcAudioNode)
     return -RK_ERR_SYS_NOT_PERM;
+  if (!ValidAudioAttr(*pstAttr) || !pstAttr->u32NbSamples)
+    return -RK_ERR_SYS_ILLEGAL_PARAM;
 
   if (g_ai_chns[AiChn].status != CHN_STATUS_CLOSED) {
-    g_ai_mtx.unlock();
     return -RK_ERR_AI_BUSY;
   }
 
-  memcpy(&g_ai_chns[AiChn].ai_attr.attr, pstAttr, sizeof(AI_CHN_ATTR_S));
+  auto &attr = g_ai_chns[AiChn].ai_attr.attr;
+  g_ai_nodes[AiChn] = pstAttr->pcAudioNode;
+  attr = *pstAttr;
+  attr.pcAudioNode = nullptr;
   g_ai_chns[AiChn].status = CHN_STATUS_READY;
 
-  g_ai_mtx.unlock();
   return RK_ERR_SYS_OK;
 }
 
 RK_S32 RK_MPI_AI_EnableChn(AI_CHN AiChn) {
   if ((AiChn < 0) || (AiChn >= AI_MAX_CHN_NUM))
-    return RK_ERR_AI_INVALID_CHNID;
+    return -RK_ERR_AI_INVALID_CHNID;
 
   RKMEDIA_LOGI("%s: Enable AI[%d] Start...\n", __func__, AiChn);
-  g_ai_mtx.lock();
+  std::lock_guard<std::mutex> lock(g_ai_mtx);
   if (g_ai_chns[AiChn].status != CHN_STATUS_READY) {
-    g_ai_mtx.unlock();
     return (g_ai_chns[AiChn].status > CHN_STATUS_READY) ? -RK_ERR_AI_EXIST
                                                         : -RK_ERR_AI_NOT_CONFIG;
   }
@@ -5166,17 +5188,15 @@ RK_S32 RK_MPI_AI_EnableChn(AI_CHN AiChn) {
   info.nb_samples = g_ai_chns[AiChn].ai_attr.attr.u32NbSamples;
   info.sample_rate = g_ai_chns[AiChn].ai_attr.attr.u32SampleRate;
   g_ai_chns[AiChn].rkmedia_flow =
-      create_alsa_flow(g_ai_chns[AiChn].ai_attr.attr.pcAudioNode, info, RK_TRUE,
+      create_alsa_flow(g_ai_nodes[AiChn], info, RK_TRUE,
                        g_ai_chns[AiChn].ai_attr.attr.enAiLayout);
   if (!g_ai_chns[AiChn].rkmedia_flow) {
-    g_ai_mtx.unlock();
     return -RK_ERR_AI_BUSY;
   }
   RkmediaChnInitBuffer(&g_ai_chns[AiChn]);
   g_ai_chns[AiChn].rkmedia_flow->SetOutputCallBack(&g_ai_chns[AiChn],
                                                    FlowOutputCallback);
   g_ai_chns[AiChn].status = CHN_STATUS_OPEN;
-  g_ai_mtx.unlock();
   RKMEDIA_LOGI("%s: Enable AI[%d] End...\n", __func__, AiChn);
 
   return RK_ERR_SYS_OK;
@@ -5184,19 +5204,18 @@ RK_S32 RK_MPI_AI_EnableChn(AI_CHN AiChn) {
 
 RK_S32 RK_MPI_AI_DisableChn(AI_CHN AiChn) {
   if ((AiChn < 0) || (AiChn >= AI_MAX_CHN_NUM))
-    return RK_ERR_AI_INVALID_CHNID;
+    return -RK_ERR_AI_INVALID_CHNID;
 
   RKMEDIA_LOGI("%s: Disable AI[%d] Start...\n", __func__, AiChn);
-  g_ai_mtx.lock();
+  std::lock_guard<std::mutex> lock(g_ai_mtx);
   if (g_ai_chns[AiChn].status == CHN_STATUS_BIND) {
-    g_ai_mtx.unlock();
     return -RK_ERR_AI_BUSY;
   }
 
   g_ai_chns[AiChn].rkmedia_flow.reset();
   RkmediaChnClearBuffer(&g_ai_chns[AiChn]);
+  g_ai_nodes[AiChn].clear();
   g_ai_chns[AiChn].status = CHN_STATUS_CLOSED;
-  g_ai_mtx.unlock();
   RKMEDIA_LOGI("%s: Disable AI[%d] End...\n", __func__, AiChn);
 
   return RK_ERR_SYS_OK;
@@ -5204,130 +5223,119 @@ RK_S32 RK_MPI_AI_DisableChn(AI_CHN AiChn) {
 
 RK_S32 RK_MPI_AI_SetVolume(AI_CHN AiChn, RK_S32 s32Volume) {
   if ((AiChn < 0) || (AiChn >= AI_MAX_CHN_NUM))
-    return RK_ERR_AI_INVALID_CHNID;
-  g_ai_mtx.lock();
+    return -RK_ERR_AI_INVALID_CHNID;
+  std::lock_guard<std::mutex> lock(g_ai_mtx);
   if (g_ai_chns[AiChn].status <= CHN_STATUS_READY) {
-    g_ai_mtx.unlock();
     return -RK_ERR_AI_NOTOPEN;
   }
-  g_ai_chns[AiChn].rkmedia_flow->Control(easymedia::S_ALSA_VOLUME, &s32Volume);
-  g_ai_mtx.unlock();
-  return RK_ERR_SYS_OK;
+  return g_ai_chns[AiChn].rkmedia_flow->Control(easymedia::S_ALSA_VOLUME, &s32Volume);
 }
 
 RK_S32 RK_MPI_AI_GetVolume(AI_CHN AiChn, RK_S32 *ps32Volume) {
   if ((AiChn < 0) || (AiChn >= AI_MAX_CHN_NUM))
-    return RK_ERR_AI_INVALID_CHNID;
-  g_ai_mtx.lock();
+    return -RK_ERR_AI_INVALID_CHNID;
+  if (!ps32Volume)
+    return -RK_ERR_SYS_NULL_PTR;
+  std::lock_guard<std::mutex> lock(g_ai_mtx);
   if (g_ai_chns[AiChn].status <= CHN_STATUS_READY) {
-    g_ai_mtx.unlock();
     return -RK_ERR_AI_NOTOPEN;
   }
-  g_ai_chns[AiChn].rkmedia_flow->Control(easymedia::G_ALSA_VOLUME, ps32Volume);
-  g_ai_mtx.unlock();
-  return RK_ERR_SYS_OK;
+  return g_ai_chns[AiChn].rkmedia_flow->Control(easymedia::G_ALSA_VOLUME, ps32Volume);
 }
 
 RK_S32 RK_MPI_AI_StartStream(AI_CHN AiChn) {
   if ((AiChn < 0) || (AiChn >= AI_MAX_CHN_NUM))
     return -RK_ERR_AI_INVALID_CHNID;
 
-  g_ai_mtx.lock();
+  std::lock_guard<std::mutex> lock(g_ai_mtx);
   if (g_ai_chns[AiChn].status < CHN_STATUS_OPEN) {
-    g_ai_mtx.unlock();
     return -RK_ERR_AI_BUSY;
   }
 
   if (!g_ai_chns[AiChn].rkmedia_flow) {
-    g_ai_mtx.unlock();
     return -RK_ERR_AI_NOTOPEN;
   }
 
   g_ai_chns[AiChn].rkmedia_flow->StartStream();
-  g_ai_mtx.unlock();
 
   return RK_ERR_SYS_OK;
 }
 
 RK_S32 RK_MPI_AI_EnableVqe(AI_CHN AiChn) {
   if ((AiChn < 0) || (AiChn >= AI_MAX_CHN_NUM))
-    return RK_ERR_AI_INVALID_CHNID;
-  g_ai_mtx.lock();
+    return -RK_ERR_AI_INVALID_CHNID;
+  std::lock_guard<std::mutex> lock(g_ai_mtx);
   if (g_ai_chns[AiChn].status <= CHN_STATUS_READY) {
-    g_ai_mtx.unlock();
     return -RK_ERR_AI_NOTOPEN;
   }
   RK_BOOL bEnable = RK_TRUE;
-  g_ai_chns[AiChn].rkmedia_flow->Control(easymedia::S_VQE_ENABLE, &bEnable);
-  g_ai_mtx.unlock();
-  return RK_ERR_SYS_OK;
+  return g_ai_chns[AiChn].rkmedia_flow->Control(easymedia::S_VQE_ENABLE, &bEnable);
 }
 
 RK_S32 RK_MPI_AI_DisableVqe(AI_CHN AiChn) {
   if ((AiChn < 0) || (AiChn >= AI_MAX_CHN_NUM))
-    return RK_ERR_AI_INVALID_CHNID;
-  g_ai_mtx.lock();
+    return -RK_ERR_AI_INVALID_CHNID;
+  std::lock_guard<std::mutex> lock(g_ai_mtx);
   if (g_ai_chns[AiChn].status <= CHN_STATUS_READY) {
-    g_ai_mtx.unlock();
     return -RK_ERR_AI_NOTOPEN;
   }
   RK_BOOL bEnable = RK_FALSE;
-  g_ai_chns[AiChn].rkmedia_flow->Control(easymedia::S_VQE_ENABLE, &bEnable);
-  g_ai_mtx.unlock();
-  return RK_ERR_SYS_OK;
+  return g_ai_chns[AiChn].rkmedia_flow->Control(easymedia::S_VQE_ENABLE, &bEnable);
 }
 
 RK_S32 RK_MPI_AI_SetTalkVqeAttr(AI_CHN AiChn,
                                 AI_TALKVQE_CONFIG_S *pstVqeConfig) {
   if ((AiChn < 0) || (AiChn >= AI_MAX_CHN_NUM))
-    return RK_ERR_AI_INVALID_CHNID;
-  g_ai_mtx.lock();
+    return -RK_ERR_AI_INVALID_CHNID;
+  if (!pstVqeConfig)
+    return -RK_ERR_SYS_NULL_PTR;
+  std::lock_guard<std::mutex> lock(g_ai_mtx);
   if (g_ai_chns[AiChn].status <= CHN_STATUS_READY) {
-    g_ai_mtx.unlock();
     return -RK_ERR_AI_NOTOPEN;
   }
-  VQE_CONFIG_S config;
+  VQE_CONFIG_S config = {};
   config.u32VQEMode = VQE_MODE_AI_TALK;
   config.stAiTalkConfig.u32OpenMask = pstVqeConfig->u32OpenMask;
   config.stAiTalkConfig.s32FrameSample = pstVqeConfig->s32FrameSample;
   config.stAiTalkConfig.s32WorkSampleRate = pstVqeConfig->s32WorkSampleRate;
-  strncpy(config.stAiTalkConfig.aParamFilePath, pstVqeConfig->aParamFilePath,
-          MAX_FILE_PATH_LEN - 1);
-  g_ai_chns[AiChn].rkmedia_flow->Control(easymedia::S_VQE_ATTR, &config);
-  g_ai_mtx.unlock();
-  return RK_ERR_SYS_OK;
+  CopyVqePath(config.stAiTalkConfig.aParamFilePath, pstVqeConfig->aParamFilePath);
+  return g_ai_chns[AiChn].rkmedia_flow->Control(easymedia::S_VQE_ATTR, &config);
 }
 
 RK_S32 RK_MPI_AI_GetTalkVqeAttr(AI_CHN AiChn,
                                 AI_TALKVQE_CONFIG_S *pstVqeConfig) {
   if ((AiChn < 0) || (AiChn >= AI_MAX_CHN_NUM))
-    return RK_ERR_AI_INVALID_CHNID;
-  g_ai_mtx.lock();
+    return -RK_ERR_AI_INVALID_CHNID;
+  if (!pstVqeConfig)
+    return -RK_ERR_SYS_NULL_PTR;
+  std::lock_guard<std::mutex> lock(g_ai_mtx);
   if (g_ai_chns[AiChn].status <= CHN_STATUS_READY) {
-    g_ai_mtx.unlock();
     return -RK_ERR_AI_NOTOPEN;
   }
-  VQE_CONFIG_S config;
-  g_ai_chns[AiChn].rkmedia_flow->Control(easymedia::G_VQE_ATTR, &config);
+  VQE_CONFIG_S config = {};
+  int ret = g_ai_chns[AiChn].rkmedia_flow->Control(easymedia::G_VQE_ATTR, &config);
+  if (ret)
+    return ret;
+  if (config.u32VQEMode != VQE_MODE_AI_TALK)
+    return -RK_ERR_SYS_ILLEGAL_PARAM;
   pstVqeConfig->u32OpenMask = config.stAiTalkConfig.u32OpenMask;
   pstVqeConfig->s32FrameSample = config.stAiTalkConfig.s32FrameSample;
   pstVqeConfig->s32WorkSampleRate = config.stAiTalkConfig.s32WorkSampleRate;
-  strncpy(pstVqeConfig->aParamFilePath, config.stAiTalkConfig.aParamFilePath,
-          MAX_FILE_PATH_LEN - 1);
-  g_ai_mtx.unlock();
+  CopyVqePath(pstVqeConfig->aParamFilePath, config.stAiTalkConfig.aParamFilePath);
   return RK_ERR_SYS_OK;
 }
 
 RK_S32 RK_MPI_AI_SetRecordVqeAttr(AI_CHN AiChn,
                                   AI_RECORDVQE_CONFIG_S *pstVqeConfig) {
   if ((AiChn < 0) || (AiChn >= AI_MAX_CHN_NUM))
-    return RK_ERR_AI_INVALID_CHNID;
-  g_ai_mtx.lock();
+    return -RK_ERR_AI_INVALID_CHNID;
+  if (!pstVqeConfig)
+    return -RK_ERR_SYS_NULL_PTR;
+  std::lock_guard<std::mutex> lock(g_ai_mtx);
   if (g_ai_chns[AiChn].status <= CHN_STATUS_READY) {
-    g_ai_mtx.unlock();
     return -RK_ERR_AI_NOTOPEN;
   }
-  VQE_CONFIG_S config;
+  VQE_CONFIG_S config = {};
   config.u32VQEMode = VQE_MODE_AI_RECORD;
   config.stAiRecordConfig.u32OpenMask = pstVqeConfig->u32OpenMask;
   config.stAiRecordConfig.s32FrameSample = pstVqeConfig->s32FrameSample;
@@ -5337,22 +5345,25 @@ RK_S32 RK_MPI_AI_SetRecordVqeAttr(AI_CHN AiChn,
   config.stAiRecordConfig.stAnrConfig.fGmin = pstVqeConfig->stAnrConfig.fGmin;
   config.stAiRecordConfig.stAnrConfig.fNoiseFactor =
       pstVqeConfig->stAnrConfig.fNoiseFactor;
-  g_ai_chns[AiChn].rkmedia_flow->Control(easymedia::S_VQE_ATTR, &config);
-  g_ai_mtx.unlock();
-  return RK_ERR_SYS_OK;
+  return g_ai_chns[AiChn].rkmedia_flow->Control(easymedia::S_VQE_ATTR, &config);
 }
 
 RK_S32 RK_MPI_AI_GetRecordVqeAttr(AI_CHN AiChn,
                                   AI_RECORDVQE_CONFIG_S *pstVqeConfig) {
   if ((AiChn < 0) || (AiChn >= AI_MAX_CHN_NUM))
-    return RK_ERR_AI_INVALID_CHNID;
-  g_ai_mtx.lock();
+    return -RK_ERR_AI_INVALID_CHNID;
+  if (!pstVqeConfig)
+    return -RK_ERR_SYS_NULL_PTR;
+  std::lock_guard<std::mutex> lock(g_ai_mtx);
   if (g_ai_chns[AiChn].status <= CHN_STATUS_READY) {
-    g_ai_mtx.unlock();
     return -RK_ERR_AI_NOTOPEN;
   }
-  VQE_CONFIG_S config;
-  g_ai_chns[AiChn].rkmedia_flow->Control(easymedia::G_VQE_ATTR, &config);
+  VQE_CONFIG_S config = {};
+  int ret = g_ai_chns[AiChn].rkmedia_flow->Control(easymedia::G_VQE_ATTR, &config);
+  if (ret)
+    return ret;
+  if (config.u32VQEMode != VQE_MODE_AI_RECORD)
+    return -RK_ERR_SYS_ILLEGAL_PARAM;
   pstVqeConfig->u32OpenMask = config.stAiRecordConfig.u32OpenMask;
   pstVqeConfig->s32FrameSample = config.stAiRecordConfig.s32FrameSample;
   pstVqeConfig->s32WorkSampleRate = config.stAiRecordConfig.s32WorkSampleRate;
@@ -5361,7 +5372,6 @@ RK_S32 RK_MPI_AI_GetRecordVqeAttr(AI_CHN AiChn,
   pstVqeConfig->stAnrConfig.fGmin = config.stAiRecordConfig.stAnrConfig.fGmin;
   pstVqeConfig->stAnrConfig.fNoiseFactor =
       config.stAiRecordConfig.stAnrConfig.fNoiseFactor;
-  g_ai_mtx.unlock();
   return RK_ERR_SYS_OK;
 }
 /********************************************************************
@@ -5371,30 +5381,32 @@ RK_S32 RK_MPI_AO_SetChnAttr(AO_CHN AoChn, const AO_CHN_ATTR_S *pstAttr) {
   if ((AoChn < 0) || (AoChn >= AO_MAX_CHN_NUM))
     return -RK_ERR_AO_INVALID_CHNID;
 
-  g_ao_mtx.lock();
+  std::lock_guard<std::mutex> lock(g_ao_mtx);
   if (!pstAttr || !pstAttr->pcAudioNode)
     return -RK_ERR_SYS_NOT_PERM;
+  if (!ValidAudioAttr(*pstAttr))
+    return -RK_ERR_SYS_ILLEGAL_PARAM;
 
   if (g_ao_chns[AoChn].status != CHN_STATUS_CLOSED) {
-    g_ao_mtx.unlock();
-    return -RK_ERR_AI_BUSY;
+    return -RK_ERR_AO_BUSY;
   }
 
-  memcpy(&g_ao_chns[AoChn].ao_attr.attr, pstAttr, sizeof(AO_CHN_ATTR_S));
+  auto &attr = g_ao_chns[AoChn].ao_attr.attr;
+  g_ao_nodes[AoChn] = pstAttr->pcAudioNode;
+  attr = *pstAttr;
+  attr.pcAudioNode = nullptr;
   g_ao_chns[AoChn].status = CHN_STATUS_READY;
 
-  g_ao_mtx.unlock();
   return RK_ERR_SYS_OK;
 }
 
 RK_S32 RK_MPI_AO_EnableChn(AO_CHN AoChn) {
   if ((AoChn < 0) || (AoChn >= AO_MAX_CHN_NUM))
     return -RK_ERR_AO_INVALID_CHNID;
-  g_ao_mtx.lock();
+  std::lock_guard<std::mutex> lock(g_ao_mtx);
   if (g_ao_chns[AoChn].status != CHN_STATUS_READY) {
-    g_ao_mtx.unlock();
-    return (g_ao_chns[AoChn].status > CHN_STATUS_READY) ? -RK_ERR_VO_EXIST
-                                                        : -RK_ERR_VO_NOT_CONFIG;
+    return (g_ao_chns[AoChn].status > CHN_STATUS_READY) ? -RK_ERR_AO_BUSY
+                                                        : -RK_ERR_AO_NOTREADY;
   }
 
   RKMEDIA_LOGI("%s: Enable AO[%d] Start...\n", __func__, AoChn);
@@ -5404,15 +5416,13 @@ RK_S32 RK_MPI_AO_EnableChn(AO_CHN AoChn) {
   info.nb_samples = g_ao_chns[AoChn].ao_attr.attr.u32NbSamples;
   info.sample_rate = g_ao_chns[AoChn].ao_attr.attr.u32SampleRate;
   g_ao_chns[AoChn].rkmedia_flow =
-      create_alsa_flow(g_ao_chns[AoChn].ao_attr.attr.pcAudioNode, info,
+      create_alsa_flow(g_ao_nodes[AoChn], info,
                        RK_FALSE, AI_LAYOUT_NORMAL);
   if (!g_ao_chns[AoChn].rkmedia_flow) {
-    g_ao_mtx.unlock();
     return -RK_ERR_AO_BUSY;
   }
   g_ao_chns[AoChn].status = CHN_STATUS_OPEN;
   RkmediaChnInitBuffer(&g_ao_chns[AoChn]);
-  g_ao_mtx.unlock();
   RKMEDIA_LOGI("%s: Enable AO[%d] End...\n", __func__, AoChn);
 
   return RK_ERR_SYS_OK;
@@ -5422,16 +5432,15 @@ RK_S32 RK_MPI_AO_DisableChn(AO_CHN AoChn) {
   if ((AoChn < 0) || (AoChn >= AO_MAX_CHN_NUM))
     return -RK_ERR_AO_INVALID_CHNID;
 
-  g_ao_mtx.lock();
+  std::lock_guard<std::mutex> lock(g_ao_mtx);
   if (g_ao_chns[AoChn].status == CHN_STATUS_BIND) {
-    g_ao_mtx.unlock();
     return -RK_ERR_AO_BUSY;
   }
   RKMEDIA_LOGI("%s: Disable AO[%d] Start...\n", __func__, AoChn);
   g_ao_chns[AoChn].rkmedia_flow.reset();
   RkmediaChnClearBuffer(&g_ao_chns[AoChn]);
+  g_ao_nodes[AoChn].clear();
   g_ao_chns[AoChn].status = CHN_STATUS_CLOSED;
-  g_ao_mtx.unlock();
   RKMEDIA_LOGI("%s: Disable AO[%d] End...\n", __func__, AoChn);
 
   return RK_ERR_SYS_OK;
@@ -5444,10 +5453,9 @@ RK_S32 RK_MPI_AO_QueryChnStat(AO_CHN AoChn, AO_CHN_STATE_S *pstStatus) {
   if (!pstStatus)
     return -RK_ERR_AO_ILLEGAL_PARAM;
 
-  g_ao_mtx.lock();
+  std::lock_guard<std::mutex> lock(g_ao_mtx);
   if ((g_ao_chns[AoChn].status < CHN_STATUS_OPEN) ||
       (!g_ao_chns[AoChn].rkmedia_flow)) {
-    g_ao_mtx.unlock();
     return -RK_ERR_AO_BUSY;
   }
 
@@ -5456,7 +5464,6 @@ RK_S32 RK_MPI_AO_QueryChnStat(AO_CHN AoChn, AO_CHN_STATE_S *pstStatus) {
   RK_U32 u32BufferFreeCnt = 0;
   g_ao_chns[AoChn].rkmedia_flow->GetCachedBufferNum(u32BufferTotalCnt,
                                                     u32BufferUsedCnt);
-  g_ao_mtx.unlock();
 
   u32BufferFreeCnt = u32BufferTotalCnt - u32BufferUsedCnt;
   pstStatus->u32ChnTotalNum = u32BufferTotalCnt;
@@ -5470,110 +5477,99 @@ RK_S32 RK_MPI_AO_ClearChnBuf(AO_CHN AoChn) {
   if ((AoChn < 0) || (AoChn >= AO_MAX_CHN_NUM))
     return -RK_ERR_AO_INVALID_CHNID;
 
-  g_ao_mtx.lock();
+  std::lock_guard<std::mutex> lock(g_ao_mtx);
   if ((g_ao_chns[AoChn].status < CHN_STATUS_OPEN) ||
       (!g_ao_chns[AoChn].rkmedia_flow)) {
-    g_ao_mtx.unlock();
     return -RK_ERR_AO_BUSY;
   }
 
   g_ao_chns[AoChn].rkmedia_flow->ClearCachedBuffers();
-  g_ao_mtx.unlock();
 
   return RK_ERR_SYS_OK;
 }
 
 RK_S32 RK_MPI_AO_SetVolume(AO_CHN AoChn, RK_S32 s32Volume) {
   if ((AoChn < 0) || (AoChn >= AO_MAX_CHN_NUM))
-    return RK_ERR_AO_INVALID_CHNID;
-  g_ao_mtx.lock();
+    return -RK_ERR_AO_INVALID_CHNID;
+  std::lock_guard<std::mutex> lock(g_ao_mtx);
   if (g_ao_chns[AoChn].status <= CHN_STATUS_READY) {
-    g_ao_mtx.unlock();
     return -RK_ERR_AO_NOTOPEN;
   }
-  g_ao_chns[AoChn].rkmedia_flow->Control(easymedia::S_ALSA_VOLUME, &s32Volume);
-  g_ao_mtx.unlock();
-  return RK_ERR_SYS_OK;
+  return g_ao_chns[AoChn].rkmedia_flow->Control(easymedia::S_ALSA_VOLUME, &s32Volume);
 }
 
 RK_S32 RK_MPI_AO_GetVolume(AO_CHN AoChn, RK_S32 *ps32Volume) {
   if ((AoChn < 0) || (AoChn >= AO_MAX_CHN_NUM))
-    return RK_ERR_AO_INVALID_CHNID;
-  g_ao_mtx.lock();
+    return -RK_ERR_AO_INVALID_CHNID;
+  if (!ps32Volume)
+    return -RK_ERR_SYS_NULL_PTR;
+  std::lock_guard<std::mutex> lock(g_ao_mtx);
   if (g_ao_chns[AoChn].status <= CHN_STATUS_READY) {
-    g_ao_mtx.unlock();
     return -RK_ERR_AO_NOTOPEN;
   }
-  g_ao_chns[AoChn].rkmedia_flow->Control(easymedia::G_ALSA_VOLUME, ps32Volume);
-  g_ao_mtx.unlock();
-  return RK_ERR_SYS_OK;
+  return g_ao_chns[AoChn].rkmedia_flow->Control(easymedia::G_ALSA_VOLUME, ps32Volume);
 }
 
 RK_S32 RK_MPI_AO_EnableVqe(AO_CHN AoChn) {
   if ((AoChn < 0) || (AoChn >= AO_MAX_CHN_NUM))
-    return RK_ERR_AO_INVALID_CHNID;
-  g_ao_mtx.lock();
+    return -RK_ERR_AO_INVALID_CHNID;
+  std::lock_guard<std::mutex> lock(g_ao_mtx);
   if (g_ao_chns[AoChn].status <= CHN_STATUS_READY) {
-    g_ao_mtx.unlock();
     return -RK_ERR_AO_NOTOPEN;
   }
   RK_BOOL bEnable = RK_TRUE;
-  g_ao_chns[AoChn].rkmedia_flow->Control(easymedia::S_VQE_ENABLE, &bEnable);
-  g_ao_mtx.unlock();
-  return RK_ERR_SYS_OK;
+  return g_ao_chns[AoChn].rkmedia_flow->Control(easymedia::S_VQE_ENABLE, &bEnable);
 }
 
 RK_S32 RK_MPI_AO_DisableVqe(AO_CHN AoChn) {
   if ((AoChn < 0) || (AoChn >= AO_MAX_CHN_NUM))
-    return RK_ERR_AO_INVALID_CHNID;
-  g_ao_mtx.lock();
+    return -RK_ERR_AO_INVALID_CHNID;
+  std::lock_guard<std::mutex> lock(g_ao_mtx);
   if (g_ao_chns[AoChn].status <= CHN_STATUS_READY) {
-    g_ao_mtx.unlock();
     return -RK_ERR_AO_NOTOPEN;
   }
   RK_BOOL bEnable = RK_FALSE;
-  g_ao_chns[AoChn].rkmedia_flow->Control(easymedia::S_VQE_ENABLE, &bEnable);
-  g_ao_mtx.unlock();
-  return RK_ERR_SYS_OK;
+  return g_ao_chns[AoChn].rkmedia_flow->Control(easymedia::S_VQE_ENABLE, &bEnable);
 }
 
 RK_S32 RK_MPI_AO_SetVqeAttr(AO_CHN AoChn, AO_VQE_CONFIG_S *pstVqeConfig) {
   if ((AoChn < 0) || (AoChn >= AO_MAX_CHN_NUM))
-    return RK_ERR_AO_INVALID_CHNID;
-  g_ao_mtx.lock();
+    return -RK_ERR_AO_INVALID_CHNID;
+  if (!pstVqeConfig)
+    return -RK_ERR_SYS_NULL_PTR;
+  std::lock_guard<std::mutex> lock(g_ao_mtx);
   if (g_ao_chns[AoChn].status <= CHN_STATUS_READY) {
-    g_ao_mtx.unlock();
     return -RK_ERR_AO_NOTOPEN;
   }
-  VQE_CONFIG_S config;
+  VQE_CONFIG_S config = {};
   config.u32VQEMode = VQE_MODE_AO;
   config.stAoConfig.u32OpenMask = pstVqeConfig->u32OpenMask;
   config.stAoConfig.s32FrameSample = pstVqeConfig->s32FrameSample;
   config.stAoConfig.s32WorkSampleRate = pstVqeConfig->s32WorkSampleRate;
-  strncpy(config.stAoConfig.aParamFilePath, pstVqeConfig->aParamFilePath,
-          MAX_FILE_PATH_LEN - 1);
-  g_ao_chns[AoChn].rkmedia_flow->Control(easymedia::S_VQE_ATTR, &config);
-  g_ao_mtx.unlock();
-  return RK_ERR_SYS_OK;
+  CopyVqePath(config.stAoConfig.aParamFilePath, pstVqeConfig->aParamFilePath);
+  return g_ao_chns[AoChn].rkmedia_flow->Control(easymedia::S_VQE_ATTR, &config);
 }
 
 RK_S32 RK_MPI_AO_GetVqeAttr(AO_CHN AoChn, AO_VQE_CONFIG_S *pstVqeConfig) {
   if ((AoChn < 0) || (AoChn >= AO_MAX_CHN_NUM))
-    return RK_ERR_AO_INVALID_CHNID;
-  g_ao_mtx.lock();
+    return -RK_ERR_AO_INVALID_CHNID;
+  if (!pstVqeConfig)
+    return -RK_ERR_SYS_NULL_PTR;
+  std::lock_guard<std::mutex> lock(g_ao_mtx);
   if (g_ao_chns[AoChn].status <= CHN_STATUS_READY) {
-    g_ao_mtx.unlock();
     return -RK_ERR_AO_NOTOPEN;
   }
 
-  VQE_CONFIG_S config;
-  g_ao_chns[AoChn].rkmedia_flow->Control(easymedia::G_VQE_ATTR, &config);
+  VQE_CONFIG_S config = {};
+  int ret = g_ao_chns[AoChn].rkmedia_flow->Control(easymedia::G_VQE_ATTR, &config);
+  if (ret)
+    return ret;
+  if (config.u32VQEMode != VQE_MODE_AO)
+    return -RK_ERR_SYS_ILLEGAL_PARAM;
   pstVqeConfig->u32OpenMask = config.stAoConfig.u32OpenMask;
   pstVqeConfig->s32FrameSample = config.stAoConfig.s32FrameSample;
   pstVqeConfig->s32WorkSampleRate = config.stAoConfig.s32WorkSampleRate;
-  strncpy(pstVqeConfig->aParamFilePath, config.stAoConfig.aParamFilePath,
-          MAX_FILE_PATH_LEN - 1);
-  g_ao_mtx.unlock();
+  CopyVqePath(pstVqeConfig->aParamFilePath, config.stAoConfig.aParamFilePath);
   return RK_ERR_SYS_OK;
 }
 

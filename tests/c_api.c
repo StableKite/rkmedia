@@ -33,6 +33,52 @@ static void test_channels(void) {
   CHECK(RK_MPI_LOG_GetLevelConf(NULL) != 0);
 }
 
+static void test_audio_attributes(void) {
+  char device[] = "null";
+  AI_CHN_ATTR_S ai = {device, RK_SAMPLE_FMT_S16, 1, 16000, 256, AI_LAYOUT_NORMAL};
+  AO_CHN_ATTR_S ao = {device, RK_SAMPLE_FMT_S16, 1, 16000, 256};
+  CHECK(RK_MPI_AI_SetChnAttr(0, NULL) != 0);
+  CHECK(RK_MPI_AO_SetChnAttr(0, NULL) != 0);
+  CHECK(RK_MPI_AI_GetVolume(0, NULL) == -RK_ERR_SYS_NULL_PTR);
+  CHECK(RK_MPI_AO_GetVolume(0, NULL) == -RK_ERR_SYS_NULL_PTR);
+  CHECK(RK_MPI_AI_SetTalkVqeAttr(0, NULL) == -RK_ERR_SYS_NULL_PTR);
+  CHECK(RK_MPI_AI_GetTalkVqeAttr(0, NULL) == -RK_ERR_SYS_NULL_PTR);
+  CHECK(RK_MPI_AI_SetRecordVqeAttr(0, NULL) == -RK_ERR_SYS_NULL_PTR);
+  CHECK(RK_MPI_AI_GetRecordVqeAttr(0, NULL) == -RK_ERR_SYS_NULL_PTR);
+  CHECK(RK_MPI_AO_SetVqeAttr(0, NULL) == -RK_ERR_SYS_NULL_PTR);
+  CHECK(RK_MPI_AO_GetVqeAttr(0, NULL) == -RK_ERR_SYS_NULL_PTR);
+  CHECK(RK_MPI_AO_EnableChn(0) == -RK_ERR_AO_NOTREADY);
+  CHECK(!RK_MPI_AI_SetChnAttr(0, &ai));
+  CHECK(!RK_MPI_AO_SetChnAttr(0, &ao));
+  CHECK(RK_MPI_AI_SetChnAttr(0, &ai) == -RK_ERR_AI_BUSY);
+  CHECK(RK_MPI_AO_SetChnAttr(0, &ao) == -RK_ERR_AO_BUSY);
+#ifdef RKMEDIA_TEST_ALSA
+  // Configuration must own the device name across API calls.
+  device[0] = 'x';
+  CHECK(!RK_MPI_AI_EnableChn(0));
+  CHECK(!RK_MPI_AO_EnableChn(0));
+  AO_CHN_STATE_S status;
+  CHECK(!RK_MPI_AO_QueryChnStat(0, &status));
+  CHECK(status.u32ChnBusyNum + status.u32ChnFreeNum == status.u32ChnTotalNum);
+  CHECK(!RK_MPI_AO_ClearChnBuf(0));
+#ifndef AUDIO_ALGORITHM_ENABLE
+  AI_TALKVQE_CONFIG_S talk = {0};
+  AO_VQE_CONFIG_S play = {0};
+  talk.u32OpenMask = 7;
+  play.u32OpenMask = 3;
+  CHECK(RK_MPI_AI_GetTalkVqeAttr(0, &talk) != 0 && talk.u32OpenMask == 7);
+  CHECK(RK_MPI_AO_GetVqeAttr(0, &play) != 0 && play.u32OpenMask == 3);
+#endif
+  CHECK(!RK_MPI_AI_StartStream(0));
+  MEDIA_BUFFER frame = RK_MPI_SYS_GetMediaBuffer(RK_ID_AI, 0, 1000);
+  CHECK(frame && RK_MPI_MB_GetSize(frame) == 512);
+  CHECK(!RK_MPI_SYS_SendMediaBuffer(RK_ID_AO, 0, frame));
+  CHECK(!RK_MPI_MB_ReleaseBuffer(frame));
+#endif
+  CHECK(!RK_MPI_AI_DisableChn(0));
+  CHECK(!RK_MPI_AO_DisableChn(0));
+}
+
 static void test_buffers(void) {
   CHECK(!RK_MPI_MB_Copy(NULL, RK_TRUE));
   MEDIA_BUFFER mb = RK_MPI_MB_CreateBuffer(64, RK_FALSE, 0);
@@ -83,6 +129,7 @@ static void test_buffers(void) {
 
 int main(void) {
   test_channels();
+  test_audio_attributes();
   test_buffers();
   return 0;
 }

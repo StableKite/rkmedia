@@ -9,6 +9,7 @@
 #include <pthread.h>
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <mutex>
 
@@ -44,6 +45,10 @@ public:
   virtual void unlock() override;
   virtual void wait() override;
   virtual void notify() override;
+  template <typename Predicate>
+  void wait_until(std::chrono::steady_clock::time_point deadline, Predicate done) {
+    cond.wait_until(mtx, deadline, done);
+  }
 
 private:
   std::mutex mtx;

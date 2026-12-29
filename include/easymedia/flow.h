@@ -100,7 +100,15 @@ public:
   void RemoveDownFlow(std::shared_ptr<Flow> down);
 
   void SendInput(std::shared_ptr<MediaBuffer> &input, int in_slot_index);
-  void SetDisable() { enable = false; }
+  void SetDisable() {
+    AutoLockMutex guard(cond_mtx);
+    enable = false;
+    cond_mtx.notify();
+    if (source_start_cond_mtx) {
+      AutoLockMutex source_guard(*source_start_cond_mtx);
+      source_start_cond_mtx->notify();
+    }
+  }
 
   // The Control must be called in the same thread to that create flow
   virtual int Control(unsigned long int request _UNUSED, ...) { return -1; }
@@ -152,6 +160,7 @@ public:
     user_callback_ = callback;
   }
   void SetOutputCallBack(CallBackHandler handler, OutputCallBack callback) {
+    AutoLockMutex guard(cond_mtx);
     out_handler_ = handler;
     out_callback_ = callback;
   }
@@ -174,6 +183,7 @@ public:
       out = -1;
     }
 
+    AutoLockMutex guard(cond_mtx);
     fps_in = in;
     fps_out = out;
     // reset fps cnt for new fps cfg.
@@ -182,6 +192,7 @@ public:
   }
 
   int GetInputFpsControl(int &in, int &out) {
+    AutoLockMutex guard(cond_mtx);
     in = fps_in;
     out = fps_out;
     return 0;
@@ -238,9 +249,9 @@ protected:
     void ASyncSendInputCommonBehavior(std::shared_ptr<MediaBuffer> &input);
     void ASyncSendInputAtomicBehavior(std::shared_ptr<MediaBuffer> &input);
     // behavior when input list exceed max_cache_num
-    bool ASyncFullBlockingBehavior(volatile bool &pred);
-    bool ASyncFullDropFrontBehavior(volatile bool &pred);
-    bool ASyncFullDropCurrentBehavior(volatile bool &pred);
+    bool ASyncFullBlockingBehavior(volatile bool &drop_front);
+    bool ASyncFullDropFrontBehavior(volatile bool &drop_front);
+    bool ASyncFullDropCurrentBehavior(volatile bool &drop_front);
 
   public:
     Input() : valid(false), flow(nullptr), fetch_block(true) {}
@@ -305,8 +316,9 @@ public:
   int fps_cnt; // Used for frame rate statistics
 
 private:
-  volatile bool enable;
-  volatile bool quit;
+  void UpdateDownFlowCount();
+  std::atomic<bool> enable;
+  std::atomic<bool> quit;
   ConditionLockMutex cond_mtx;
 
   // event handler
@@ -331,7 +343,7 @@ private:
   std::string flow_tag;
 
   // Control the number of executions of threads inside Flow
-  int run_times;
+  std::atomic<int> run_times;
 
   DEFINE_ERR_GETSET()
   DECLARE_PART_FINAL_EXPOSE_PRODUCT(Flow)

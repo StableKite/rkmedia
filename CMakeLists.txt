@@ -116,17 +116,19 @@ if("${CMAKE_CXX_COMPILER_ID}" STREQUAL "GNU")
 endif()
 
 if(CLANG)
-  # treat clang roughly like gcc
+  # Treat Clang like GCC, retaining NaN and infinity checks for parameters.
   set(GCC true)
   add_definitions(-Wall
                   -Wextra
                   -Wshadow
-                  -ffast-math)
+                  -ffast-math
+                  -fno-finite-math-only)
 elseif(CMAKE_COMPILER_IS_GNUCXX)
   add_definitions(-Wall
                   -Wextra
                   -Wshadow
-                  -ffast-math)
+                  -ffast-math
+                  -fno-finite-math-only)
   check_cxx_compiler_flag(-Wno-narrowing GCC_HAS_NO_NARROWING)
   check_cxx_compiler_flag(-mstackrealign GCC_HAS_STACK_REALIGN)
   if(GCC_HAS_STACK_REALIGN)

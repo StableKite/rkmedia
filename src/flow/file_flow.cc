@@ -27,7 +27,7 @@ private:
   ImageInfo info = {};
   int fps;
   int loop_time;
-  bool loop;
+  std::atomic<bool> loop;
   std::thread *read_thread;
 };
 
@@ -76,6 +76,7 @@ FileReadFlow::FileReadFlow(const char *param)
     SetError(-EINVAL);
     return;
   }
+  SetFlowTag("FileReadFlow");
   loop = true;
   read_thread = new std::thread(&FileReadFlow::ReadThreadRun, this);
   if (!read_thread) {
@@ -83,7 +84,6 @@ FileReadFlow::FileReadFlow(const char *param)
     SetError(-EINVAL);
     return;
   }
-  SetFlowTag("FileReadFlow");
 }
 
 FileReadFlow::~FileReadFlow() {
@@ -101,7 +101,7 @@ FileReadFlow::~FileReadFlow() {
 
 void FileReadFlow::ReadThreadRun() {
   source_start_cond_mtx->lock();
-  if (down_flow_num == 0)
+  while (loop && waite_down_flow && down_flow_num == 0 && IsEnable())
     source_start_cond_mtx->wait();
   source_start_cond_mtx->unlock();
   AutoPrintLine apl(__func__);
@@ -110,7 +110,7 @@ void FileReadFlow::ReadThreadRun() {
   if (!alloc_size && is_image) {
     alloc_size = CalPixFmtSize(info.pix_fmt, info.width, info.height, 16);
   }
-  while (loop) {
+  while (loop && IsEnable()) {
     if (fstream->Eof()) {
       if (loop_time-- > 0) {
         fstream->Seek(0, SEEK_SET);
@@ -154,10 +154,8 @@ void FileReadFlow::ReadThreadRun() {
     }
     buffer->SetUSTimeStamp(gettimeofday());
     SendInput(buffer, 0);
-    if (fps != 0) {
-      static int interval = 1000 / fps;
-      msleep(interval);
-    }
+    if (fps > 0)
+      msleep(1000 / fps);
   }
 }
 

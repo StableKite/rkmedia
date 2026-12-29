@@ -32,7 +32,7 @@ public:
 
 private:
   void ReadThreadRun();
-  bool loop;
+  std::atomic<bool> loop;
   std::thread *read_thread;
   std::shared_ptr<Stream> stream;
   std::string tag;
@@ -61,6 +61,7 @@ SourceStreamFlow::SourceStreamFlow(const char *param)
     SetError(-EINVAL);
     return;
   }
+  SetFlowTag(tag);
   loop = true;
   read_thread = new std::thread(&SourceStreamFlow::ReadThreadRun, this);
   if (!read_thread) {
@@ -68,7 +69,6 @@ SourceStreamFlow::SourceStreamFlow(const char *param)
     SetError(-EINVAL);
     return;
   }
-  SetFlowTag(tag);
 }
 
 SourceStreamFlow::~SourceStreamFlow() {
@@ -80,7 +80,6 @@ SourceStreamFlow::~SourceStreamFlow() {
   RKMEDIA_LOGI("#SourceStreamFlow[%s]: stream off....\n", GetFlowTag());
   if (read_thread) {
     source_start_cond_mtx->lock();
-    loop = false;
     source_start_cond_mtx->notify();
     source_start_cond_mtx->unlock();
     read_thread->join();
@@ -96,13 +95,10 @@ SourceStreamFlow::~SourceStreamFlow() {
 void SourceStreamFlow::ReadThreadRun() {
   prctl(PR_SET_NAME, this->tag.c_str());
   source_start_cond_mtx->lock();
-  if (waite_down_flow) {
-    if (down_flow_num == 0 && IsEnable()) {
-      source_start_cond_mtx->wait();
-    }
-  }
+  while (loop && waite_down_flow && down_flow_num == 0 && IsEnable())
+    source_start_cond_mtx->wait();
   source_start_cond_mtx->unlock();
-  while (loop) {
+  while (loop && IsEnable()) {
     if (stream->Eof()) {
       // TODO: tell that I reach eof
       SetDisable();

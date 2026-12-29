@@ -62,13 +62,13 @@ OutPutStreamFlow::OutPutStreamFlow(const char *param) {
   sm.process = send_buffer;
   std::string tag = "OutputStreamFlow:";
   tag.append(stream_name);
+  out_stream = std::move(stream);
+  SetFlowTag(tag);
   if (!InstallSlotMap(sm, tag, -1)) {
     RKMEDIA_LOGI("Fail to InstallSlotMap for %s\n", tag.c_str());
     SetError(-EINVAL);
     return;
   }
-  out_stream = stream;
-  SetFlowTag(tag);
 }
 
 bool send_buffer(Flow *f, MediaBufferVector &input_vector) {
