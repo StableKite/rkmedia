@@ -25,7 +25,7 @@ public:
   NewMuxerStream(const MediaConfig &mc,
                  const std::shared_ptr<MediaBuffer> &enc_extra_data,
                  int &stream_no) override;
-  virtual std::shared_ptr<MediaBuffer> WriteHeader(int stream_no);
+  virtual std::shared_ptr<MediaBuffer> WriteHeader(int stream_no) override;
   virtual std::shared_ptr<MediaBuffer>
   Write(std::shared_ptr<MediaBuffer> orig_data, int stream_no) override;
 

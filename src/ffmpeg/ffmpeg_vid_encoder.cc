@@ -3,8 +3,6 @@
 // found in the LICENSE file.
 #include "ffmpeg_vid_encoder.h"
 
-#include <unordered_map>
-
 #include "buffer.h"
 #include "encoder.h"
 #include "ffmpeg_utils.h"
@@ -23,7 +21,9 @@ extern "C" {
 
 namespace easymedia {
 
-FFMpegVideoEncoder::FFMpegVideoEncoder(const char *param) {
+FFMpegVideoEncoder::FFMpegVideoEncoder(const char *param)
+    : CodecId_(AV_CODEC_ID_NONE), Codec_(nullptr), Context_(nullptr),
+      frame(nullptr) {
   std::map<std::string, std::string> params;
   std::list<std::pair<const std::string, std::string &>> req_list;
   req_list.push_back(std::pair<const std::string, std::string &>(
@@ -36,7 +36,6 @@ FFMpegVideoEncoder::FFMpegVideoEncoder(const char *param) {
 FFMpegVideoEncoder::~FFMpegVideoEncoder() {
   avcodec_free_context(&Context_);
   av_frame_free(&frame);
-  av_packet_free(&pkt);
 }
 
 bool FFMpegVideoEncoder::InitConfig(const MediaConfig &cfg) {
@@ -52,12 +51,15 @@ bool FFMpegVideoEncoder::InitConfig(const MediaConfig &cfg) {
   Context_->level = cfg.vid_cfg.level;
 
   Context_->bit_rate = cfg.vid_cfg.bit_rate;
-  if (!strncmp("cbr", cfg.vid_cfg.rc_mode, 3)) {
+  if (cfg.vid_cfg.rc_mode && !strncmp("cbr", cfg.vid_cfg.rc_mode, 3)) {
     Context_->rc_max_rate = cfg.vid_cfg.bit_rate;
     Context_->rc_min_rate = cfg.vid_cfg.bit_rate;
   }
-  Context_->time_base = AVRational{1, cfg.vid_cfg.frame_rate};
-  Context_->framerate = AVRational{cfg.vid_cfg.frame_rate, 1};
+  if (cfg.vid_cfg.frame_rate <= 0)
+    return false;
+  const int den = cfg.vid_cfg.frame_rate_den > 0 ? cfg.vid_cfg.frame_rate_den : 1;
+  Context_->time_base = AVRational{den, cfg.vid_cfg.frame_rate};
+  Context_->framerate = AVRational{cfg.vid_cfg.frame_rate, den};
   Context_->gop_size = cfg.vid_cfg.gop_size;
   Context_->max_b_frames = 2;
 
@@ -72,7 +74,8 @@ bool FFMpegVideoEncoder::InitConfig(const MediaConfig &cfg) {
   }
 
   frame = av_frame_alloc();
-  pkt = av_packet_alloc();
+  if (!frame)
+    return false;
 
   frame->format = Context_->pix_fmt;
   frame->width = Context_->width;
@@ -81,7 +84,7 @@ bool FFMpegVideoEncoder::InitConfig(const MediaConfig &cfg) {
   return true;
 }
 
-bool FFMpegVideoEncoder::FFMpegVideoEncoder::Init() {
+bool FFMpegVideoEncoder::Init() {
   if (OutputType_.empty()) {
     RKMEDIA_LOGI("missing %s\n", KEY_OUTPUTDATATYPE);
     return false;
@@ -123,89 +126,56 @@ int FFMpegVideoEncoder::Process(const std::shared_ptr<MediaBuffer> &input,
 }
 
 int FFMpegVideoEncoder::SendInput(const std::shared_ptr<MediaBuffer> &input) {
-  int ret = 0;
-#if 0
-  ret = av_frame_make_writable(frame);
-  if (ret < 0) {
-    fprintf(stderr, "Could not mark the video frame data writable\n");
-    return -1;
-  }
-#endif
+  if (!input || !input->IsValid())
+    return avcodec_send_frame(Context_, nullptr);
 
-  if (input->GetValidSize() > 0) {
-#if 1
-    frame->data[0] = (uint8_t *)input->GetPtr();
-    frame->data[1] =
-        (uint8_t *)(input->GetPtr()) + frame->width * frame->height;
-    frame->data[2] = (uint8_t *)(input->GetPtr()) +
-                     frame->width * frame->height +
-                     frame->width * frame->height / 4;
-#else
-    memcpy(frame->data[0], (uint8_t *)input->GetPtr(),
-           frame->width * frame->height);
-    memcpy(frame->data[1],
-           (uint8_t *)(input->GetPtr()) + frame->width * frame->height,
-           frame->width * frame->height / 4);
-    memcpy(frame->data[2],
-           (uint8_t *)(input->GetPtr()) + frame->width * frame->height +
-               frame->width * frame->height / 4,
-           frame->width * frame->height / 4);
-#endif
-    // On ffmpeg 4.1.3, linesizes need to be manual configured.
-    frame->linesize[0] = frame->width;
-    frame->linesize[1] = frame->width / 2;
-    frame->linesize[2] = frame->width / 2;
-    frame->pts = input->GetUSTimeStamp();
+  const auto &info = GetConfig().vid_cfg.image_cfg.image_info;
+  const int width = info.vir_width > 0 ? info.vir_width : info.width;
+  const int height = info.vir_height > 0 ? info.vir_height : info.height;
+  if (!input->GetPtr() || width < info.width || height < info.height)
+    return -EINVAL;
 
-    frame->format = Context_->pix_fmt;
-    frame->width = Context_->width;
-    frame->height = Context_->height;
-
-    ret = avcodec_send_frame(Context_, frame);
-  } else {
-    ret = avcodec_send_frame(Context_, NULL);
-  }
-  if (ret < 0) {
-    fprintf(stderr, "Error sending a frame for encoding\n");
-    return -1;
-  }
-
-  return 0;
+  // FFmpeg derives plane offsets and strides for packed, planar and NV12
+  // inputs from the storage dimensions. Keep the visible frame unchanged.
+  const int bytes = av_image_get_buffer_size(Context_->pix_fmt, width, height, 1);
+  if (bytes <= 0 || static_cast<size_t>(bytes) > input->GetSize() ||
+      static_cast<size_t>(bytes) > input->GetValidSize())
+    return -EINVAL;
+  int ret = av_image_fill_arrays(frame->data, frame->linesize,
+                                 static_cast<uint8_t *>(input->GetPtr()),
+                                 Context_->pix_fmt, width, height, 1);
+  if (ret < 0)
+    return ret;
+  frame->pts = input->GetUSTimeStamp();
+  input->BeginCPUAccess(true);
+  ret = avcodec_send_frame(Context_, frame);
+  input->EndCPUAccess(true);
+  return ret;
 }
 
 std::shared_ptr<MediaBuffer> FFMpegVideoEncoder::FetchOutput() {
-  int ret = 0;
-  ret = avcodec_receive_packet(Context_, pkt);
-  if (ret == AVERROR(EAGAIN)) {
-    errno = EAGAIN;
+  auto packet = std::shared_ptr<AVPacket>(av_packet_alloc(), [](AVPacket *pkt) {
+    av_packet_free(&pkt);
+  });
+  if (!packet)
     return nullptr;
-  } else if (ret == AVERROR_EOF) {
-    auto buffer = MediaBuffer::Alloc(1);
-    buffer->SetValidSize(0);
-    buffer->SetEOF(true);
-    return buffer;
-  } else if (ret < 0) {
-    errno = EFAULT;
-    fprintf(stderr, "Error during encoding\n");
+  int ret = avcodec_receive_packet(Context_, packet.get());
+  if (ret == AVERROR_EOF) {
+    auto eos = std::make_shared<MediaBuffer>();
+    eos->SetEOF(true);
+    return eos;
+  }
+  if (ret < 0) {
+    errno = ret == AVERROR(EAGAIN) ? EAGAIN : EFAULT;
     return nullptr;
   }
-#if 0
-  static int i = 0;
-  fprintf(stderr, "Write %s packet %3" PRId64 " (size=%5d)\n",
-          ((pkt->flags & AV_PKT_FLAG_KEY) ? "I" : "P"), pkt->pts, pkt->size);
-  char name[255] = "";
-  snprintf(name, 255, "debug-%d.h264", i++);
-  FILE *f = fopen(name, "wb+");
-  fwrite(pkt->data, 1, pkt->size, f);
-  fclose(f);
-#endif
-  auto buffer = MediaBuffer::Alloc(pkt->size);
-  buffer->SetValidSize(pkt->size);
-  memcpy(buffer->GetPtr(), pkt->data, pkt->size);
-  buffer->SetUSTimeStamp(pkt->pts);
-  buffer->SetUserFlag((pkt->flags & AV_PKT_FLAG_KEY) ? MediaBuffer::kIntra
-                                                     : MediaBuffer::kPredicted);
-  av_packet_unref(pkt);
+
+  auto buffer = std::make_shared<MediaBuffer>(packet->data, packet->size);
+  buffer->SetUserData(packet);
+  buffer->SetValidSize(packet->size);
+  buffer->SetUSTimeStamp(packet->pts);
+  buffer->SetUserFlag((packet->flags & AV_PKT_FLAG_KEY) ? MediaBuffer::kIntra
+                                                         : MediaBuffer::kPredicted);
   return buffer;
 }
 

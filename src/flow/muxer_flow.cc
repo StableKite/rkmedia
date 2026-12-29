@@ -672,11 +672,12 @@ VideoRecorder::VideoRecorder(const char *param, Flow *f, const char *rpath,
     : vid_stream_id(-1), aud_stream_id(-1), muxer_flow(f), record_path(rpath) {
   muxer =
       easymedia::REFLECTOR(Muxer)::Create<easymedia::Muxer>("ffmpeg", param);
-  if (!muxer) {
-    RKMEDIA_LOGI("Create muxer ffmpeg failed\n");
-    exit(EXIT_FAILURE);
+  if (!muxer || !muxer_flow) {
+    RKMEDIA_LOGE("Create muxer ffmpeg failed\n");
+    ProcessEvent(MUX_EVENT_ERR_CREATE_FILE_FAIL, -1);
+    return;
   }
-  if (muxer_flow && customio)
+  if (customio)
     muxer->SetWriteCallback(muxer_flow, &muxer_buffer_callback);
 
   MuxerFlow *muxer_flow_ptr = static_cast<MuxerFlow *>(muxer_flow);
@@ -688,6 +689,8 @@ VideoRecorder::VideoRecorder(const char *param, Flow *f, const char *rpath,
 }
 
 VideoRecorder::~VideoRecorder() {
+  if (!muxer || !muxer_flow)
+    return;
   if (vid_stream_id != -1) {
     auto buffer = easymedia::MediaBuffer::Alloc(1);
     buffer->SetEOF(true);
@@ -714,8 +717,7 @@ void VideoRecorder::ProcessEvent(MuxerEventType event_type, int value) {
     memset(&muxer_event, 0, sizeof(MuxerEvent));
     muxer_event.type = event_type;
     if (strlen(record_path.c_str())) {
-      memcpy(muxer_event.file_name, record_path.c_str(),
-             strlen(record_path.c_str()));
+      record_path.copy(muxer_event.file_name, sizeof(muxer_event.file_name) - 1);
       muxer_event.value = value;
     }
     if (muxer_flow->event_callback_)
@@ -730,6 +732,8 @@ void VideoRecorder::ClearStream() {
 }
 
 bool VideoRecorder::Write(MuxerFlow *f, std::shared_ptr<MediaBuffer> buffer) {
+  if (!muxer || !f)
+    return false;
   MuxerFlow *flow = static_cast<MuxerFlow *>(f);
   if (flow->video_in && flow->video_extra && vid_stream_id == -1) {
     if (!muxer->NewMuxerStream(flow->vid_enc_config, flow->video_extra,

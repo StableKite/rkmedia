@@ -28,7 +28,7 @@ public:
   virtual bool IncludeDecoder() final { return true; }
   virtual bool Init(std::shared_ptr<Stream> input,
                     MediaConfig *out_cfg) override;
-  virtual char **GetComment();
+  virtual char **GetComment() override;
   virtual std::shared_ptr<MediaBuffer> Read(size_t request_size = 0) override;
 
 private:
@@ -43,6 +43,8 @@ OggVorbisDemuxer::~OggVorbisDemuxer() { ov_clear(&vf); }
 
 bool OggVorbisDemuxer::Init(std::shared_ptr<Stream> input,
                             MediaConfig *out_cfg) {
+  if (!out_cfg)
+    return false;
   int ret = 0;
 
   if (!input) {
@@ -67,6 +69,8 @@ bool OggVorbisDemuxer::Init(std::shared_ptr<Stream> input,
   }
 
   vorbis_info *vi = ov_info(&vf, -1);
+  if (!vi)
+    return false;
   AudioConfig &aud_cfg = out_cfg->aud_cfg;
   SampleInfo &sample_info = aud_cfg.sample_info;
   sample_info.fmt = SAMPLE_FMT_S16; // rockchip's audio codec totally only S16LE
@@ -91,34 +95,22 @@ char **OggVorbisDemuxer::GetComment() {
   return vc ? vc->user_comments : NULL;
 }
 
-static int local_free(void *arg) {
-  if (arg)
-    free(arg);
-  return 0;
-}
-
 std::shared_ptr<MediaBuffer> OggVorbisDemuxer::Read(size_t request_size) {
   static const size_t buffer_len = 2048 * 4;
   if (request_size == 0)
     request_size = buffer_len;
-  void *pcmout = malloc(request_size);
-  if (!pcmout)
+  if (request_size > INT32_MAX)
     return nullptr;
-  MediaBuffer mb(pcmout, request_size, -1, pcmout, local_free);
-  SampleInfo empty_info = {};
-  memset(&empty_info, 0, sizeof(empty_info));
-  std::shared_ptr<SampleBuffer> sb =
-      std::make_shared<SampleBuffer>(mb, empty_info);
-  if (!sb) {
-    LOG_NO_MEMORY();
-    free(pcmout);
+  auto sb = std::make_shared<SampleBuffer>(MediaBuffer::Alloc2(request_size));
+  if (!sb->GetPtr())
     return nullptr;
-  }
   int current_section = -1;
-  long ret =
-      ov_read(&vf, (char *)pcmout, request_size, 0, 2, 1, &current_section);
+  long ret = ov_read(&vf, static_cast<char *>(sb->GetPtr()), request_size,
+                     0, 2, 1, &current_section);
   if (ret > 0) {
     vorbis_info *vi = ov_info(&vf, -1);
+    if (!vi || vi->channels <= 0)
+      return nullptr;
     SampleInfo &info = sb->GetSampleInfo();
     info.fmt = SAMPLE_FMT_S16;
     info.channels = vi->channels;

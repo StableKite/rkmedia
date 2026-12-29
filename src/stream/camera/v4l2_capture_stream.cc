@@ -9,7 +9,9 @@
 #include "utils.h"
 #include "v4l2_stream.h"
 
+#ifdef RKMEDIA_RKRGA_ENABLED
 #include "rga_filter.h"
+#endif
 
 #define FMT_NUM_PLANES 2
 
@@ -102,7 +104,9 @@ int V4L2CaptureStream::BufferExport(enum v4l2_buf_type bt, int index,
 
 class V4L2Buffer {
 public:
-  V4L2Buffer() : dmafd(-1), ptr(nullptr), length(0), munmap_f(nullptr) {}
+  V4L2Buffer()
+      : dmafd(-1), ptr(nullptr), length(0), ptr1(nullptr), length1(0),
+        munmap_f(nullptr) {}
   ~V4L2Buffer() {
     if (dmafd >= 0)
       close(dmafd);
@@ -183,8 +187,13 @@ int V4L2CaptureStream::Open() {
     return -1;
   }
 
-  if (V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE == capture_type)
+  if (V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE == capture_type) {
     plane_cnt = fmt.fmt.pix_mp.num_planes;
+    if (plane_cnt < 1 || plane_cnt > FMT_NUM_PLANES)
+      return -1;
+  } else {
+    plane_cnt = 1;
+  }
   RKMEDIA_LOGD("#RKMedia: V4L2: capture plane cnt:%d\n", plane_cnt);
 
   if (GetV4L2FmtByString(data_type_str) != fmt.fmt.pix.pixelformat) {
@@ -203,7 +212,7 @@ int V4L2CaptureStream::Open() {
   if (fmt.fmt.pix.field == V4L2_FIELD_INTERLACED)
     RKMEDIA_LOGI("%s is using the interlaced mode\n", dev);
 
-  struct v4l2_requestbuffers req;
+  struct v4l2_requestbuffers req = {};
   req.type = capture_type;
   req.count = loop_num;
   req.memory = memory_type;
@@ -211,14 +220,11 @@ int V4L2CaptureStream::Open() {
     RKMEDIA_LOGE("%s, count=%d, ioctl(VIDIOC_REQBUFS): %m\n", dev, loop_num);
     return -1;
   }
-  int w = UPALIGNTO16(width);
-  int h = UPALIGNTO16(height);
   if (memory_type == V4L2_MEMORY_DMABUF) {
-    int size = 0;
-    if (pix_fmt != PIX_FMT_NONE)
-      size = CalPixFmtSize(pix_fmt, w, h, 16);
-    if (size == 0) // unknown pixel format
-      size = w * h * 4;
+    const int size = CalPixFmtSize(
+        pix_fmt == PIX_FMT_NONE ? PIX_FMT_ARGB8888 : pix_fmt, width, height, 16);
+    if (!size)
+      return -1;
     for (size_t i = 0; i < req.count; i++) {
       struct v4l2_buffer buf;
       memset(&buf, 0, sizeof(buf));
@@ -245,7 +251,7 @@ int V4L2CaptureStream::Open() {
       struct v4l2_buffer buf;
       struct v4l2_plane planes[FMT_NUM_PLANES];
       void *ptr_lane0 = MAP_FAILED;
-      void *ptr_lane1 = MAP_FAILED;
+      void *ptr_lane1 = nullptr;
       size_t len_lane0 = 0;
       size_t len_lane1 = 0;
       V4L2Buffer *buffer = new V4L2Buffer();
@@ -275,7 +281,7 @@ int V4L2CaptureStream::Open() {
         ptr_lane0 = mmap(
             NULL, buf.m.planes[0].length, PROT_READ | PROT_WRITE /* required */,
             MAP_SHARED /* recommended */, fd, buf.m.planes[0].m.mem_offset);
-        if (plane_cnt > 1) {
+        if (ptr_lane0 != MAP_FAILED && plane_cnt > 1) {
           len_lane1 = buf.m.planes[1].length;
           ptr_lane1 = mmap(NULL, buf.m.planes[1].length,
                            PROT_READ | PROT_WRITE /* required */,
@@ -321,7 +327,7 @@ int V4L2CaptureStream::Open() {
 
     for (size_t i = 0; i < req.count; ++i) {
       struct v4l2_buffer qbuf;
-      struct v4l2_plane qplanes[FMT_NUM_PLANES];
+      struct v4l2_plane qplanes[FMT_NUM_PLANES] = {};
       memset(&qbuf, 0, sizeof(qbuf));
       qbuf.type = req.type;
       qbuf.memory = req.memory;
@@ -396,8 +402,11 @@ private:
 
 std::shared_ptr<MediaBuffer> V4L2CaptureStream::Read() {
   const char *dev = device.c_str();
-  if (!started && v4l2_ctx->SetStarted(true))
+  if (!started) {
+    if (!v4l2_ctx || !v4l2_ctx->SetStarted(true))
+      return nullptr;
     started = true;
+  }
 
   struct v4l2_buffer buf;
   struct v4l2_plane planes[FMT_NUM_PLANES];
@@ -416,16 +425,15 @@ std::shared_ptr<MediaBuffer> V4L2CaptureStream::Read() {
     RKMEDIA_LOGI("%s, ioctl(VIDIOC_DQBUF): %m\n", dev);
     return nullptr;
   }
-  static int first_frame_log = false;
-  if (!first_frame_log) {
-    RKMEDIA_LOGI("Output first frame\n");
-    first_frame_log = true;
+  if (buf.index >= buffer_vec.size()) {
+    RKMEDIA_LOGE("%s, invalid capture index %u\n", dev, buf.index);
+    return nullptr;
   }
   struct timeval buf_ts = buf.timestamp;
   MediaBuffer &mb = buffer_vec[buf.index];
   std::shared_ptr<MediaBuffer> ret_buf;
-  int bytes_used = 0;
-  int bytes_used_plane1 = 0;
+  size_t bytes_used = 0;
+  size_t bytes_used_plane1 = 0;
 
   if (V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE == capture_type) {
     bytes_used = buf.m.planes[0].bytesused;
@@ -435,18 +443,24 @@ std::shared_ptr<MediaBuffer> V4L2CaptureStream::Read() {
     bytes_used_plane1 = 0;
   }
 
-  if (enable_user_picture && user_picture) {
+  std::shared_ptr<MediaBuffer> picture;
+  {
+    AutoLockMutex lock(param_mtx);
+    if (enable_user_picture)
+      picture = user_picture;
+  }
+  if (picture) {
     RKMEDIA_LOGD("%s: Send user picture...\n", __func__);
     ImageInfo info{pix_fmt, width, height, width, height};
     auto user_pic_buf =
-        std::make_shared<ImageBuffer>(*(user_picture.get()), info);
+        std::make_shared<ImageBuffer>(*picture, info);
     if (v4l2_ctx->IoCtrl(VIDIOC_QBUF, &buf) < 0)
       RKMEDIA_LOGE("%s, index=%d, ioctl(VIDIOC_QBUF): %m\n", dev, buf.index);
 
     return user_pic_buf;
   }
 
-  if (bytes_used > 0) {
+  if (bytes_used > 0 && bytes_used <= mb.GetSize()) {
     if (pix_fmt != PIX_FMT_NONE) {
       ImageInfo info{pix_fmt, width, height, width, height};
       auto tmp_buf =
@@ -464,19 +478,22 @@ std::shared_ptr<MediaBuffer> V4L2CaptureStream::Read() {
 
   if (ret_buf) {
     assert(ret_buf->GetFD() == mb.GetFD());
-    if (buf.memory == V4L2_MEMORY_DMABUF) {
+    if (buf.memory == V4L2_MEMORY_DMABUF)
       assert(ret_buf->GetFD() == buf.m.fd);
-    }
     ret_buf->SetAtomicTimeVal(buf_ts);
     ret_buf->SetTimeVal(buf_ts);
     ret_buf->SetValidSize(bytes_used);
     if (V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE == capture_type)
       ret_buf->SetDbgInfoSize(bytes_used_plane1);
 
-    /* set cover */
-    param_mtx.lock();
-    std::vector<ImageBorder> cur_lines = lines;
-    param_mtx.unlock();
+#ifdef RKMEDIA_RKRGA_ENABLED
+    std::vector<ImageBorder> cur_lines;
+    std::map<int, OsdInfo> cur_osds;
+    {
+      AutoLockMutex lock(param_mtx);
+      cur_lines = lines;
+      cur_osds = osds;
+    }
     for (auto &line : cur_lines) {
       if (!line.enable)
         continue;
@@ -485,7 +502,7 @@ std::shared_ptr<MediaBuffer> V4L2CaptureStream::Read() {
       y = line.y;
       w = line.w;
       h = line.h;
-      if (x + w > width || y + h > height)
+      if (x < 0 || y < 0 || w <= 0 || h <= 0 || x > width - w || y > height - h)
         continue;
       rga_info_t dst_info;
       memset(&dst_info, 0, sizeof(dst_info));
@@ -500,9 +517,6 @@ std::shared_ptr<MediaBuffer> V4L2CaptureStream::Read() {
     }
 
     /* set osd */
-    param_mtx.lock();
-    auto cur_osds = osds;
-    param_mtx.unlock();
     for (auto &osd : cur_osds) {
       if (!osd.second.enable)
         continue;
@@ -523,6 +537,7 @@ std::shared_ptr<MediaBuffer> V4L2CaptureStream::Read() {
                    osd.second.w, osd.second.h, get_rga_format(osd.second.fmt));
       RgaFilter::gRkRga.RkRgaBlit(&src_info, &src_info, &pat_info);
     }
+#endif
   } else {
     if (v4l2_ctx->IoCtrl(VIDIOC_QBUF, &buf) < 0)
       RKMEDIA_LOGE("%s, index=%d, ioctl(VIDIOC_QBUF): %m\n", dev, buf.index);

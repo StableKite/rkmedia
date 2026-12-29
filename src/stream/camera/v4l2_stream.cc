@@ -13,12 +13,7 @@ namespace easymedia {
 
 V4L2Context::V4L2Context(enum v4l2_buf_type cap_type, v4l2_io io_func,
                          const std::string device)
-    : fd(-1), capture_type(cap_type), vio(io_func), started(false)
-#ifndef NDEBUG
-      ,
-      path(device)
-#endif
-{
+    : fd(-1), capture_type(cap_type), vio(io_func), started(false), path(device) {
   const char *dev = device.c_str();
   fd = v4l2_open(dev, O_RDWR | O_CLOEXEC, 0);
   if (fd < 0)
@@ -100,10 +95,6 @@ V4L2Stream::V4L2Stream(const char *param)
 int V4L2Stream::Open() {
   if (!SetV4L2IoFunction(&vio, use_libv4l2))
     return -EINVAL;
-  if (!sub_device.empty()) {
-    // TODO:
-  }
-
   if (!strcmp(device.c_str(), MB_ENTITY_NAME) ||
       !strcmp(device.c_str(), S0_ENTITY_NAME) ||
       !strcmp(device.c_str(), S1_ENTITY_NAME) ||
@@ -160,6 +151,8 @@ int V4L2Stream::IoCtrl(unsigned long int request, ...) {
     UserPicArg *arg = va_arg(vl, UserPicArg *);
     va_end(vl);
 
+    if (!arg)
+      return -1;
     if (arg->data && (arg->size > 0)) {
       RKMEDIA_LOGI("V4L2: Insert user picture: ptr:%p, size:%zu\n", arg->data,
                    arg->size);
@@ -169,19 +162,22 @@ int V4L2Stream::IoCtrl(unsigned long int request, ...) {
         RKMEDIA_LOGE("V4L2: Enable user picture: no mem left!\n");
         return -1;
       }
-      mb->BeginCPUAccess(true);
+      mb->BeginCPUAccess(false);
       memcpy(mb->GetPtr(), arg->data, arg->size);
-      mb->EndCPUAccess(true);
+      mb->EndCPUAccess(false);
       mb->SetValidSize(arg->size);
+      AutoLockMutex lock(param_mtx);
       user_picture = mb;
     } else {
       RKMEDIA_LOGI("V4L2: Reset user picture!\n");
+      AutoLockMutex lock(param_mtx);
       user_picture.reset();
     }
 
     return 0;
   }
   case S_ENABLE_USER_PICTURE: {
+    AutoLockMutex lock(param_mtx);
     if (!user_picture || !user_picture->GetValidSize()) {
       RKMEDIA_LOGE("V4L2: Enable user picture failed, Do insert first!\n");
       return -1;
@@ -192,15 +188,19 @@ int V4L2Stream::IoCtrl(unsigned long int request, ...) {
   }
   case S_DISABLE_USER_PICTURE: {
     RKMEDIA_LOGI("V4L2: Disable user picture!\n");
+    AutoLockMutex lock(param_mtx);
     enable_user_picture = 0;
     return 0;
   }
+#ifdef RKMEDIA_RKRGA_ENABLED
   case S_RGA_LINE_INFO: {
     va_start(vl, request);
     void *arg = va_arg(vl, void *);
     va_end(vl);
     ImageBorder *line = (ImageBorder *)arg;
-    param_mtx.lock();
+    if (!arg)
+      return -1;
+    AutoLockMutex lock(param_mtx);
     int exist = 0;
     for (auto it = lines.begin(); it != lines.end(); ++it) {
       ImageBorder &l = *it;
@@ -212,7 +212,6 @@ int V4L2Stream::IoCtrl(unsigned long int request, ...) {
     }
     if (!exist)
       lines.push_back(*line);
-    param_mtx.unlock();
     return 0;
   }
   case S_RGA_OSD_INFO: {
@@ -220,13 +219,15 @@ int V4L2Stream::IoCtrl(unsigned long int request, ...) {
     void *arg = va_arg(vl, void *);
     va_end(vl);
     ImageOsd *osd = (ImageOsd *)arg;
+    if (!osd)
+      return -1;
     OsdInfo info = {osd->x,    osd->y,       osd->w,     osd->h,
                     osd->data, osd->pix_fmt, osd->enable};
-    param_mtx.lock();
+    AutoLockMutex lock(param_mtx);
     osds[osd->id] = info;
-    param_mtx.unlock();
-    break;
+    return 0;
   }
+#endif
   }
   return -1;
 }

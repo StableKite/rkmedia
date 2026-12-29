@@ -46,7 +46,8 @@ private:
 #endif
 };
 
-ResampleFilter::ResampleFilter(const char *param) : swr_ctx(NULL) {
+ResampleFilter::ResampleFilter(const char *param)
+    : channels(0), sample_rate(0), format(SAMPLE_FMT_NONE), swr_ctx(nullptr) {
   std::string s_format;
   std::string s_channels;
   std::string s_sample_rate;
@@ -95,7 +96,9 @@ int ResampleFilter::Process(std::shared_ptr<MediaBuffer> input,
     return -1;
   }
 
-  Resample(src, dst_info, dst);
+  int ret = Resample(src, dst_info, dst);
+  if (ret < 0)
+    return ret;
   output = dst;
   return 0;
 }
@@ -104,8 +107,12 @@ int ResampleFilter::Resample(std::shared_ptr<SampleBuffer> src,
                              SampleInfo dst_info,
                              std::shared_ptr<SampleBuffer> &dst) {
   SampleInfo src_info = src->GetSampleInfo();
+  if (src_info.nb_samples <= 0 || !SampleInfoIsValid(src_info) ||
+      src_info.channels > NUM_DATA_POINTERS || dst_info.channels > NUM_DATA_POINTERS ||
+      !src->GetPtr())
+    return -EINVAL;
   int ret = 0;
-#if LIBAVUTIL_VERSION_MAJOR >= 59
+#if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(57, 28, 100)
   AVChannelLayout src_ch_layout = {};
   AVChannelLayout dst_ch_layout = {};
 #else
@@ -119,15 +126,20 @@ int ResampleFilter::Resample(std::shared_ptr<SampleBuffer> src,
   AVSampleFormat src_sample_fmt = SampleFmtToAVSamFmt(src_info.fmt);
   int src_sample_rate = src_info.sample_rate;
   int src_nb_samples = src_info.nb_samples;
-  uint8_t *src_data[src_nb_channels] = {NULL};
+  int required = av_samples_get_buffer_size(nullptr, src_nb_channels,
+                                            src_nb_samples, src_sample_fmt, 1);
+  if (required < 0 || static_cast<size_t>(required) > src->GetValidSize() ||
+      static_cast<size_t>(required) > src->GetSize())
+    return -EINVAL;
+  uint8_t *src_data[NUM_DATA_POINTERS] = {NULL};
 
   int dst_nb_channels = dst_info.channels;
   AVSampleFormat dst_sample_fmt = SampleFmtToAVSamFmt(dst_info.fmt);
   int dst_sample_rate = dst_info.sample_rate;
   int dst_nb_samples = 0;
-  uint8_t *dst_data[dst_nb_channels] = {NULL};
+  uint8_t *dst_data[NUM_DATA_POINTERS] = {NULL};
 
-#if LIBAVUTIL_VERSION_MAJOR >= 59
+#if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(57, 28, 100)
   av_channel_layout_default(&src_ch_layout, src_nb_channels);
   av_channel_layout_default(&dst_ch_layout, dst_nb_channels);
   if (!av_channel_layout_check(&src_ch_layout) ||
@@ -148,13 +160,8 @@ int ResampleFilter::Resample(std::shared_ptr<SampleBuffer> src,
   }
 #endif
 
-  if (src_nb_samples <= 0) {
-    RKMEDIA_LOGI("src_nb_samples error \n");
-    return -1;
-  }
-
   if (!swr_ctx) {
-#if LIBAVUTIL_VERSION_MAJOR >= 59
+#if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(57, 28, 100)
     ret = swr_alloc_set_opts2(&swr_ctx, &dst_ch_layout, dst_sample_fmt,
                               dst_sample_rate, &src_ch_layout, src_sample_fmt,
                               src_sample_rate, 0, NULL);
@@ -182,7 +189,7 @@ int ResampleFilter::Resample(std::shared_ptr<SampleBuffer> src,
 #endif
     ret = swr_init(swr_ctx);
     if (ret < 0) {
-#if LIBAVUTIL_VERSION_MAJOR >= 59
+#if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(57, 28, 100)
       av_channel_layout_uninit(&src_ch_layout);
       av_channel_layout_uninit(&dst_ch_layout);
 #endif
@@ -207,7 +214,7 @@ int ResampleFilter::Resample(std::shared_ptr<SampleBuffer> src,
                  dst_nb_channels, dst_sample_rate, dst_sample_fmt);
 #endif
   }
-#if LIBAVUTIL_VERSION_MAJOR >= 59
+#if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(57, 28, 100)
   av_channel_layout_uninit(&src_ch_layout);
   av_channel_layout_uninit(&dst_ch_layout);
 #endif
@@ -233,7 +240,7 @@ int ResampleFilter::Resample(std::shared_ptr<SampleBuffer> src,
 
   dst = std::make_shared<easymedia::SampleBuffer>(MediaBuffer::Alloc2(size),
                                                   dst_info);
-  if (!dst) {
+  if (!dst || !dst->GetPtr()) {
     RKMEDIA_LOGI("Alloc audio frame buffer failed:%d!\n", size);
     return -1;
   }

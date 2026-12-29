@@ -22,8 +22,6 @@ public:
 private:
   int need_split;
   AVCodecID codec_id;
-  bool support_sync;
-  bool support_async;
   AVPacket *pkt;
   const AVCodec *codec;
   AVCodecContext *ffmpeg_context;

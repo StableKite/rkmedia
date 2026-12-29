@@ -24,7 +24,7 @@ extern "C" {
 namespace easymedia {
 
 static inline int FFmpegCodecChannels(const AVCodecContext *ctx) {
-#if LIBAVUTIL_VERSION_MAJOR >= 59
+#if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(57, 28, 100)
   return ctx ? ctx->ch_layout.nb_channels : 0;
 #else
   return ctx ? ctx->channels : 0;
@@ -32,7 +32,7 @@ static inline int FFmpegCodecChannels(const AVCodecContext *ctx) {
 }
 
 static inline int FFmpegFrameChannels(const AVFrame *frame) {
-#if LIBAVUTIL_VERSION_MAJOR >= 59
+#if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(57, 28, 100)
   return frame ? frame->ch_layout.nb_channels : 0;
 #else
   return frame ? frame->channels : 0;
@@ -40,7 +40,7 @@ static inline int FFmpegFrameChannels(const AVFrame *frame) {
 }
 
 static inline int FFmpegCodecParametersChannels(const AVCodecParameters *par) {
-#if LIBAVUTIL_VERSION_MAJOR >= 59
+#if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(57, 28, 100)
   return par ? par->ch_layout.nb_channels : 0;
 #else
   return par ? par->channels : 0;
@@ -50,7 +50,7 @@ static inline int FFmpegCodecParametersChannels(const AVCodecParameters *par) {
 static inline bool FFmpegSetCodecChannels(AVCodecContext *ctx, int channels) {
   if (!ctx || channels <= 0)
     return false;
-#if LIBAVUTIL_VERSION_MAJOR >= 59
+#if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(57, 28, 100)
   av_channel_layout_uninit(&ctx->ch_layout);
   av_channel_layout_default(&ctx->ch_layout, channels);
   return av_channel_layout_check(&ctx->ch_layout) != 0;
@@ -64,7 +64,7 @@ static inline bool FFmpegSetCodecChannels(AVCodecContext *ctx, int channels) {
 static inline bool FFmpegSetFrameChannels(AVFrame *frame, int channels) {
   if (!frame || channels <= 0)
     return false;
-#if LIBAVUTIL_VERSION_MAJOR >= 59
+#if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(57, 28, 100)
   av_channel_layout_uninit(&frame->ch_layout);
   av_channel_layout_default(&frame->ch_layout, channels);
   return av_channel_layout_check(&frame->ch_layout) != 0;
@@ -79,7 +79,7 @@ static inline bool FFmpegSetCodecParametersChannels(AVCodecParameters *par,
                                                      int channels) {
   if (!par || channels <= 0)
     return false;
-#if LIBAVUTIL_VERSION_MAJOR >= 59
+#if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(57, 28, 100)
   av_channel_layout_uninit(&par->ch_layout);
   av_channel_layout_default(&par->ch_layout, channels);
   return av_channel_layout_check(&par->ch_layout) != 0;
@@ -100,12 +100,6 @@ enum AVSampleFormat SampleFmtToAVSamFmt(SampleFormat sfmt);
 enum AVCodecID CodecTypeToAVCodecID(CodecType fmt);
 
 void PrintAVError(int err, const char *log, const char *mark);
-void conv_AV_SAMPLE_FMT_FLT_to_AV_SAMPLE_FMT_S16(uint8_t *po, const uint8_t *pi,
-                                                 int is, int os, uint8_t *end);
-void conv_AV_SAMPLE_FMT_S16_to_AV_SAMPLE_FMT_FLT(uint8_t *po, const uint8_t *pi,
-                                                 int is, int os, uint8_t *end);
-void conv_planar_to_package(uint8_t *po, uint8_t **pi, SampleInfo sampleInfo);
-void conv_package_to_planar(uint8_t *po, uint8_t *pi, SampleInfo sampleInfo);
 
 } // namespace easymedia
 

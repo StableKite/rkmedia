@@ -2,7 +2,8 @@
 #include "buffer.h"
 namespace easymedia {
 FFMpegDecoder::FFMpegDecoder(const char *param)
-    : pkt(nullptr), codec(nullptr), ffmpeg_context(nullptr) {
+    : need_split(0), codec_id(AV_CODEC_ID_NONE), pkt(nullptr), codec(nullptr),
+      ffmpeg_context(nullptr), parser(nullptr) {
   std::map<std::string, std::string> params;
   std::list<std::pair<const std::string, std::string &>> req_list;
 
@@ -73,13 +74,10 @@ int FFMpegDecoder::Process(const std::shared_ptr<MediaBuffer> &input _UNUSED,
 }
 
 int FFMpegDecoder::SendInput(const std::shared_ptr<MediaBuffer> &input) {
-  // if(!support_async){
-  //    errno = ENOSYS;
-  //    return -ENOSYS;
-  //}
-  if (!input) {
-    return 0;
-  }
+  if (!input || !input->IsValid())
+    return avcodec_send_packet(ffmpeg_context, nullptr);
+  if (!input->GetPtr() || input->GetValidSize() > INT_MAX)
+    return -EINVAL;
   int ret = 0;
   int data_size = 0;
   int one_frame_flag = 0;
@@ -90,7 +88,7 @@ int FFMpegDecoder::SendInput(const std::shared_ptr<MediaBuffer> &input) {
       ret =
           av_parser_parse2(parser, ffmpeg_context, &pkt->data, &pkt->size, data,
                            data_size, AV_NOPTS_VALUE, AV_NOPTS_VALUE, 0);
-      if (ret < 0) {
+      if (ret < 0 || (!ret && !pkt->size)) {
         fprintf(stderr, "Error while parsing\n");
         return -1;
       }
@@ -111,6 +109,7 @@ int FFMpegDecoder::SendInput(const std::shared_ptr<MediaBuffer> &input) {
   } else {
     pkt->data = data;
     pkt->size = data_size;
+    pkt->pts = input->GetUSTimeStamp();
     ret = avcodec_send_packet(ffmpeg_context, pkt);
     if (ret < 0) {
       RKMEDIA_LOGI("Error sending a packet for decoding\n");
@@ -126,14 +125,15 @@ int FFMpegDecoder::SendInput(const std::shared_ptr<MediaBuffer> &input) {
 
 std::shared_ptr<MediaBuffer> FFMpegDecoder::FetchOutput() {
   int ret, size;
-  auto frame = av_frame_alloc();
+  auto release = [](AVFrame *f) { av_frame_free(&f); };
+  std::unique_ptr<AVFrame, decltype(release)> frame(av_frame_alloc(), release);
   if (!frame) {
     RKMEDIA_LOGI("create frame failed .\n");
     return nullptr;
   }
-  ret = avcodec_receive_frame(ffmpeg_context, frame);
+  ret = avcodec_receive_frame(ffmpeg_context, frame.get());
   if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF) {
-    RKMEDIA_LOGI("Error during decoding %d\n", ret);
+    errno = ret == AVERROR(EAGAIN) ? EAGAIN : 0;
     return nullptr;
   } else if (ret < 0) {
     RKMEDIA_LOGI("Error during decoding\n");
@@ -142,24 +142,34 @@ std::shared_ptr<MediaBuffer> FFMpegDecoder::FetchOutput() {
 
   size = av_image_get_buffer_size((enum AVPixelFormat)frame->format,
                                   frame->width, frame->height, 1);
-  auto &&buffer =
-      MediaBuffer::Alloc2(size, MediaBuffer::MemType::MEM_HARD_WARE, 0);
+  if (size <= 0)
+    return nullptr;
+  auto buffer = MediaBuffer::Alloc(size, MediaBuffer::MemType::MEM_HARD_WARE, 0);
+  if (!buffer)
+    buffer = MediaBuffer::Alloc(size);
+  if (!buffer)
+    return nullptr;
   ImageInfo image_info = {};
   image_info.width = frame->width;
   image_info.height = frame->height;
   image_info.vir_width = frame->width;
   image_info.vir_height = frame->height;
   image_info.pix_fmt = AVPixFmtToPixFmt((enum AVPixelFormat)frame->format);
+  if (image_info.pix_fmt == PIX_FMT_NONE)
+    return nullptr;
   auto buffer_out =
-      std::make_shared<easymedia::ImageBuffer>(buffer, image_info);
-  av_image_copy_to_buffer(
+      std::make_shared<easymedia::ImageBuffer>(*buffer, image_info);
+  buffer_out->BeginCPUAccess(false);
+  ret = av_image_copy_to_buffer(
       (uint8_t *)buffer_out->GetPtr(), size,
       (const uint8_t *const *)frame->data, (const int *)frame->linesize,
       (enum AVPixelFormat)frame->format, frame->width, frame->height, 1);
-  buffer_out->SetValidSize(size);
+  buffer_out->EndCPUAccess(false);
+  if (ret < 0)
+    return nullptr;
+  buffer_out->SetValidSize(ret);
   buffer_out->SetUSTimeStamp(frame->pts);
   buffer_out->SetType(Type::Image);
-  av_frame_free(&frame);
   return buffer_out;
 }
 

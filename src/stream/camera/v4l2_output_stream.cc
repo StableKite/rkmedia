@@ -2,16 +2,9 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#include <sys/mman.h>
-#include <vector>
-
 #include "buffer.h"
 #include "utils.h"
 #include "v4l2_stream.h"
-
-#include "rga_filter.h"
-
-#define FMT_NUM_PLANES 2
 
 namespace easymedia {
 
@@ -29,7 +22,6 @@ public:
   virtual int Close() final;
 
 private:
-  int BufferExport(enum v4l2_buf_type bt, int index, int *dmafd);
   enum v4l2_memory memory_type;
   std::string data_type;
   PixelFormat pix_fmt;
@@ -83,41 +75,6 @@ V4L2OutputStream::V4L2OutputStream(const char *param)
     quantization = std::stoi(str_quantization);
 }
 
-int V4L2OutputStream::BufferExport(enum v4l2_buf_type bt, int index,
-                                   int *dmafd) {
-  struct v4l2_exportbuffer expbuf;
-
-  memset(&expbuf, 0, sizeof(expbuf));
-  expbuf.type = bt;
-  expbuf.index = index;
-  if (v4l2_ctx->IoCtrl(VIDIOC_EXPBUF, &expbuf) == -1) {
-    RKMEDIA_LOGI("VIDIOC_EXPBUF  %d failed, %m\n", index);
-    return -1;
-  }
-  *dmafd = expbuf.fd;
-
-  return 0;
-}
-
-class V4L2Buffer {
-public:
-  V4L2Buffer() : dmafd(-1), ptr(nullptr), length(0), munmap_f(nullptr) {}
-  ~V4L2Buffer() {
-    if (dmafd >= 0)
-      close(dmafd);
-    if (ptr && ptr != MAP_FAILED && munmap_f)
-      munmap_f(ptr, length);
-    if (ptr1 && ptr1 != MAP_FAILED && munmap_f)
-      munmap_f(ptr1, length1);
-  }
-  int dmafd;
-  void *ptr;
-  size_t length;
-  void *ptr1;
-  size_t length1;
-  int (*munmap_f)(void *_start, size_t length);
-};
-
 int V4L2OutputStream::Open() {
   if (memory_type == V4L2_MEMORY_MMAP) {
     RKMEDIA_LOGE("V4L2OutputStream not support V4L2_MEMORY_MMAP\n");
@@ -154,6 +111,7 @@ int V4L2OutputStream::Open() {
   if (cap.capabilities & V4L2_CAP_VIDEO_OUTPUT) {
     RKMEDIA_LOGD("#RKMedia: V4L2: output_type=V4L2_CAP_VIDEO_OUTPUT\n");
     output_type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
+    v4l2_ctx->SetCapType(output_type);
   } else if (cap.capabilities & V4L2_CAP_VIDEO_OUTPUT_MPLANE) {
     RKMEDIA_LOGD("#RKMedia: V4L2: output_type=V4L2_CAP_VIDEO_OUTPUT_MPLANE\n");
     output_type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
@@ -200,7 +158,7 @@ int V4L2OutputStream::Open() {
   if (fmt.fmt.pix.field == V4L2_FIELD_INTERLACED)
     RKMEDIA_LOGI("%s is using the interlaced mode\n", dev);
 
-  struct v4l2_requestbuffers req;
+  struct v4l2_requestbuffers req = {};
   req.type = output_type;
   req.count = loop_num;
   req.memory = memory_type;
@@ -217,57 +175,8 @@ int V4L2OutputStream::Close() {
   return V4L2Stream::Close();
 }
 
-class V4L2AutoQBUF {
-public:
-  V4L2AutoQBUF(std::shared_ptr<V4L2Context> ctx, struct v4l2_buffer buf)
-      : v4l2_ctx(ctx), v4l2_buf(buf) {}
-
-  void SetPlanes(struct v4l2_plane *plane_ptr, int plane_size) {
-    memcpy(planes, plane_ptr, plane_size);
-    v4l2_buf.m.planes = planes;
-  }
-
-  ~V4L2AutoQBUF() {
-    if (v4l2_ctx->IoCtrl(VIDIOC_QBUF, &v4l2_buf) < 0)
-      RKMEDIA_LOGE("index=%d, ioctl(VIDIOC_QBUF): %m\n", v4l2_buf.index);
-  }
-
-private:
-  std::shared_ptr<V4L2Context> v4l2_ctx;
-  struct v4l2_buffer v4l2_buf;
-  struct v4l2_plane planes[FMT_NUM_PLANES];
-};
-
-class AutoQBUFMediaBuffer : public MediaBuffer {
-public:
-  AutoQBUFMediaBuffer(const MediaBuffer &mb, std::shared_ptr<V4L2Context> ctx,
-                      struct v4l2_buffer buf)
-      : MediaBuffer(mb), auto_qbuf(ctx, buf) {}
-
-  void SetPlanes(struct v4l2_plane *plane_ptr, int plane_size) {
-    auto_qbuf.SetPlanes(plane_ptr, plane_size);
-  }
-
-private:
-  V4L2AutoQBUF auto_qbuf;
-};
-
-class AutoQBUFImageBuffer : public ImageBuffer {
-public:
-  AutoQBUFImageBuffer(const MediaBuffer &mb, const ImageInfo &info,
-                      std::shared_ptr<V4L2Context> ctx, struct v4l2_buffer buf)
-      : ImageBuffer(mb, info), auto_qbuf(ctx, buf) {}
-
-  void SetPlanes(struct v4l2_plane *plane_ptr, int plane_size) {
-    auto_qbuf.SetPlanes(plane_ptr, plane_size);
-  }
-
-private:
-  V4L2AutoQBUF auto_qbuf;
-};
-
 bool V4L2OutputStream::Write(std::shared_ptr<MediaBuffer> input) {
-  if (input->GetFD() < 0) {
+  if (!input || !v4l2_ctx || input->GetFD() < 0) {
     RKMEDIA_LOGE("V4L2OutputStream::Write input fd error!\n");
     return false;
   }
@@ -276,9 +185,6 @@ bool V4L2OutputStream::Write(std::shared_ptr<MediaBuffer> input) {
     return false;
   }
   const char *dev = device.c_str();
-  if (!started && v4l2_ctx->SetStarted(true))
-    started = true;
-
   struct v4l2_buffer buf;
 
   memset(&buf, 0, sizeof(buf));
@@ -294,6 +200,11 @@ bool V4L2OutputStream::Write(std::shared_ptr<MediaBuffer> input) {
     return false;
   }
 
+  if (!started) {
+    if (!v4l2_ctx->SetStarted(true))
+      return false;
+    started = true;
+  }
   int ret = v4l2_ctx->IoCtrl(VIDIOC_DQBUF, &buf);
   if (ret < 0) {
     RKMEDIA_LOGI("%s, ioctl(VIDIOC_DQBUF): %m\n", dev);

@@ -37,7 +37,6 @@ private:
   const AVCodec *Codec_;
   AVCodecContext *Context_;
   AVFrame *frame;
-  AVPacket *pkt;
   std::string OutputType_;
   std::string CodecName_;
 };

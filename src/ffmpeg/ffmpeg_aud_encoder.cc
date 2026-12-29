@@ -45,7 +45,8 @@ private:
 };
 
 FFMPEGAudioEncoder::FFMPEGAudioEncoder(const char *param)
-    : av_codec(nullptr), avctx(nullptr), input_fmt(AV_SAMPLE_FMT_NONE) {
+    : av_codec(nullptr), avctx(nullptr), frame(nullptr),
+      input_fmt(AV_SAMPLE_FMT_NONE) {
   std::map<std::string, std::string> params;
   std::list<std::pair<const std::string, std::string &>> req_list;
   req_list.push_back(std::pair<const std::string, std::string &>(
@@ -95,6 +96,8 @@ bool FFMPEGAudioEncoder::Init() {
 bool FFMPEGAudioEncoder::InitConfig(const MediaConfig &cfg) {
   const AudioConfig &ac = cfg.aud_cfg;
   input_fmt = avctx->sample_fmt = SampleFmtToAVSamFmt(ac.sample_info.fmt);
+  if (av_codec->id == AV_CODEC_ID_AAC && input_fmt == AV_SAMPLE_FMT_S16)
+    input_fmt = avctx->sample_fmt = AV_SAMPLE_FMT_FLTP;
   avctx->bit_rate = ac.bit_rate;
   avctx->sample_rate = ac.sample_info.sample_rate;
   if (!FFmpegSetCodecChannels(avctx, ac.sample_info.channels)) {
@@ -125,6 +128,7 @@ bool FFMPEGAudioEncoder::InitConfig(const MediaConfig &cfg) {
     return false;
   }
   frame->format = input_fmt;
+  frame->sample_rate = avctx->sample_rate;
 
   return AudioEncoder::InitConfig(mc);
 }
@@ -139,38 +143,36 @@ int FFMPEGAudioEncoder::SendInput(const std::shared_ptr<MediaBuffer> &input) {
       return 0;
     }
     auto in = std::static_pointer_cast<SampleBuffer>(input);
+    if (!in->GetPtr() || in->GetSamples() <= 0 ||
+        in->GetValidSize() > in->GetSize() || in->GetValidSize() > INT_MAX)
+      return -EINVAL;
     if ((av_codec->id == AV_CODEC_ID_AAC) &&
         (in->GetSampleFormat() != SAMPLE_FMT_FLTP)) {
-      SampleInfo sampleinfo = {};
-      sampleinfo.fmt = SAMPLE_FMT_FLTP;
-      sampleinfo.channels = FFmpegCodecChannels(avctx);
-      sampleinfo.nb_samples = avctx->frame_size;
-      // from S16 to FLT
-      int buffer_size = FFmpegCodecChannels(avctx) *
-                        av_get_bytes_per_sample(avctx->sample_fmt) *
-                        avctx->frame_size;
-      auto buffer = std::make_shared<easymedia::SampleBuffer>(
-          MediaBuffer::Alloc2(buffer_size), sampleinfo);
-      uint8_t *po = (uint8_t *)buffer->GetPtr();
-      uint8_t *pi = (uint8_t *)in->GetPtr();
-      int is = av_get_bytes_per_sample(AV_SAMPLE_FMT_S16);
-      int os = av_get_bytes_per_sample(avctx->sample_fmt);
+      const int channels = FFmpegCodecChannels(avctx);
+      const int samples = in->GetSamples();
+      if (in->GetSampleFormat() != SAMPLE_FMT_S16 || channels <= 0 ||
+          channels != in->GetChannels() || samples > avctx->frame_size ||
+          static_cast<size_t>(samples) * channels > in->GetValidSize() / sizeof(int16_t))
+        return -EINVAL;
 
-      conv_AV_SAMPLE_FMT_S16_to_AV_SAMPLE_FMT_FLT(po, pi, is, os,
-                                                  po + buffer_size);
-
-      if (FFmpegCodecChannels(avctx) > 1) {
-        // from FLT to FLTP
-        auto fltp_buf = std::make_shared<easymedia::SampleBuffer>(
-            MediaBuffer::Alloc2(buffer_size), sampleinfo);
-        conv_package_to_planar((uint8_t *)fltp_buf->GetPtr(),
-                               (uint8_t *)buffer->GetPtr(), sampleinfo);
-        buffer = fltp_buf;
-      }
-      buffer->SetSamples(avctx->frame_size);
-      buffer->SetUSTimeStamp(in->GetUSTimeStamp());
-      buffer->SetValidSize(buffer_size);
-      in = buffer;
+      // Convert interleaved S16 directly to planar float, including a short
+      // final frame. No intermediate interleaved float allocation is needed.
+      const int bytes = av_samples_get_buffer_size(
+          nullptr, channels, samples, AV_SAMPLE_FMT_FLTP, 1);
+      if (bytes <= 0)
+        return -EINVAL;
+      SampleInfo info = {SAMPLE_FMT_FLTP, channels, avctx->sample_rate, samples};
+      auto converted = std::make_shared<SampleBuffer>(MediaBuffer::Alloc2(bytes), info);
+      if (!converted->GetPtr())
+        return -ENOMEM;
+      const auto *pcm = static_cast<const int16_t *>(in->GetPtr());
+      auto *planes = static_cast<float *>(converted->GetPtr());
+      for (int ch = 0; ch < channels; ++ch)
+        for (int i = 0; i < samples; ++i)
+          planes[ch * samples + i] = pcm[i * channels + ch] * (1.0f / 32768);
+      converted->SetSamples(samples);
+      converted->SetUSTimeStamp(in->GetUSTimeStamp());
+      in = converted;
     }
     if (in->GetSamples() > 0) {
       frame->nb_samples =
@@ -178,7 +180,7 @@ int FFMPEGAudioEncoder::SendInput(const std::shared_ptr<MediaBuffer> &input) {
           (FFmpegCodecChannels(avctx) * av_get_bytes_per_sample(avctx->sample_fmt));
       ret = avcodec_fill_audio_frame(frame, FFmpegCodecChannels(avctx), avctx->sample_fmt,
                                      (const uint8_t *)in->GetPtr(),
-                                     in->GetValidSize(), 0);
+                                     in->GetValidSize(), 1);
       if (ret < 0) {
         PrintAVError(ret, "Fail to fill audio frame\n", av_codec->long_name);
         return -1;
@@ -225,6 +227,7 @@ std::shared_ptr<MediaBuffer> FFMPEGAudioEncoder::FetchOutput() {
     return nullptr;
   }
   buffer->SetPtr(pkt->data);
+  buffer->SetSize(pkt->size);
   buffer->SetValidSize(pkt->size);
   buffer->SetUSTimeStamp(pkt->pts);
   buffer->SetType(Type::Audio);

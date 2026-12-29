@@ -22,20 +22,6 @@ struct type_name {
   const char *name;
 };
 
-static const struct type_name encoder_type_names[] = {
-    {DRM_MODE_ENCODER_NONE, "none"},   {DRM_MODE_ENCODER_DAC, "DAC"},
-    {DRM_MODE_ENCODER_TMDS, "TMDS"},   {DRM_MODE_ENCODER_LVDS, "LVDS"},
-    {DRM_MODE_ENCODER_TVDAC, "TVDAC"}, {DRM_MODE_ENCODER_VIRTUAL, "Virtual"},
-    {DRM_MODE_ENCODER_DSI, "DSI"},     {DRM_MODE_ENCODER_DPMST, "DPMST"},
-    {DRM_MODE_ENCODER_DPI, "DPI"},
-};
-
-static const struct type_name connector_status_names[] = {
-    {DRM_MODE_CONNECTED, "connected"},
-    {DRM_MODE_DISCONNECTED, "disconnected"},
-    {DRM_MODE_UNKNOWNCONNECTION, "unknown"},
-};
-
 static const struct type_name connector_type_names[] = {
     {DRM_MODE_CONNECTOR_Unknown, "unknown"},
     {DRM_MODE_CONNECTOR_VGA, "VGA"},
@@ -68,18 +54,6 @@ static const char *lookup_drm_type_name(unsigned int type,
 
   return NULL;
 }
-
-#if 0
-static const char *lookup_drm_encoder_type_name(unsigned int type) {
-  return lookup_drm_type_name(type, encoder_type_names,
-                              ARRAY_ELEMS(encoder_type_names));
-}
-
-static const char *lookup_drm_connector_status_name(unsigned int status) {
-  return lookup_drm_type_name(status, connector_status_names,
-                              ARRAY_ELEMS(connector_status_names));
-}
-#endif
 
 static const char *lookup_drm_connector_type_name(unsigned int type) {
   return lookup_drm_type_name(type, connector_type_names,

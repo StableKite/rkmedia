@@ -114,6 +114,7 @@ public:
   DRMOutPutStream(const char *param);
   virtual ~DRMOutPutStream() { DRMOutPutStream::Close(); }
   static const char *GetStreamName() { return "drm_output_stream"; }
+  using DRMStream::Write;
   virtual bool Write(std::shared_ptr<MediaBuffer>) override;
   virtual int Open() final;
   virtual int Close() final;
@@ -125,7 +126,6 @@ private:
   int zindex;
   bool support_scale;
 
-  bool plane_set;
   std::shared_ptr<DRMDisplayBuffer> disp_buffer;
   ImageRect src_rect;
   ImageRect dst_rect;
@@ -133,8 +133,7 @@ private:
 };
 
 DRMOutPutStream::DRMOutPutStream(const char *param)
-    : DRMStream(param, true), zindex(-1), support_scale(false),
-      plane_set(false) {
+    : DRMStream(param, true), zindex(-1), support_scale(false) {
   if (device.empty())
     return;
   memset(&plane_prop_ids, 0, sizeof(plane_prop_ids));

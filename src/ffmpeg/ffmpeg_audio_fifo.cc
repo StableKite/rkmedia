@@ -18,35 +18,6 @@ extern "C" {
 #endif
 
 namespace easymedia {
-/**
- * Add converted input audio samples to the FIFO buffer for later processing.
- * @param fifo                    Buffer to add the samples to
- * @param new_samples             Samples to be added. The dimensions are
- * channel (for multi-channel audio), sample.
- * @param frame_size              Number of samples to be converted
- * @return Error code (0 if successful)
- */
-static int add_samples_to_fifo(AVAudioFifo *fifo, uint8_t **new_samples,
-                               const int frame_size) {
-  int error;
-
-  /* Make the FIFO as large as it needs to be to hold both,
-   * the old and the new samples. */
-  if ((error = av_audio_fifo_realloc(fifo, av_audio_fifo_size(fifo) +
-                                               frame_size)) < 0) {
-    fprintf(stderr, "Could not reallocate FIFO\n");
-    return error;
-  }
-
-  /* Store the new samples in the FIFO buffer. */
-  if (av_audio_fifo_write(fifo, (void **)new_samples, frame_size) <
-      frame_size) {
-    fprintf(stderr, "Could not write data to FIFO\n");
-    return AVERROR_EXIT;
-  }
-  return 0;
-};
-
 class AudioFifo : public Filter {
 public:
   AudioFifo(const char *param);
@@ -64,7 +35,6 @@ private:
   int64_t in_timestamp; // timebase 1/AV_TIME_BASE
   int64_t in_pts;       // timebase 1/samplerate
   int64_t out_pts;      // timebase 1/samplerate
-  int finished;
 
 #if DEBUG_FILE
   std::ofstream infile;
@@ -73,7 +43,8 @@ private:
 };
 
 AudioFifo::AudioFifo(const char *param)
-    : fifo(NULL), in_timestamp(0), in_pts(0), out_pts(0), finished(0) {
+    : channels(0), sample_rate(0), format(SAMPLE_FMT_NONE), nb_samples(0),
+      fifo(nullptr), in_timestamp(0), in_pts(0), out_pts(0) {
   std::string s_format;
   std::string s_channels;
   std::string s_sample_rate;
@@ -99,16 +70,16 @@ AudioFifo::AudioFifo(const char *param)
     nb_samples = std::atoi(s_nb_samples.c_str());
 
   SampleInfo info = {format, channels, sample_rate, nb_samples};
-  int ret = SampleInfoIsValid(info);
-  if (!ret) {
-    RKMEDIA_LOGI("%s: sample info not valid\n", __func__);
+  if (!SampleInfoIsValid(info) || nb_samples <= 0 ||
+      channels > NUM_DATA_POINTERS || SampleFmtToAVSamFmt(format) == AV_SAMPLE_FMT_NONE) {
+    SetError(-EINVAL);
+    return;
   }
-  assert(ret == 0);
-  assert(nb_samples > 0);
-
-  /* Create the FIFO buffer based on the specified sample format. */
   fifo = av_audio_fifo_alloc(SampleFmtToAVSamFmt(format), channels, 1);
-  assert(fifo);
+  if (!fifo) {
+    SetError(-ENOMEM);
+    return;
+  }
 
 #if DEBUG_FILE
   static int id = 0;
@@ -137,29 +108,35 @@ AudioFifo::~AudioFifo() {
 
 int AudioFifo::SendInput(std::shared_ptr<MediaBuffer> input _UNUSED) {
   int src_linesize = 0;
-  uint8_t *src_data[channels] = {NULL};
+  uint8_t *src_data[NUM_DATA_POINTERS] = {NULL};
 
   if (!input || input->GetType() != Type::Audio || !input->IsValid())
     return -EINVAL;
 
   auto in = std::static_pointer_cast<easymedia::SampleBuffer>(input);
   SampleInfo src_info = in->GetSampleInfo();
-  if (src_info.fmt != format && src_info.channels != channels &&
+  if (src_info.fmt != format || src_info.channels != channels ||
       src_info.sample_rate != sample_rate) {
     RKMEDIA_LOGI("check sample info failed\n");
     return -1;
   }
 
+  const int samples = in->GetSamples();
+  const auto fmt = SampleFmtToAVSamFmt(format);
+  const int bytes = av_samples_get_buffer_size(nullptr, channels, samples, fmt, 1);
+  if (bytes <= 0 || !in->GetPtr() ||
+      static_cast<size_t>(bytes) > in->GetValidSize() ||
+      static_cast<size_t>(bytes) > in->GetSize())
+    return -EINVAL;
+  if (av_samples_fill_arrays(src_data, &src_linesize,
+                             static_cast<const uint8_t *>(in->GetPtr()),
+                             channels, samples, fmt, 1) < 0)
+    return -EINVAL;
+  // av_audio_fifo_write grows the FIFO when the current allocation is full.
+  if (av_audio_fifo_write(fifo, (void **)src_data, samples) != samples)
+    return -EIO;
   in_timestamp = in->GetUSTimeStamp();
-  in_pts += in->GetSamples();
-
-  av_samples_fill_arrays(src_data, &src_linesize, (const uint8_t *)in->GetPtr(),
-                         channels, in->GetSamples(),
-                         SampleFmtToAVSamFmt(format), 1);
-  if (add_samples_to_fifo(fifo, src_data, in->GetSamples())) {
-    RKMEDIA_LOGI("add samples to fifo failed\n");
-    return -1;
-  }
+  in_pts += samples;
 
 #if DEBUG_FILE
   infile.write((const char *)in->GetPtr(), in->GetValidSize());
@@ -169,20 +146,20 @@ int AudioFifo::SendInput(std::shared_ptr<MediaBuffer> input _UNUSED) {
 
 std::shared_ptr<MediaBuffer> AudioFifo::FetchOutput() {
   int linesize = 0;
-  uint8_t *dst_data[channels] = {NULL};
+  uint8_t *dst_data[NUM_DATA_POINTERS] = {NULL};
 
-  if (av_audio_fifo_size(fifo) >= nb_samples ||
-      (finished && av_audio_fifo_size(fifo) > 0)) {
-
-    const int dst_nb_samples = FFMIN(av_audio_fifo_size(fifo), nb_samples);
+  if (av_audio_fifo_size(fifo) >= nb_samples) {
+    const int dst_nb_samples = nb_samples;
     int size = av_samples_get_buffer_size(NULL, channels, dst_nb_samples,
                                           SampleFmtToAVSamFmt(format), 1);
-    assert(size > 0);
+    if (size <= 0)
+      return nullptr;
 
     SampleInfo dst_info = {format, channels, sample_rate, dst_nb_samples};
     auto dst = std::make_shared<easymedia::SampleBuffer>(
         MediaBuffer::Alloc2(size), dst_info);
-    assert(dst);
+    if (!dst->GetPtr())
+      return nullptr;
 
     av_samples_fill_arrays(dst_data, &linesize, (const uint8_t *)dst->GetPtr(),
                            channels, dst_nb_samples,
@@ -196,7 +173,6 @@ std::shared_ptr<MediaBuffer> AudioFifo::FetchOutput() {
     out_pts += dst_nb_samples;
 
     dst->SetSamples(dst_nb_samples);
-    dst->SetValidSize(size);
     dst->SetUSTimeStamp(
         in_timestamp + av_rescale(out_pts - in_pts, AV_TIME_BASE, sample_rate));
 

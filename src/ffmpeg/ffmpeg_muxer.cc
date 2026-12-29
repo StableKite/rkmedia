@@ -24,11 +24,11 @@ public:
   NewMuxerStream(const MediaConfig &mc,
                  const std::shared_ptr<MediaBuffer> &enc_extra_data,
                  int &stream_no) override;
-  virtual bool SetIoStream(std::shared_ptr<Stream> output _UNUSED) {
+  virtual bool SetIoStream(std::shared_ptr<Stream> output _UNUSED) override {
     // do not support
     return false;
   }
-  virtual std::shared_ptr<MediaBuffer> WriteHeader(int stream_no);
+  virtual std::shared_ptr<MediaBuffer> WriteHeader(int stream_no) override;
   virtual std::shared_ptr<MediaBuffer>
   Write(std::shared_ptr<MediaBuffer> orig_data, int stream_no) override;
 
