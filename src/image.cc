@@ -4,13 +4,15 @@
 
 #include "image.h"
 
-#include <assert.h>
+#include <cerrno>
+#include <cstdlib>
 #include <limits.h>
 #include <stdint.h>
 #include <string.h>
 
 #include "key_string.h"
 #include "media_type.h"
+#include "parse_number.h"
 #include "utils.h"
 
 void GetPixFmtNumDen(const PixelFormat &fmt, int &num, int &den) {
@@ -107,22 +109,19 @@ const char *PixFmtToString(PixelFormat fmt) {
 namespace easymedia {
 bool ParseImageInfoFromMap(std::map<std::string, std::string> &params,
                            ImageInfo &info, bool input) {
-  std::string value;
+  ImageInfo parsed = {};
   const char *type = input ? KEY_INPUTDATATYPE : KEY_OUTPUTDATATYPE;
-  CHECK_EMPTY(value, params, type)
-  info.pix_fmt = StringToPixFmt(value.c_str());
-  if (info.pix_fmt == PIX_FMT_NONE) {
-    RKMEDIA_LOGI("unsupport pix fmt %s\n", value.c_str());
+  parsed.pix_fmt = StringToPixFmt(params[type].c_str());
+  if (parsed.pix_fmt == PIX_FMT_NONE ||
+      !ParseInt(params[KEY_BUFFER_WIDTH], parsed.width) ||
+      !ParseInt(params[KEY_BUFFER_HEIGHT], parsed.height) ||
+      !ParseInt(params[KEY_BUFFER_VIR_WIDTH], parsed.vir_width) ||
+      !ParseInt(params[KEY_BUFFER_VIR_HEIGHT], parsed.vir_height) ||
+      parsed.width <= 0 || parsed.height <= 0 ||
+      parsed.vir_width < parsed.width || parsed.vir_height < parsed.height ||
+      !CalPixFmtSize(parsed))
     return false;
-  }
-  CHECK_EMPTY(value, params, KEY_BUFFER_WIDTH)
-  info.width = std::stoi(value);
-  CHECK_EMPTY(value, params, KEY_BUFFER_HEIGHT)
-  info.height = std::stoi(value);
-  CHECK_EMPTY(value, params, KEY_BUFFER_VIR_WIDTH)
-  info.vir_width = std::stoi(value);
-  CHECK_EMPTY(value, params, KEY_BUFFER_VIR_HEIGHT)
-  info.vir_height = std::stoi(value);
+  info = parsed;
   return true;
 }
 
@@ -146,81 +145,70 @@ std::string TwoImageRectToString(const std::vector<ImageRect> &src_dst) {
   if (src_dst.size() < 2)
     return {};
   char r[128] = {0};
-  assert(src_dst[0].x < 10000 && src_dst[0].y < 10000);
-  assert(src_dst[0].w < 10000 && src_dst[0].h < 10000);
-  assert(src_dst[1].x < 10000 && src_dst[1].y < 10000);
-  assert(src_dst[1].w < 10000 && src_dst[1].h < 10000);
   snprintf(r, sizeof(r), "(%d,%d,%d,%d)%s(%d,%d,%d,%d)", src_dst[0].x,
            src_dst[0].y, src_dst[0].w, src_dst[0].h, KEY_RIGHT_DIRECTION,
            src_dst[1].x, src_dst[1].y, src_dst[1].w, src_dst[1].h);
   return r;
 }
 
-std::vector<ImageRect> StringToTwoImageRect(const std::string &str_rect) {
-  std::vector<ImageRect> ret;
-  const char *s = nullptr;
-  if (str_rect.empty() || !(s = strstr(str_rect.c_str(), KEY_RIGHT_DIRECTION)))
-    return ret;
-  const char *args[2] = {str_rect.c_str(), s + sizeof(KEY_RIGHT_DIRECTION) - 1};
-  for (int i = 0; i < 2; i++) {
-    ImageRect rect = {0, 0, 0, 0};
-    int r =
-        sscanf(args[i], "(%d,%d,%d,%d)", &rect.x, &rect.y, &rect.w, &rect.h);
-    if (r != 4) {
-      RKMEDIA_LOGI("Fail to sscanf(ret=%d) : %m\n", r);
-      ret.clear();
-      return ret;
-    }
-    ret.push_back(std::move(rect));
+static bool ParseRect(const char *&cursor, ImageRect &rect) {
+  if (*cursor != '(')
+    return false;
+  ++cursor;
+  int *fields[] = {&rect.x, &rect.y, &rect.w, &rect.h};
+  for (size_t i = 0; i < 4; ++i) {
+    char *end;
+    errno = 0;
+    const auto value = std::strtol(cursor, &end, 10);
+    if (errno || value < INT_MIN || value > INT_MAX || end == cursor)
+      return false;
+    end += strspn(end, " \t");
+    if (*end != (i == 3 ? ')' : ','))
+      return false;
+    *fields[i] = static_cast<int>(value);
+    cursor = end + 1;
   }
-
-  return ret;
+  cursor += strspn(cursor, " \t\r\n");
+  return true;
 }
 
-std::string ImageRectToString(const ImageRect &src_dst) {
-  char r[64] = {0};
-  assert(src_dst.x >= 0 && src_dst.y >= 0);
-  assert(src_dst.x < 10000 && src_dst.y < 10000);
-  assert(src_dst.w < 10000 && src_dst.h < 10000);
-  snprintf(r, sizeof(r), "(%d,%d,%d,%d)", src_dst.x, src_dst.y, src_dst.w,
-           src_dst.h);
+std::vector<ImageRect> StringToTwoImageRect(const std::string &text) {
+  const char *cursor = text.c_str();
+  ImageRect src, dst;
+  constexpr size_t arrow = sizeof(KEY_RIGHT_DIRECTION) - 1;
+  if (!ParseRect(cursor, src) || strncmp(cursor, KEY_RIGHT_DIRECTION, arrow))
+    return {};
+  cursor += arrow;
+  cursor += strspn(cursor, " \t");
+  if (!ParseRect(cursor, dst) || cursor != text.c_str() + text.size())
+    return {};
+  return {src, dst};
+}
+
+std::string ImageRectToString(const ImageRect &rect) {
+  char r[64];
+  snprintf(r, sizeof(r), "(%d,%d,%d,%d)", rect.x, rect.y, rect.w, rect.h);
   return r;
 }
 
-std::vector<ImageRect> StringToImageRect(const std::string &str_rect) {
-  std::vector<ImageRect> ret;
-  const char *start = nullptr;
-  const char *delimiter = nullptr;
-
-  if (str_rect.empty())
-    return ret;
-
-  start = str_rect.c_str();
-  while (start) {
-    delimiter = start;
-    // (x,y,w,h) format check.
-    for (int i = 0; i < 4; i++) {
-      if (i == 3)
-        delimiter = strstr(delimiter, ")");
-      else
-        delimiter = strstr(delimiter, ",");
-      if (!delimiter)
-        return ret;
-      delimiter += 1;
+std::vector<ImageRect> StringToImageRect(const std::string &text) {
+  std::vector<ImageRect> result;
+  const char *cursor = text.c_str();
+  while (cursor < text.c_str() + text.size()) {
+    ImageRect rect;
+    if (!ParseRect(cursor, rect))
+      return {};
+    result.push_back(rect);
+    if (*cursor == ',' || *cursor == ';') {
+      ++cursor;
+      cursor += strspn(cursor, " \t");
+    } else if (!strncmp(cursor, KEY_RIGHT_DIRECTION,
+                        sizeof(KEY_RIGHT_DIRECTION) - 1)) {
+      cursor += sizeof(KEY_RIGHT_DIRECTION) - 1;
+      cursor += strspn(cursor, " \t");
     }
-
-    ImageRect rect = {0, 0, 0, 0};
-    int r = sscanf(start, "(%d,%d,%d,%d)", &rect.x, &rect.y, &rect.w, &rect.h);
-    if (r != 4) {
-      RKMEDIA_LOGI("Fail to sscanf(ret=%d) : %m\n", r);
-      return ret;
-    }
-
-    ret.push_back(std::move(rect));
-    start = strstr(delimiter, "(");
   }
-
-  return ret;
+  return result;
 }
 
 } // namespace easymedia

@@ -20,11 +20,8 @@
 #include "stream.h"
 #include "utils.h"
 
-static bool quit = false;
-static void sigterm_handler(int sig) {
-  fprintf(stderr, "signal %d\n", sig);
-  quit = true;
-}
+static volatile sig_atomic_t quit = 0;
+static void sigterm_handler(int) { quit = 1; }
 
 static char optstr[] = "?:i:w:h:f:";
 
@@ -59,6 +56,49 @@ int MoveDetectionEventProc(std::shared_ptr<easymedia::Flow> flow, bool &loop) {
   }
 
   return 0;
+}
+
+static bool pause_demo(int ms) {
+  while (!quit && ms > 0) {
+    easymedia::msleep(50);
+    ms -= 50;
+  }
+  return !quit;
+}
+
+static void run_demo(std::shared_ptr<easymedia::Flow> video_md_flow) {
+  if (!pause_demo(30000))
+    return;
+
+  RKMEDIA_LOGI("#Disable roi function for 10s....\n");
+  video_md_flow->Control(easymedia::S_MD_ROI_ENABLE, 0);
+  if (!pause_demo(10000))
+    return;
+
+  RKMEDIA_LOGI("#Enable roi function....\n");
+  video_md_flow->Control(easymedia::S_MD_ROI_ENABLE, 1);
+  RKMEDIA_LOGI("#Enable sensitivity....\n");
+  video_md_flow->Control(easymedia::S_MD_SENSITIVITY, 3);
+  if (!pause_demo(3000))
+    return;
+
+  RKMEDIA_LOGI("#Set new roi rects with ImageRect....\n");
+  ImageRect retcs[2];
+  retcs[0].x = 0;
+  retcs[0].y = 0;
+  retcs[0].w = 32;
+  retcs[0].h = 32;
+  retcs[1].x = 32;
+  retcs[1].y = 32;
+  retcs[1].w = 32;
+  retcs[1].h = 32;
+  video_move_detect_set_rects(video_md_flow, retcs, 2);
+  if (!pause_demo(3000))
+    return;
+
+  RKMEDIA_LOGI("#Set new roi rects with String....\n");
+  std::string retcs_str = "(0,0,64,64)(64,64,64,64)(128,128,64,64)";
+  video_move_detect_set_rects(video_md_flow, retcs_str);
 }
 
 int main(int argc, char **argv) {
@@ -103,8 +143,8 @@ int main(int argc, char **argv) {
     }
   }
 
-  if (input_path.empty()) {
-    printf("ERROR: path is not valid!\n");
+  if (input_path.empty() || video_width <= 0 || video_height <= 0) {
+    print_usage(argv[0]);
     exit(EXIT_FAILURE);
   }
 
@@ -118,7 +158,8 @@ int main(int argc, char **argv) {
   }
 
   signal(SIGINT, sigterm_handler);
-  printf("#Dump factroys:");
+  signal(SIGTERM, sigterm_handler);
+  printf("#Dump factories:");
   easymedia::REFLECTOR(Flow)::DumpFactories();
   printf("#Dump streams:");
   easymedia::REFLECTOR(Stream)::DumpFactories();
@@ -136,7 +177,6 @@ int main(int argc, char **argv) {
   stream_param = "";
   PARAM_STRING_APPEND_TO(stream_param, KEY_USE_LIBV4L2, 1);
   PARAM_STRING_APPEND(stream_param, KEY_DEVICE, input_path);
-  // PARAM_STRING_APPEND(param, KEY_SUB_DEVICE, sub_input_path);
   PARAM_STRING_APPEND(stream_param, KEY_V4L2_CAP_TYPE,
                       KEY_V4L2_C_TYPE(VIDEO_CAPTURE));
   PARAM_STRING_APPEND(stream_param, KEY_V4L2_MEM_TYPE,
@@ -183,45 +223,21 @@ int main(int argc, char **argv) {
   }
 
   video_md_flow->RegisterEventHandler(video_md_flow, MoveDetectionEventProc);
-  video_read_flow->AddDownFlow(video_md_flow, 0, 0);
+  if (!video_read_flow->AddDownFlow(video_md_flow, 0, 0)) {
+    video_md_flow->UnRegisterEventHandler();
+    return EXIT_FAILURE;
+  }
   RKMEDIA_LOGI("%s initial finish\n", argv[0]);
-  easymedia::msleep(30000);
-
-  RKMEDIA_LOGI("#Disable roi function for 10s....\n");
-  video_md_flow->Control(easymedia::S_MD_ROI_ENABLE, 0);
-  easymedia::msleep(10000);
-
-  RKMEDIA_LOGI("#Enable roi function....\n");
-  video_md_flow->Control(easymedia::S_MD_ROI_ENABLE, 1);
-  RKMEDIA_LOGI("#Enable sensitivity....\n");
-  video_md_flow->Control(easymedia::S_MD_SENSITIVITY, 3);
-  easymedia::msleep(3000);
-
-  RKMEDIA_LOGI("#Set new roi rects with ImageRect....\n");
-  ImageRect retcs[2];
-  retcs[0].x = 0;
-  retcs[0].y = 0;
-  retcs[0].w = 32;
-  retcs[0].h = 32;
-  retcs[1].x = 32;
-  retcs[1].y = 32;
-  retcs[1].w = 32;
-  retcs[1].h = 32;
-  // video_md_flow->Control(easymedia::S_MD_ROI_RECTS, retcs, 2);
-  video_move_detect_set_rects(video_md_flow, retcs, 2);
-  easymedia::msleep(3000);
-
-  RKMEDIA_LOGI("#Set new roi rects with String....\n");
-  std::string retcs_str = "(0,0,64,64)(64,64,64,64)(128,128,64,64)";
-  video_move_detect_set_rects(video_md_flow, retcs_str);
+  run_demo(video_md_flow);
 
   while (!quit) {
     easymedia::msleep(10);
   }
 
   video_read_flow->RemoveDownFlow(video_md_flow);
+  video_md_flow->UnRegisterEventHandler();
   video_md_flow.reset();
-  video_md_flow.reset();
+  video_read_flow.reset();
 
   return 0;
 }

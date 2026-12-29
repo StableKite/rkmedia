@@ -287,7 +287,11 @@ private:
   ConditionLockMutex cond_mtx;
 
   // event handler
-  std::unique_ptr<EventHandler> event_handler_;
+  // Keep the original one-pointer footprint. Active operations retain their
+  // handler even if the registration is replaced concurrently.
+  struct EventSlot;
+  std::unique_ptr<EventSlot> event_handler_;
+  std::shared_ptr<EventHandler> CurrentEventHandler();
 
   friend class FlowCoroutine;
 

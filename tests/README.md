@@ -54,6 +54,26 @@ clearing a queue during a blocked send, release callbacks that query the
 queue, repeated connections and shutdown of a 60-second timer. CTest limits
 the timer test to 30 seconds.
 
+The `events` test covers payload ownership, notifications queued before
+waiting, FIFO, LIFO and replacement of repeated IDs, callback removal from
+inside a hook, and registration changes during delivery. An event hook owns
+a reference to its Flow. Call `UnRegisterEventHandler()` before releasing the
+last application reference to a waiting hook. Long-running legacy callbacks
+must call `EventHookWait()` or `GetEventMessage()` on the registered source in
+each iteration. Cancellation sets the callback's `bool &loop` there, on the
+callback thread. A hook that only polls that reference cannot observe a stop
+request safely. Hooks that return after one event need no polling loop.
+
+The `files` test writes only to a private temporary directory and, when
+available, the Linux error device `/dev/full`. It checks rename without
+truncation, close errors, padded image reads, rational frame rates, EOF
+with complete and partial blocks, empty input, and per-frame output files.
+`ReName` keeps an open stream at its current position and leaves a closed
+stream closed. File input rejects truncating modes. The reader sends an EOS
+event without emitting a zero-byte buffer. Subsampled images require even
+dimensions on the subsampled axes. Use `path` as a directory and `file_prefix`
+as a basename for single-frame output.
+
 With FFmpeg development libraries installed, add `-DFFMPEG=ON` in a fresh
 directory to exercise the audio FIFO, resampling, AAC and padded NV12 video.
 The H.264 part requires the FFmpeg libx264 encoder and prints a skip message

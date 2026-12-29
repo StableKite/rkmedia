@@ -2,8 +2,10 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <chrono>
 #include <sstream>
 
+#include "../parse_number.h"
 #include "buffer.h"
 #include "flow.h"
 #include "stream.h"
@@ -21,141 +23,156 @@ private:
   void ReadThreadRun();
 
   std::shared_ptr<Stream> fstream;
-  std::string path;
   MediaBuffer::MemType mtype;
   size_t read_size;
   ImageInfo info = {};
-  int fps;
+  std::chrono::nanoseconds interval{0};
   int loop_time;
   std::atomic<bool> loop;
-  std::thread *read_thread;
+  std::thread read_thread;
 };
 
 FileReadFlow::FileReadFlow(const char *param)
-    : mtype(MediaBuffer::MemType::MEM_COMMON), read_size(0), fps(0),
-      loop_time(0), loop(false), read_thread(nullptr) {
-  memset(&info, 0, sizeof(info));
+    : mtype(MediaBuffer::MemType::MEM_COMMON), read_size(0), loop_time(0),
+      loop(false) {
   info.pix_fmt = PIX_FMT_NONE;
   std::map<std::string, std::string> params;
   if (!parse_media_param_map(param, params)) {
     SetError(-EINVAL);
     return;
   }
-  std::string s;
-  std::string value;
-  CHECK_EMPTY_SETERRNO(value, params, KEY_PATH, EINVAL)
-  path = value;
-  CHECK_EMPTY_SETERRNO(value, params, KEY_OPEN_MODE, EINVAL)
-  PARAM_STRING_APPEND(s, KEY_PATH, path);
-  PARAM_STRING_APPEND(s, KEY_OPEN_MODE, value);
-  fstream = REFLECTOR(Stream)::Create<Stream>("file_read_stream", s.c_str());
-  if (!fstream) {
-    fprintf(stderr, "Create stream file_read_stream failed\n");
-    SetError(-EINVAL);
-    return;
-  }
-  value = params[KEY_MEM_TYPE];
-  if (!value.empty())
-    mtype = StringToMemType(value.c_str());
-  value = params[KEY_MEM_SIZE_PERTIME];
-  if (value.empty()) {
-    if (!ParseImageInfoFromMap(params, info)) {
+  const auto &size = params[KEY_MEM_SIZE_PERTIME];
+  if (size.empty()) {
+    if (!ParseImageInfoFromMap(params, info) || !CalPixFmtSize(info, 16)) {
       SetError(-EINVAL);
       return;
     }
   } else {
-    read_size = std::stoul(value);
+    int count;
+    if (!ParseInt(size, count) || count <= 0) {
+      SetError(-EINVAL);
+      return;
+    }
+    read_size = count;
   }
-  value = params[KEY_FPS];
-  if (!value.empty())
-    fps = std::stoi(value);
-  value = params[KEY_LOOP_TIME];
-  if (!value.empty())
-    loop_time = std::stoi(value);
+  const auto &fps = params[KEY_FPS];
+  if (!fps.empty()) {
+    const auto slash = fps.find('/');
+    int num, den = 1;
+    if (!ParseInt(fps.substr(0, slash), num) || num < 0 ||
+        (slash != std::string::npos && !ParseInt(fps.substr(slash + 1), den)) ||
+        den <= 0) {
+      SetError(-EINVAL);
+      return;
+    }
+    if (num > 0)
+      interval = std::chrono::nanoseconds(1000000000LL * den / num);
+  }
+  const auto &loops = params[KEY_LOOP_TIME];
+  if (!loops.empty() && (!ParseInt(loops, loop_time) || loop_time < 0)) {
+    SetError(-EINVAL);
+    return;
+  }
+  const auto &memory = params[KEY_MEM_TYPE];
+  if (!memory.empty())
+    mtype = StringToMemType(memory.c_str());
+  fstream = REFLECTOR(Stream)::Create<Stream>("file_read_stream", param);
+  if (!fstream) {
+    SetError(-EINVAL);
+    return;
+  }
   if (!SetAsSource(std::vector<int>({0}), void_transaction00, "FileReadFlow")) {
     SetError(-EINVAL);
     return;
   }
   SetFlowTag("FileReadFlow");
   loop = true;
-  read_thread = new std::thread(&FileReadFlow::ReadThreadRun, this);
-  if (!read_thread) {
-    loop = false;
-    SetError(-EINVAL);
-    return;
-  }
+  read_thread = std::thread(&FileReadFlow::ReadThreadRun, this);
 }
 
 FileReadFlow::~FileReadFlow() {
-  StopAllThread();
-  if (read_thread) {
-    source_start_cond_mtx->lock();
-    loop = false;
-    source_start_cond_mtx->notify();
-    source_start_cond_mtx->unlock();
-    read_thread->join();
-    delete read_thread;
+  loop = false;
+  if (read_thread.joinable()) {
+    {
+      AutoLockMutex guard(*source_start_cond_mtx);
+      source_start_cond_mtx->notify();
+    }
+    read_thread.join();
   }
-  fstream.reset();
+  StopAllThread();
 }
 
 void FileReadFlow::ReadThreadRun() {
-  source_start_cond_mtx->lock();
-  while (loop && waite_down_flow && down_flow_num == 0 && IsEnable())
-    source_start_cond_mtx->wait();
-  source_start_cond_mtx->unlock();
-  AutoPrintLine apl(__func__);
-  size_t alloc_size = read_size;
-  bool is_image = (info.pix_fmt != PIX_FMT_NONE);
-  if (!alloc_size && is_image) {
-    alloc_size = CalPixFmtSize(info.pix_fmt, info.width, info.height, 16);
+  {
+    AutoLockMutex guard(*source_start_cond_mtx);
+    while (loop && waite_down_flow && down_flow_num == 0 && IsEnable())
+      source_start_cond_mtx->wait();
   }
+
+  const size_t capacity = read_size ? read_size : CalPixFmtSize(info, 16);
+  bool produced = false;
+  auto deadline = std::chrono::steady_clock::now();
   while (loop && IsEnable()) {
-    if (fstream->Eof()) {
-      if (loop_time-- > 0) {
-        fstream->Seek(0, SEEK_SET);
-      } else {
-        NotifyToEventHandler(MSG_FLOW_EVENT_INFO_EOS);
+    auto storage = MediaBuffer::Alloc2(capacity, mtype);
+    if (!storage.GetPtr()) {
+      LOG_NO_MEMORY();
+      break;
+    }
+
+    std::shared_ptr<MediaBuffer> buffer;
+    if (read_size) {
+      storage.BeginCPUAccess(false);
+      const auto count = fstream->Read(storage.GetPtr(), 1, read_size);
+      storage.EndCPUAccess(false);
+      if (count > read_size || (count != read_size && !fstream->Eof()))
         break;
+      if (count) {
+        storage.SetValidSize(count);
+        buffer = std::make_shared<MediaBuffer>(storage);
+      }
+    } else {
+      // File input has no virtual padding. Do not expose stale padding from
+      // reusable allocations when the requested buffer has a larger stride.
+      storage.BeginCPUAccess(false);
+      if (info.vir_width != info.width || info.vir_height != info.height)
+        memset(storage.GetPtr(), 0, capacity);
+      const bool complete = fstream->ReadImage(storage.GetPtr(), info);
+      storage.EndCPUAccess(false);
+      if (complete) {
+        buffer = std::make_shared<ImageBuffer>(storage, info);
+        if (info.pix_fmt == PIX_FMT_FBC0 || info.pix_fmt == PIX_FMT_FBC2)
+          buffer->SetValidSize(
+              CalPixFmtSize(info.pix_fmt, info.width, info.height));
       }
     }
-    auto buffer = MediaBuffer::Alloc(alloc_size, mtype);
+
     if (!buffer) {
-      LOG_NO_MEMORY();
+      if (!fstream->Eof())
+        break;
+      if (!produced || !loop_time) {
+        NotifyToEventHandler(MSG_FLOW_EVENT_INFO_EOS);
+        return;
+      }
+      if (fstream->Seek(0, SEEK_SET) != 0)
+        break;
+      --loop_time;
+      produced = false;
       continue;
     }
-    if (is_image) {
-      auto imagebuffer = std::make_shared<ImageBuffer>(*(buffer.get()), info);
-      if (!imagebuffer) {
-        LOG_NO_MEMORY();
-        continue;
-      }
-      buffer = imagebuffer;
-    }
-    size_t size;
-    if (read_size) {
-      size = fstream->Read(buffer->GetPtr(), 1, read_size);
-      if (size != read_size && !fstream->Eof()) {
-        RKMEDIA_LOGI("read get %d != expect %d\n", (int)size, (int)read_size);
-        SetDisable();
-        break;
-      }
-      buffer->SetValidSize(size);
-    }
-    if (is_image) {
-      if (!fstream->ReadImage(buffer->GetPtr(), info)) {
-        if (!fstream->Eof()) {
-          SetDisable();
-          break;
-        } else {
-          continue;
-        }
-      }
-    }
+
+    produced = true;
     buffer->SetUSTimeStamp(gettimeofday());
     SendInput(buffer, 0);
-    if (fps > 0)
-      msleep(1000 / fps);
+    if (interval.count() > 0) {
+      deadline += interval;
+      AutoLockMutex guard(*source_start_cond_mtx);
+      source_start_cond_mtx->wait_until(
+          deadline, [this] { return !loop || !IsEnable(); });
+    }
+  }
+  if (loop && IsEnable()) {
+    SetDisable();
+    NotifyToEventHandler(MSG_FLOW_EVENT_ERROR_UNKNOW);
   }
 }
 
@@ -171,25 +188,18 @@ public:
   virtual ~FileWriteFlow();
   static const char *GetFlowName() { return "file_write_flow"; }
 
-  std::string GetSaveMode() { return save_mode; }
-  std::string GetPath() { return path; }
-  size_t GetFileIndex() { return file_index; }
-  std::string GenFilePath(time_t curtime = 0);
-
 private:
   friend bool save_buffer(Flow *f, MediaBufferVector &input_vector);
-
-private:
+  std::string GenFilePath();
   std::shared_ptr<Stream> fstream;
-  std::string path;
-  std::string save_mode;
+  bool single_frame = false;
   std::string file_path;
   std::string file_prefix;
   std::string file_suffix;
   size_t file_index;
 };
 
-std::string FileWriteFlow::GenFilePath(time_t curtime) {
+std::string FileWriteFlow::GenFilePath() {
   std::ostringstream ostr;
 
   if (!file_path.empty()) {
@@ -201,11 +211,12 @@ std::string FileWriteFlow::GenFilePath(time_t curtime) {
     ostr << file_prefix;
   }
 
-  if (curtime == 0)
-    curtime = time(NULL);
-
-  char time_str[128] = {0};
-  strftime(time_str, sizeof(time_str), "_%Y%m%d_%H%M%S", localtime(&curtime));
+  const auto now = time(nullptr);
+  struct tm local;
+  char time_str[32];
+  if (!localtime_r(&now, &local) ||
+      !strftime(time_str, sizeof(time_str), "_%Y%m%d_%H%M%S", &local))
+    return {};
 
   ostr << time_str;
 
@@ -225,26 +236,22 @@ FileWriteFlow::FileWriteFlow(const char *param) : file_index(0) {
     SetError(-EINVAL);
     return;
   }
-  std::string s;
-  std::string value;
   file_prefix = params[KEY_FILE_PREFIX];
-  if (file_prefix.empty()) {
-    RKMEDIA_LOGI("FileWriteFlow will use default path\n");
-    CHECK_EMPTY_SETERRNO(value, params, KEY_PATH, EINVAL)
-    path = value;
-  } else {
-    file_path = params[KEY_PATH];
-    file_suffix = params[KEY_FILE_SUFFIX];
-    path = GenFilePath();
+  file_suffix = params[KEY_FILE_SUFFIX];
+  file_path = params[KEY_PATH];
+  single_frame = params[KEY_SAVE_MODE] == KEY_SAVE_MODE_SINGLE;
+  if (file_path.empty() && file_prefix.empty()) {
+    SetError(-EINVAL);
+    return;
   }
-  save_mode = params[KEY_SAVE_MODE];
-  if (save_mode.empty())
-    save_mode = KEY_SAVE_MODE_CONTIN;
-
-  CHECK_EMPTY_SETERRNO(value, params, KEY_OPEN_MODE, EINVAL)
-  PARAM_STRING_APPEND(s, KEY_PATH, path);
-  PARAM_STRING_APPEND(s, KEY_OPEN_MODE, value);
-  PARAM_STRING_APPEND(s, KEY_SAVE_MODE, save_mode);
+  std::string s;
+  if (single_frame) {
+    PARAM_STRING_APPEND(s, KEY_SAVE_MODE, KEY_SAVE_MODE_SINGLE);
+  } else {
+    const auto path = file_prefix.empty() ? file_path : GenFilePath();
+    PARAM_STRING_APPEND(s, KEY_PATH, path);
+  }
+  PARAM_STRING_APPEND(s, KEY_OPEN_MODE, params[KEY_OPEN_MODE]);
   fstream = REFLECTOR(Stream)::Create<Stream>("file_write_stream", s.c_str());
   if (!fstream) {
     fprintf(stderr, "Create stream file_write_stream failed\n");
@@ -260,7 +267,7 @@ FileWriteFlow::FileWriteFlow(const char *param) : file_index(0) {
   sm.process = save_buffer;
 
   if (!InstallSlotMap(sm, "FileWriteFlow", 0)) {
-    RKMEDIA_LOGI("Fail to InstallSlotMap for FileWriteFlow\n");
+    SetError(-EINVAL);
     return;
   }
   SetFlowTag("FileWriteFlow");
@@ -277,13 +284,24 @@ bool save_buffer(Flow *f, MediaBufferVector &input_vector) {
   if (!buffer)
     return true;
 
-  if (flow->GetSaveMode() == KEY_SAVE_MODE_SINGLE) {
-    flow->fstream->NewStream(flow->GenFilePath());
-    return flow->fstream->WriteAndClose(buffer->GetPtr(), 1,
-                                        buffer->GetValidSize());
-  } else {
-    return flow->fstream->Write(buffer->GetPtr(), 1, buffer->GetValidSize());
+  const auto bytes = buffer->GetValidSize();
+  if (!bytes)
+    return true;
+  if (!buffer->GetPtr() || bytes > buffer->GetSize() ||
+      (flow->single_frame &&
+       flow->fstream->NewStream(flow->GenFilePath()) != 0)) {
+    flow->NotifyToEventHandler(MSG_FLOW_EVENT_ERROR_UNKNOW);
+    return false;
   }
+  buffer->BeginCPUAccess(true);
+  const bool saved =
+      flow->single_frame
+          ? flow->fstream->WriteAndClose(buffer->GetPtr(), 1, bytes) == 0
+          : flow->fstream->Write(buffer->GetPtr(), 1, bytes) == bytes;
+  buffer->EndCPUAccess(true);
+  if (!saved)
+    flow->NotifyToEventHandler(MSG_FLOW_EVENT_ERROR_UNKNOW);
+  return saved;
 }
 
 DEFINE_FLOW_FACTORY(FileWriteFlow, Flow)

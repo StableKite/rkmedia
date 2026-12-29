@@ -20,11 +20,8 @@
 #include "stream.h"
 #include "utils.h"
 
-static bool quit = false;
-static void sigterm_handler(int sig) {
-  fprintf(stderr, "signal %d\n", sig);
-  quit = true;
-}
+static volatile sig_atomic_t quit = 0;
+static void sigterm_handler(int) { quit = 1; }
 
 static char optstr[] = "?:i:w:h:f:";
 
@@ -46,7 +43,7 @@ int OcclusionDetectionEventProc(std::shared_ptr<easymedia::Flow> flow,
       OcclusionDetectEvent *odevent =
           (OcclusionDetectEvent *)param->GetParams();
       if (odevent) {
-        printf("@@@ MD: Get occlusion info[%d]: IMG:%dx%d\n", odevent->info_cnt,
+        printf("@@@ OD: Get occlusion info[%d]: IMG:%dx%d\n", odevent->info_cnt,
                odevent->img_width, odevent->img_height);
         OcclusionDetecInfo *odinfo = odevent->data;
         for (int i = 0; i < odevent->info_cnt; i++) {
@@ -106,8 +103,8 @@ int main(int argc, char **argv) {
     }
   }
 
-  if (input_path.empty()) {
-    printf("ERROR: path is not valid!\n");
+  if (input_path.empty() || video_width <= 0 || video_height <= 0) {
+    print_usage(argv[0]);
     exit(EXIT_FAILURE);
   }
 
@@ -121,7 +118,8 @@ int main(int argc, char **argv) {
   }
 
   signal(SIGINT, sigterm_handler);
-  printf("#Dump factroys:");
+  signal(SIGTERM, sigterm_handler);
+  printf("#Dump factories:");
   easymedia::REFLECTOR(Flow)::DumpFactories();
   printf("#Dump streams:");
   easymedia::REFLECTOR(Stream)::DumpFactories();
@@ -139,7 +137,6 @@ int main(int argc, char **argv) {
   stream_param = "";
   PARAM_STRING_APPEND_TO(stream_param, KEY_USE_LIBV4L2, 1);
   PARAM_STRING_APPEND(stream_param, KEY_DEVICE, input_path);
-  // PARAM_STRING_APPEND(param, KEY_SUB_DEVICE, sub_input_path);
   PARAM_STRING_APPEND(stream_param, KEY_V4L2_CAP_TYPE,
                       KEY_V4L2_C_TYPE(VIDEO_CAPTURE));
   PARAM_STRING_APPEND(stream_param, KEY_V4L2_MEM_TYPE,
@@ -185,7 +182,7 @@ int main(int argc, char **argv) {
   flow_name = "filter";
   flow_param = "";
   PARAM_STRING_APPEND(flow_param, KEY_NAME, "rkrga");
-  PARAM_STRING_APPEND(flow_param, KEY_INPUTDATATYPE, IMAGE_NV12);
+  PARAM_STRING_APPEND(flow_param, KEY_INPUTDATATYPE, pixel_format);
   // Set output buffer type.
   PARAM_STRING_APPEND(flow_param, KEY_OUTPUTDATATYPE, IMAGE_RGB888);
   // Set output buffer size.
@@ -216,7 +213,6 @@ int main(int argc, char **argv) {
   flow_name = "output_stream";
   flow_param = "";
   PARAM_STRING_APPEND(flow_param, KEY_NAME, "drm_output_stream");
-  // PARAM_STRING_APPEND(flow_param, KEY_INPUTDATATYPE, IMAGE_NV12);
 
   stream_param = "";
   PARAM_STRING_APPEND(stream_param, KEY_DEVICE, "/dev/dri/card0");
@@ -224,7 +220,6 @@ int main(int argc, char **argv) {
   PARAM_STRING_APPEND_TO(stream_param, KEY_BUFFER_HEIGHT, 1280);
   PARAM_STRING_APPEND_TO(stream_param, KEY_BUFFER_VIR_WIDTH, 720);
   PARAM_STRING_APPEND_TO(stream_param, KEY_BUFFER_VIR_HEIGHT, 1280);
-  // PARAM_STRING_APPEND(stream_param, KEY_OUTPUTDATATYPE, IMAGE_NV12);
   PARAM_STRING_APPEND(stream_param, "framerate", "60");
   PARAM_STRING_APPEND(stream_param, "plane_type", "Primary");
   PARAM_STRING_APPEND(stream_param, "ZPOS", "0");
@@ -240,41 +235,22 @@ int main(int argc, char **argv) {
 
   video_od_flow->RegisterEventHandler(video_od_flow,
                                       OcclusionDetectionEventProc);
-  video_read_flow->AddDownFlow(video_od_flow, 0, 0);
-  video_read_flow->AddDownFlow(video_process_flow, 0, 0);
-  video_process_flow->AddDownFlow(video_display_flow, 0, 0);
+  if (!video_process_flow->AddDownFlow(video_display_flow, 0, 0) ||
+      !video_read_flow->AddDownFlow(video_od_flow, 0, 0) ||
+      !video_read_flow->AddDownFlow(video_process_flow, 0, 0)) {
+    video_od_flow->UnRegisterEventHandler();
+    return EXIT_FAILURE;
+  }
   RKMEDIA_LOGI("%s initial finish\n", argv[0]);
-
-#if 0
-  easymedia::msleep(30000);
-
-  RKMEDIA_LOGI("#Disable roi function for 10s....\n");
-  video_od_flow->Control(easymedia::S_OD_ROI_ENABLE, 0);
-  easymedia::msleep(10000);
-
-  RKMEDIA_LOGI("#Enable roi function....\n");
-  video_od_flow->Control(easymedia::S_OD_ROI_ENABLE, 1);
-  easymedia::msleep(3000);
-
-  RKMEDIA_LOGI("#Set new roi rects with ImageRect....\n");
-  ImageRect retcs[2];
-  retcs[0].x = 0;
-  retcs[0].y = 0;
-  retcs[0].w = video_width;
-  retcs[0].h = video_height / 2;
-  retcs[1].x = 0;
-  retcs[1].y = video_height / 2;
-  retcs[1].w = video_width;
-  retcs[1].h = video_height / 2;
-  video_od_flow->Control(easymedia::S_OD_ROI_RECTS, retcs, 2);
-  easymedia::msleep(3000);
-#endif
 
   while (!quit) {
     easymedia::msleep(10);
   }
 
   video_read_flow->RemoveDownFlow(video_od_flow);
+  video_read_flow->RemoveDownFlow(video_process_flow);
+  video_process_flow->RemoveDownFlow(video_display_flow);
+  video_od_flow->UnRegisterEventHandler();
   video_read_flow.reset();
   video_od_flow.reset();
 

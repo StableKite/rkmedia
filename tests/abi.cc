@@ -5,6 +5,7 @@
 #endif
 #include <cstdio>
 #include <cstring>
+#include <future>
 
 using namespace easymedia;
 struct Layout : public Flow {
@@ -17,6 +18,9 @@ struct Layout : public Flow {
     SIZE(Flow::FlowMap);
     SIZE(Flow::Input);
     SIZE(SlotMap);
+    SIZE(EventParam);
+    SIZE(EventMessage);
+    SIZE(EventHandler);
     SIZE(MediaBuffer);
     SIZE(ImageBuffer);
     SIZE(SampleBuffer);
@@ -30,6 +34,23 @@ struct Layout : public Flow {
   }
   unsigned char sentinel[10];
 };
+
+struct Receiver : Flow {
+  std::promise<int> received;
+};
+
+static int Receive(std::shared_ptr<Flow> source, bool &) {
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (std::chrono::steady_clock::now() < deadline) {
+    if (auto msg = source->GetEventMessage()) {
+      std::static_pointer_cast<Receiver>(source)->received.set_value(
+          msg->GetEventParam()->GetId());
+      break;
+    }
+    std::this_thread::yield();
+  }
+  return 0;
+}
 
 int main() {
   Layout::print();
@@ -50,5 +71,13 @@ int main() {
     return 3;
   flow.SetOutputCallBack(nullptr, nullptr);
   flow.SetDisable();
+  auto receiver = std::make_shared<Receiver>();
+  auto id = receiver->received.get_future();
+  receiver->RegisterEventHandler(receiver, Receive);
+  receiver->NotifyToEventHandler(42);
+  auto status = id.wait_for(std::chrono::seconds(5));
+  receiver->UnRegisterEventHandler();
+  if (status != std::future_status::ready || id.get() != 42)
+    return 4;
   puts("PASS");
 }

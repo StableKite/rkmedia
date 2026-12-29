@@ -21,6 +21,18 @@ static void TestFormats() {
   CHECK(CalPixFmtSize(PIX_FMT_FBC2, 17, 15) == 4096 + 1024);
   CHECK(CalPixFmtSize(PIX_FMT_RGB888, 30000, 30000) == 0);
   CHECK(TwoImageRectToString({}).empty());
+  const ImageRect large = {-1, 0, 11000, INT_MAX};
+  const auto text = ImageRectToString(large);
+  CHECK(text == "(-1,0,11000,2147483647)");
+  CHECK(TwoImageRectToString({large, large}) == text + "->" + text);
+#ifdef TEST_INTERNAL_FORMATS
+  auto rects = StringToTwoImageRect(text + "->" + text);
+  CHECK(rects.size() == 2 && rects[0].x == -1 && rects[1].h == INT_MAX);
+  CHECK(StringToImageRect(text + text).size() == 2);
+  CHECK(StringToImageRect("(0,0,3,4)(5,6,7,8").empty());
+  CHECK(StringToImageRect("(0,0,9999999999999999999999,1)").empty());
+  CHECK(StringToTwoImageRect(text + "->(1,2,3,4").empty());
+#endif
 }
 
 static void TestClone() {

@@ -4,7 +4,6 @@
 
 #include "stream.h"
 
-#include <assert.h>
 #include <errno.h>
 #include <stdio.h>
 
@@ -13,152 +12,160 @@
 
 namespace easymedia {
 
-#define CHECK_FILE(f)                                                          \
-  if (!f) {                                                                    \
-    errno = EBADF;                                                             \
-    return -1;                                                                 \
-  }
-
 class FileStream : public Stream {
 public:
-  FileStream(const char *param);
-  virtual ~FileStream() {
+  FileStream(const char *param, bool writing) : output(writing) {
+    std::map<std::string, std::string> params;
+    if (!parse_media_param_map(param, params))
+      return;
+    path = params[KEY_PATH];
+    open_mode = params[KEY_OPEN_MODE];
+    open_late = output && params[KEY_SAVE_MODE] == KEY_SAVE_MODE_SINGLE;
+  }
+
+  ~FileStream() override {
     if (file)
-      FileStream::Close();
+      Close();
   }
-  virtual size_t Read(void *ptr, size_t size, size_t nmemb) final {
-    if (!Readable())
+
+  size_t Read(void *ptr, size_t size, size_t count) final {
+    if (!size || !count)
+      return 0;
+    if (!CheckTransfer(ptr, size, count, Readable()))
+      return SIZE_MAX;
+    return fread(ptr, size, count, file);
+  }
+
+  int Seek(int64_t offset, int whence) final {
+    if (!file || !Seekable()) {
+      errno = EBADF;
       return -1;
-    CHECK_FILE(file)
-    return fread(ptr, size, nmemb, file);
-  }
-  virtual int Seek(int64_t offset, int whence) final {
-    if (!Seekable())
+    }
+    const auto position = static_cast<off_t>(offset);
+    if (position != offset) {
+      errno = EOVERFLOW;
       return -1;
-    CHECK_FILE(file)
-    return fseek(file, offset, whence);
+    }
+    return fseeko(file, position, whence);
   }
-  virtual long Tell() final {
-    CHECK_FILE(file)
+
+  long Tell() final {
+    if (!file) {
+      errno = EBADF;
+      return -1;
+    }
     return ftell(file);
   }
-  virtual size_t Write(const void *ptr, size_t size, size_t nmemb) final {
-    if (!Writeable())
-      return -1;
-    CHECK_FILE(file)
-    return fwrite(ptr, size, nmemb, file);
+
+  size_t Write(const void *ptr, size_t size, size_t count) final {
+    if (!size || !count)
+      return 0;
+    if (!CheckTransfer(ptr, size, count, Writeable()))
+      return SIZE_MAX;
+    return fwrite(ptr, size, count, file);
   }
-  virtual size_t WriteAndClose(const void *ptr, size_t size,
-                               size_t nmemb) final {
-    if (!Writeable())
-      return -1;
-    CHECK_FILE(file)
 
-    const size_t written = fwrite(ptr, size, nmemb, file);
-    const bool write_failed = written != nmemb || ferror(file);
-    const int write_errno = errno;
-    const int close_ret = Close();
-
-    if (write_failed) {
-      errno = write_errno ? write_errno : EIO;
-      return static_cast<size_t>(-1);
+  size_t WriteAndClose(const void *ptr, size_t size, size_t count) final {
+    if (!file || !Writeable()) {
+      errno = EBADF;
+      return SIZE_MAX;
     }
-    if (close_ret != 0)
-      return static_cast<size_t>(-1);
+    errno = 0;
+    const auto written = Write(ptr, size, count);
+    const bool failed = written != count || ferror(file);
+    const int saved_errno = errno;
+    const int ret = Close();
+    if (failed) {
+      errno = saved_errno ? saved_errno : EIO;
+      return SIZE_MAX;
+    }
+    return ret == 0 ? 0 : SIZE_MAX;
+  }
+
+  bool Eof() final { return !file || feof(file); }
+
+  int NewStream(std::string new_path) final {
+    if (file && Close() != 0)
+      return -1;
+    path = std::move(new_path);
+    return Open();
+  }
+
+  int ReName(std::string old_path, std::string new_path) final {
+    if (file && old_path != path) {
+      errno = EINVAL;
+      return -1;
+    }
+    // POSIX rename keeps the file open. Reopening with "w" would truncate it.
+    if (file && Writeable() && fflush(file) != 0)
+      return -1;
+    if (rename(old_path.c_str(), new_path.c_str()) != 0)
+      return -1;
+    path = std::move(new_path);
     return 0;
   }
 
-  virtual bool Eof() final {
-    if (!file) {
-      errno = EBADF;
-      return true;
+  int Open() final {
+    if (open_mode.empty() || (!output && open_mode.front() != 'r') ||
+        (output && open_mode.front() != 'w' && open_mode.front() != 'a' &&
+         !(open_mode.front() == 'r' &&
+           open_mode.find('+') != std::string::npos))) {
+      errno = EINVAL;
+      return -1;
     }
-    return eof ? eof : !!feof(file);
-  }
-
-  virtual int NewStream(std::string new_path) {
-    Close();
-    path = new_path;
-    RKMEDIA_LOGI("NewStream file:%s\n", new_path.c_str());
-    return Open();
-  }
-
-  virtual int ReName(std::string old_path, std::string new_path) {
-    int ret;
-    Close();
-    ret = rename(old_path.c_str(), new_path.c_str());
-    if (ret)
-      return ret;
-    path = new_path;
-    return Open();
-  };
-
-protected:
-  virtual int Open() {
     if (open_late) {
-      open_late = 0;
+      open_late = false;
       return 0;
     }
-    if (path.empty() || open_mode.empty())
+    if (path.empty()) {
+      errno = EINVAL;
       return -1;
+    }
     file = fopen(path.c_str(), open_mode.c_str());
     if (!file)
       return -1;
-    eof = false;
-    SetReadable(true);
-    SetWriteable(true);
+    SetReadable(!output);
+    SetWriteable(output);
     SetSeekable(true);
     return 0;
   }
-  virtual int Close() final {
+
+  int Close() final {
     if (!file) {
       errno = EBADF;
       return EOF;
     }
-    eof = true;
-    int ret = fclose(file);
-    file = NULL;
-    return ret;
+    FILE *closing = file;
+    file = nullptr;
+    Stream::Close();
+    return fclose(closing);
   }
 
 private:
+  bool CheckTransfer(const void *ptr, size_t size, size_t count, bool allowed) {
+    if (!file || !allowed)
+      errno = EBADF;
+    else if (!ptr)
+      errno = EINVAL;
+    else if (count > SIZE_MAX / size)
+      errno = EOVERFLOW;
+    else
+      return true;
+    return false;
+  }
+
   std::string path;
   std::string open_mode;
-  std::string save_mode;
-  FILE *file;
-  bool eof;
-  int open_late;
+  FILE *file = nullptr;
+  bool open_late = false;
+  const bool output;
 };
-
-FileStream::FileStream(const char *param)
-    : file(NULL), eof(true), open_late(0) {
-  std::map<std::string, std::string> params;
-  std::list<std::pair<const std::string, std::string &>> req_list;
-  req_list.push_back(
-      std::pair<const std::string, std::string &>(KEY_PATH, path));
-  req_list.push_back(
-      std::pair<const std::string, std::string &>(KEY_OPEN_MODE, open_mode));
-  int ret = parse_media_param_match(param, params, req_list);
-  save_mode = params[KEY_SAVE_MODE];
-  if (save_mode.empty())
-    save_mode = KEY_SAVE_MODE_CONTIN;
-  if (save_mode == KEY_SAVE_MODE_SINGLE)
-    open_late = 1;
-  UNUSED(ret);
-}
 
 // FileWriteStream
 class FileWriteStream : public FileStream {
 public:
-  FileWriteStream(const char *param) : FileStream(param) {}
-  virtual ~FileWriteStream() = default;
+  explicit FileWriteStream(const char *param) : FileStream(param, true) {}
   static const char *GetStreamName() { return "file_write_stream"; }
-  virtual int Open() final {
-    int ret = FileStream::Open();
-    if (!ret)
-      SetReadable(false);
-    return ret;
-  }
 };
 
 DEFINE_STREAM_FACTORY(FileWriteStream, Stream)
@@ -172,15 +179,8 @@ const char *FACTORY(FileWriteStream)::OutPutDataType() { return STREAM_FILE; }
 // FileReadStream
 class FileReadStream : public FileStream {
 public:
-  FileReadStream(const char *param) : FileStream(param) {}
-  virtual ~FileReadStream() = default;
+  explicit FileReadStream(const char *param) : FileStream(param, false) {}
   static const char *GetStreamName() { return "file_read_stream"; }
-  virtual int Open() final {
-    int ret = FileStream::Open();
-    if (!ret)
-      SetWriteable(false);
-    return ret;
-  }
 };
 
 DEFINE_STREAM_FACTORY(FileReadStream, Stream)

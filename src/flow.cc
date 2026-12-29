@@ -338,6 +338,10 @@ DEFINE_PART_FINAL_EXPOSE_PRODUCT(Flow, Flow)
 
 const FunctionProcess Flow::void_transaction00 = void_transaction<0, 0>;
 
+struct Flow::EventSlot {
+  std::shared_ptr<EventHandler> handler;
+};
+
 Flow::Flow()
     : out_slot_num(0), input_slot_num(0), down_flow_num(0),
       waite_down_flow(true), event_handler2_(nullptr), event_callback_(nullptr),
@@ -349,7 +353,10 @@ Flow::Flow()
       user_callback_(nullptr), out_handler_(nullptr), out_callback_(nullptr),
       run_times(-1) {}
 
-Flow::~Flow() { StopAllThread(); }
+Flow::~Flow() {
+  StopAllThread();
+  UnRegisterEventHandler();
+}
 
 void Flow::SetDisable() {
   AutoLockMutex guard(cond_mtx);
@@ -860,46 +867,63 @@ bool Flow::ParseWrapFlowParams(const char *param,
   return true;
 }
 
+std::shared_ptr<EventHandler> Flow::CurrentEventHandler() {
+  if (auto local = EventHandler::CurrentFor(this))
+    return local;
+  AutoLockMutex guard(cond_mtx);
+  return event_handler_ ? event_handler_->handler : nullptr;
+}
+
 void Flow::RegisterEventHandler(std::shared_ptr<Flow> flow, EventHook proc) {
-  event_handler_.reset(new EventHandler());
-  if (event_handler_) {
-    event_handler_->RegisterEventHook(flow, proc);
+  if (!flow || !proc)
+    return;
+  auto next = std::make_shared<EventHandler>();
+  {
+    AutoLockMutex guard(cond_mtx);
+    if (!event_handler_)
+      event_handler_.reset(new EventSlot);
+    next->Start(this, flow, proc, next);
+    next.swap(event_handler_->handler);
   }
+  if (next)
+    next->UnRegisterEventHook();
 }
 
 void Flow::UnRegisterEventHandler() {
-  if (event_handler_) {
-    event_handler_->UnRegisterEventHook();
-    event_handler_.reset(nullptr);
+  std::shared_ptr<EventHandler> previous;
+  {
+    AutoLockMutex guard(cond_mtx);
+    if (!event_handler_ || !event_handler_->handler)
+      return;
+    auto local = EventHandler::CurrentFor(this);
+    if (local && local != event_handler_->handler)
+      return;
+    previous.swap(event_handler_->handler);
   }
+  previous->UnRegisterEventHook();
 }
 
 void Flow::NotifyToEventHandler(EventParamPtr param, int type) {
-  if (event_handler_) {
-    MessagePtr msg = std::make_shared<EventMessage>(this, param, type);
-    event_handler_->NotifyToEventHandler(msg);
-    event_handler_->SignalEventHook();
-  }
+  if (!param)
+    return;
+  if (auto handler = CurrentEventHandler())
+    handler->NotifyToEventHandler(std::make_shared<EventMessage>(this, param, type));
 }
 
 void Flow::NotifyToEventHandler(int id, int type) {
-  if (event_handler_) {
-    EventParamPtr event_param = std::make_shared<EventParam>(id, 0);
-    MessagePtr msg = std::make_shared<EventMessage>(this, event_param, type);
-    event_handler_->NotifyToEventHandler(msg);
-    event_handler_->SignalEventHook();
-  }
+  if (auto handler = CurrentEventHandler())
+    handler->NotifyToEventHandler(std::make_shared<EventMessage>(
+        this, std::make_shared<EventParam>(id), type));
 }
 
 void Flow::EventHookWait() {
-  if (event_handler_)
-    event_handler_->EventHookWait();
+  if (auto handler = CurrentEventHandler())
+    handler->EventHookWait();
 }
 
 MessagePtr Flow::GetEventMessage() {
-  if (event_handler_)
-    return event_handler_->GetEventMessage();
-  return nullptr;
+  auto handler = CurrentEventHandler();
+  return handler ? handler->GetEventMessage() : nullptr;
 }
 
 EventParamPtr Flow::GetEventParam(MessagePtr msg) {
