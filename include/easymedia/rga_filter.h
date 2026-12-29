@@ -66,7 +66,9 @@ private:
   std::map<int, OsdInfo> osds;
   std::mutex luma_mutex;
   std::condition_variable luma_cond;
-  std::shared_ptr<ImageRegionLuma> pending_luma;
+  // Preserve the ABI of the former inline request, including array stride.
+  alignas(ImageRegionLuma) std::shared_ptr<ImageRegionLuma> pending_luma;
+  unsigned char abi_reserved[sizeof(ImageRegionLuma) - sizeof(pending_luma)] _UNUSED;
 };
 
 int rga_blit(std::shared_ptr<ImageBuffer> src, std::shared_ptr<ImageBuffer> dst,

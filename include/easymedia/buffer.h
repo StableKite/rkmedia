@@ -10,6 +10,7 @@
 #include <string.h>
 #include <sys/time.h>
 
+#include <list>
 #include <memory>
 #include <string>
 #include <vector>
@@ -398,7 +399,16 @@ public:
 
 private:
   struct State;
-  std::shared_ptr<State> state;
+  // Applications compiled against firefly may embed a BufferPool or create
+  // arrays of pools. Keep the original size and alignment for each target,
+  // without constructing the old mutex and lists.
+  struct LegacyLayout {
+    std::list<MediaGroupBuffer *> ready, busy;
+    ConditionLockMutex mutex;
+    int count, size;
+  };
+  alignas(LegacyLayout) std::shared_ptr<State> state;
+  unsigned char abi_reserved[sizeof(LegacyLayout) - sizeof(state)] _UNUSED;
 };
 
 } // namespace easymedia

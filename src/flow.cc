@@ -351,6 +351,49 @@ Flow::Flow()
 
 Flow::~Flow() { StopAllThread(); }
 
+void Flow::SetDisable() {
+  AutoLockMutex guard(cond_mtx);
+  enable = false;
+  cond_mtx.notify();
+  if (source_start_cond_mtx) {
+    AutoLockMutex source_guard(*source_start_cond_mtx);
+    source_start_cond_mtx->notify();
+  }
+}
+
+void Flow::SetOutputCallBack(CallBackHandler handler, OutputCallBack callback) {
+  AutoLockMutex guard(cond_mtx);
+  out_handler_ = handler;
+  out_callback_ = callback;
+}
+
+int Flow::SetInputFpsControl(int in, int out) {
+  if (!in || (out > in)) {
+    RKMEDIA_LOGE("Flow:%s: invalid fps(%d --> %d)\n",
+                 GetFlowTag(), in, out);
+    return -1;
+  }
+
+  if ((in < 0) || (out < 0)) {
+    in = -1;
+    out = -1;
+  }
+
+  AutoLockMutex guard(cond_mtx);
+  fps_in = in;
+  fps_out = out;
+  // reset fps cnt for new fps cfg.
+  fps_cnt = -1;
+  return 0;
+}
+
+int Flow::GetInputFpsControl(int &in, int &out) {
+  AutoLockMutex guard(cond_mtx);
+  in = fps_in;
+  out = fps_out;
+  return 0;
+}
+
 void Flow::StopAllThread() {
   // Joining a worker may require cond_mtx or a callback to query the queue.
   decltype(coroutines) stopping;

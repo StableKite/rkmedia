@@ -15,6 +15,16 @@ The core tests cover pixel formats, buffer sizes and metadata, C channel
 validation, pool exhaustion, copies held past pool shutdown, and eight concurrent
 workers sharing four buffers. Checks remain active in Release builds.
 
+Set `ALSA_CAPTURE` and `ALSA_PLAYBACK` to
+`ON` to exercise capture, playback and queue shutdown through an isolated
+ALSA null PCM. The test-specific configuration only applies to the CTest
+process. It does not configure a system mixer or exercise a physical codec.
+
+The flow tests cover all three full-queue policies, multiple producers,
+clearing a queue during a blocked send, release callbacks that query the
+queue, repeated connections and shutdown of a 60-second timer. CTest limits
+the timer test to 30 seconds.
+
 With FFmpeg development libraries installed, add `-DFFMPEG=ON` in a fresh
 directory to exercise the audio FIFO, resampling, AAC and padded NV12 video.
 The H.264 part requires the FFmpeg libx264 encoder and prints a skip message
@@ -60,5 +70,31 @@ Check the test list. Hardware tests are registered only for enabled backends.
   repeatability and response to input changes. The model is supplied separately.
 
 Camera capture, display scanout and physical audio devices need separate tests.
-Rebuild C++ programs using `BufferPool` or `RgaFilter` against the new headers
-because the private layouts changed. The public C headers are unchanged.
+The public C headers are unchanged.
+
+## Compatibility with firefly
+
+Use the same compiler, build type, standard library and feature flags for
+both builds. Compile `abi.cc` with the original headers, link it with the
+original shared library and run the same executable again with
+`LD_LIBRARY_PATH` pointing to the candidate library. Compare the output
+with the candidate's `rkmedia_test_abi`. For an RGA build define
+`RKMEDIA_TEST_RGA_LAYOUT` and include the matching vendor headers.
+The checks cover array stride, selected sizes, alignments and calls across
+the library boundary. Compare the defined dynamic symbols separately with
+`nm -D --defined-only`. These checks do not prove compatibility for every
+class or build configuration.
+
+* AI and AO now return negative channel errors consistently. AO setup
+  reports AO errors for busy and unconfigured channels. Mixer and VQE
+  failures propagate to the caller. Check for nonzero results before
+  consuming any output.
+* The channel owns a copy of the ALSA device name after configuration.
+  Capture requires a positive sample count. Playback still supports an
+  automatic sample count of zero.
+* Queue clearing discards waiting inputs at the time of the call. It does
+  not cancel a buffer already being processed. Disabling a flow wakes
+  blocked producers and timer workers.
+* Recompile clients that use inline Flow setters to pick up locking changes.
+  Code compiled using the original inline definitions will keep those
+  definitions even when linked with the updated library.

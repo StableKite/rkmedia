@@ -100,15 +100,7 @@ public:
   void RemoveDownFlow(std::shared_ptr<Flow> down);
 
   void SendInput(std::shared_ptr<MediaBuffer> &input, int in_slot_index);
-  void SetDisable() {
-    AutoLockMutex guard(cond_mtx);
-    enable = false;
-    cond_mtx.notify();
-    if (source_start_cond_mtx) {
-      AutoLockMutex source_guard(*source_start_cond_mtx);
-      source_start_cond_mtx->notify();
-    }
-  }
+  void SetDisable();
 
   // The Control must be called in the same thread to that create flow
   virtual int Control(unsigned long int request _UNUSED, ...) { return -1; }
@@ -159,11 +151,7 @@ public:
     user_handler_ = handler;
     user_callback_ = callback;
   }
-  void SetOutputCallBack(CallBackHandler handler, OutputCallBack callback) {
-    AutoLockMutex guard(cond_mtx);
-    out_handler_ = handler;
-    out_callback_ = callback;
-  }
+  void SetOutputCallBack(CallBackHandler handler, OutputCallBack callback);
   void SetEventCallBack(CallBackHandler handler, EventCallBack callback) {
     event_handler2_ = handler;
     event_callback_ = callback;
@@ -171,32 +159,9 @@ public:
   CallBackHandler GetUserHandler() { return user_handler_; }
   UserCallBack GetUserCallBack() { return user_callback_; }
 
-  int SetInputFpsControl(int in, int out) {
-    if (!in || (out > in)) {
-      RKMEDIA_LOGE("Flow:%s: invalid fps(%d --> %d)\n",
-                   GetFlowTag(), in, out);
-      return -1;
-    }
+  int SetInputFpsControl(int in, int out);
 
-    if ((in < 0) || (out < 0)) {
-      in = -1;
-      out = -1;
-    }
-
-    AutoLockMutex guard(cond_mtx);
-    fps_in = in;
-    fps_out = out;
-    // reset fps cnt for new fps cfg.
-    fps_cnt = -1;
-    return 0;
-  }
-
-  int GetInputFpsControl(int &in, int &out) {
-    AutoLockMutex guard(cond_mtx);
-    in = fps_in;
-    out = fps_out;
-    return 0;
-  }
+  int GetInputFpsControl(int &in, int &out);
 
   // Control the number of executions of threads inside Flow
   // _run_times: -1, Endless loop; 0, skip process; > 0, do process cnt.
