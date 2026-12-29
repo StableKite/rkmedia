@@ -185,7 +185,7 @@ static int __free_mppframecontext(void *p) {
 // frame may be deinit here or depends on ImageBuffer
 static int SetImageBufferWithMppFrame(std::shared_ptr<ImageBuffer> ib,
                                       std::shared_ptr<MPPContext> mctx,
-                                      MppFrame &frame) {
+                                      MppFrame &frame, bool copy_output = false) {
   const MppBuffer buffer = mpp_frame_get_buffer(frame);
   if (!buffer || mpp_buffer_get_size(buffer) == 0) {
     RKMEDIA_LOGI("Failed to retrieve the frame buffer\n");
@@ -200,7 +200,9 @@ static int SetImageBufferWithMppFrame(std::shared_ptr<ImageBuffer> ib,
   size_t size = CalPixFmtSize(info);
   auto pts = mpp_frame_get_pts(frame);
   bool eos = mpp_frame_get_eos(frame) ? true : false;
-  if (!ib->IsValid()) {
+  if (!size || size > mpp_buffer_get_size(buffer))
+    return -EINVAL;
+  if (!ib->GetSize()) {
     MPPFrameContext *ctx = new MPPFrameContext(mctx, frame);
     if (!ctx) {
       LOG_NO_MEMORY();
@@ -208,17 +210,20 @@ static int SetImageBufferWithMppFrame(std::shared_ptr<ImageBuffer> ib,
     }
     ib->SetFD(mpp_buffer_get_fd(buffer));
     ib->SetPtr(mpp_buffer_get_ptr(buffer));
-    assert(size <= mpp_buffer_get_size(buffer));
     ib->SetSize(mpp_buffer_get_size(buffer));
     ib->SetUserData(ctx, __free_mppframecontext);
   } else {
-    assert(ib->GetSize() >= size);
-    if (!ib->IsHwBuffer()) {
-      void *ptr = ib->GetPtr();
-      assert(ptr);
-      RKMEDIA_LOGD("extra time-consuming memcpy to cpu!\n");
-      memcpy(ptr, mpp_buffer_get_ptr(buffer), size);
-      // sync to cpu?
+    if (ib->GetSize() < size)
+      return -ENOSPC;
+    if (copy_output || !ib->IsHwBuffer()) {
+      MediaBuffer src(mpp_buffer_get_ptr(buffer), size, mpp_buffer_get_fd(buffer));
+      if (!src.GetPtr() || !ib->GetPtr())
+        return -EINVAL;
+      src.BeginCPUAccess(true);
+      ib->BeginCPUAccess(false);
+      memcpy(ib->GetPtr(), src.GetPtr(), size);
+      ib->EndCPUAccess(false);
+      src.EndCPUAccess(true);
     }
     mpp_frame_deinit(&frame);
   }
@@ -227,6 +232,71 @@ static int SetImageBufferWithMppFrame(std::shared_ptr<ImageBuffer> ib,
   ib->SetEOF(eos);
 
   return 0;
+}
+
+// The JPEG slot is larger than the visible NV12 payload. Read the SOF
+// dimensions even for preallocated buffers, before handing them to MPP.
+static bool JpegGeometry(const uint8_t *data, size_t size, int &w, int &h,
+                         bool &full_chroma) {
+  if (size < 4 || data[0] != 0xff || data[1] != 0xd8)
+    return false;
+  size_t pos = 2;
+  while (pos < size && data[pos] == 0xff) {
+    while (pos < size && data[pos] == 0xff)
+      ++pos;
+    if (size - pos < 3)
+      return false;
+    const int marker = data[pos++];
+    if (marker == 0xd9 || marker == 0xda)
+      return false;
+    const size_t len = (data[pos] << 8) | data[pos + 1];
+    if (len < 2 || len > size - pos)
+      return false;
+    if ((marker & 0xf0) == 0xc0 && marker != 0xc4 && marker != 0xc8 &&
+        marker != 0xcc) {
+      if (len < 11)
+        return false;
+      h = (data[pos + 3] << 8) | data[pos + 4];
+      w = (data[pos + 5] << 8) | data[pos + 6];
+      full_chroma = data[pos + 7] > 1 && data[pos + 9] == 0x11;
+      return w > 0 && h > 0;
+    }
+    pos += len;
+  }
+  return false;
+}
+
+static MPP_RET InitJpegOutput(MppBuffer &buffer, MediaBuffer &input,
+                              const std::shared_ptr<MediaBuffer> &output,
+                              PixelFormat fmt, bool &copy_output) {
+  auto image = std::static_pointer_cast<ImageBuffer>(output);
+  int w = image->GetVirWidth(), h = image->GetVirHeight();
+  bool full_chroma = true;
+  if (input.GetPtr()) {
+    input.BeginCPUAccess(true);
+    bool valid = JpegGeometry(static_cast<const uint8_t *>(input.GetPtr()),
+                              input.GetValidSize(), w, h, full_chroma);
+    input.EndCPUAccess(true);
+    if (!valid)
+      return MPP_NOK;
+  }
+  // MPP reserves more than 1.5 bytes/pixel even for 4:2:0. Account
+  // for 4:2:2, 4:4:4 and optional RGB conversion on other SoCs.
+  PixelFormat slot = PIX_FMT_ARGB8888;
+  if (fmt == PIX_FMT_NV12 || fmt == PIX_FMT_NV21)
+    slot = full_chroma ? PIX_FMT_RGB888 : PIX_FMT_NV16;
+  const size_t capacity = CalPixFmtSize(slot, w, h, 16);
+  if (!capacity)
+    return MPP_NOK;
+  if (image->IsHwBuffer() && image->GetSize() >= capacity)
+    return init_mpp_buffer(buffer, output, image->GetSize());
+
+  // A legacy caller may provide only enough space for the actual pixels.
+  // Decode into an internal slot and copy just the payload in that case.
+  copy_output = image->GetSize() != 0;
+  if (copy_output && !image->GetPtr())
+    return MPP_NOK;
+  return mpp_buffer_get(NULL, &buffer, capacity);
 }
 
 int MPPDecoder::Process(const std::shared_ptr<MediaBuffer> &input,
@@ -254,7 +324,9 @@ int MPPDecoder::Process(const std::shared_ptr<MediaBuffer> &input,
   MppFrame frame_out = NULL;
   MppCtx ctx = mpp_ctx->ctx;
   MppApi *mpi = mpp_ctx->mpi;
-  size_t output_buffer_size = 0;
+  bool copy_output = false;
+  if (input->GetValidSize() > input->GetSize())
+    return -EINVAL;
 
   ret = init_mpp_buffer_with_content(mpp_buf, input);
   if (ret || !mpp_buf) {
@@ -275,85 +347,13 @@ int MPPDecoder::Process(const std::shared_ptr<MediaBuffer> &input,
     RKMEDIA_LOGI("send eos packet to MPP\n");
     mpp_packet_set_eos(packet);
   }
-  output_buffer_size = output->GetSize();
-  if (output_buffer_size == 0 || !output->IsHwBuffer()) {
-    uint8_t *buffer = static_cast<uint8_t *>(input->GetPtr());
-    if (coding_type == MPP_VIDEO_CodingMJPEG && buffer) {
-      // parse width and height
-      int a;
-      size_t buffer_size = input->GetValidSize();
-      size_t pos = 0;
-      int w = 0, h = 0;
-      if (buffer_size < 4)
-        goto out;
-      a = (int)buffer[pos++];
-      if (a != 0xFF || buffer[pos++] != 0xD8) {
-        RKMEDIA_LOGI("input is not jpeg\n");
-        goto out;
-      }
-      for (;;) {
-        int marker = 0;
-        uint16_t itemlen;
-        uint16_t ll, lh;
-        if (pos > buffer_size - 1)
-          break;
-        for (a = 0; a <= 16 && pos < buffer_size - 1; a++) {
-          marker = (int)buffer[pos++];
-          if (marker != 0xff)
-            break;
-          if (a >= 16) {
-            RKMEDIA_LOGI("too many padding bytes\n");
-            goto out;
-          }
-        }
-        if (marker == 0xD9 || marker == 0xDA)
-          break;
-        if (pos > buffer_size - 2)
-          break;
-        lh = (uint16_t)buffer[pos++];
-        ll = (uint16_t)buffer[pos++];
-        itemlen = (lh << 8) | ll;
-        if (itemlen < 2) {
-          RKMEDIA_LOGI("invalid marker\n");
-          goto out;
-        }
-        if (pos + itemlen - 2 > buffer_size) {
-          RKMEDIA_LOGI("Premature end of jpeg?\n");
-          goto out;
-        }
-        if (((marker >> 4) ^ 0xC) == 0 && marker != 0xC4 && marker != 0xC8 &&
-            marker != 0xCC) {
-          // RKMEDIA_LOGD("got marker 0x%02X\n", marker);
-          if (pos + 5 > buffer_size) {
-            RKMEDIA_LOGI("Invalid Section Marker 0x%02X\n", marker);
-            goto out;
-          }
-          lh = (uint16_t)buffer[pos + 1];
-          ll = (uint16_t)buffer[pos + 2];
-          h = (lh << 8) | ll;
-          lh = (uint16_t)buffer[pos + 3];
-          ll = (uint16_t)buffer[pos + 4];
-          w = (lh << 8) | ll;
-          // RKMEDIA_LOGD("input w/h: %d, %d\n", w, h);
-          break;
-        }
-        pos += itemlen - 2;
-      }
-      if (w == 0 || h == 0) {
-        RKMEDIA_LOGI("can not get width and height of jpeg\n");
-        goto out;
-      }
-      auto fmt = output_format;
-      if (fmt == PIX_FMT_NONE)
-        fmt = PIX_FMT_ARGB8888;
-      output_buffer_size = CalPixFmtSize(fmt, UPALIGNTO16(w), UPALIGNTO16(h)) +
-                           UPALIGNTO16(w) * UPALIGNTO16(h) / 2;
-    } else {
-      RKMEDIA_LOGI("TODO: mpp need external output buffer now\n");
-      goto out;
-    }
+  if (coding_type == MPP_VIDEO_CodingMJPEG) {
+    ret = InitJpegOutput(mpp_buf, *input, output, output_format, copy_output);
+  } else if (output->IsHwBuffer() && output->GetSize()) {
+    ret = init_mpp_buffer(mpp_buf, output, output->GetSize());
+  } else {
+    goto out;
   }
-  ret = init_mpp_buffer(mpp_buf, output, output_buffer_size);
   if (ret || !mpp_buf) {
     RKMEDIA_LOGI("Failed to init MPP buffer (ret = %d)\n", ret);
     goto out;
@@ -430,7 +430,7 @@ int MPPDecoder::Process(const std::shared_ptr<MediaBuffer> &input,
     goto out;
   }
   if (SetImageBufferWithMppFrame(std::static_pointer_cast<ImageBuffer>(output),
-                                 mpp_ctx, frame))
+                                 mpp_ctx, frame, copy_output))
     goto out;
 
   return 0;

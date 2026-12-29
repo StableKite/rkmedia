@@ -84,8 +84,8 @@ static uint8_t *load_model(const char *filename, uint32_t *model_size) {
     fclose(fp);
     return nullptr;
   }
-  // there is a buffer overflow buggy on librknn_runtime.so, malloc more
-  uint8_t *model = (uint8_t *)malloc(model_len + 1024);
+  // Keep the padding expected by older RKNN runtimes.
+  uint8_t *model = static_cast<uint8_t *>(calloc(1, static_cast<size_t>(model_len) + 1024));
   if (model) {
     fseek(fp, 0, SEEK_SET);
     if (model_len != (long)fread(model, 1, model_len, fp)) {
@@ -165,7 +165,8 @@ RKNNFilter::RKNNFilter(const char *param) {
   }
   tensor_type = GetTensorTypeByString(str_tensor_type);
   tensor_fmt = GetTensorFmtByString(str_tensor_fmt);
-  if (tensor_type < 0 || tensor_fmt < 0) {
+  if (tensor_type == static_cast<rknn_tensor_type>(-1) ||
+      tensor_fmt == static_cast<rknn_tensor_format>(-1)) {
     RKMEDIA_LOGI("incorrect tensor type or tensor fmt\n");
     SetError(-EINVAL);
     return;
@@ -198,7 +199,8 @@ RKNNFilter::RKNNFilter(const char *param) {
   }
   RKMEDIA_LOGI("model input num: %u, output num: %u\n", io_num.n_input,
                io_num.n_output);
-  ret = print_rknn_attrs(ctx, io_num);
+  if (print_rknn_attrs(ctx, io_num) != RKNN_SUCC)
+    goto err;
   free(model);
   if (!str_output_want_float.empty()) {
     std::list<std::string> value_list;
@@ -213,8 +215,13 @@ RKNNFilter::RKNNFilter(const char *param) {
       SetError(-EINVAL);
       return;
     }
-    for (auto &s : value_list)
-      output_want_float.push_back(!!std::stoi(s));
+    for (const auto &s : value_list) {
+      if (s != "0" && s != "1") {
+        SetError(-EINVAL);
+        return;
+      }
+      output_want_float.push_back(s == "1");
+    }
   }
   return;
 
@@ -256,7 +263,7 @@ int RKNNFilter::Process(std::shared_ptr<MediaBuffer> input,
                         std::shared_ptr<MediaBuffer> &output) {
   if (!input || input->GetType() != Type::Image || !input->IsValid())
     return -EINVAL;
-  if (!output)
+  if (!output || !input->GetPtr() || input->GetValidSize() > input->GetSize())
     return -EINVAL;
   if (io_num.n_input != 1) {
     RKMEDIA_LOGI("RKNNFilter currently supports exactly one input tensor; model has %u\n",
@@ -274,7 +281,9 @@ int RKNNFilter::Process(std::shared_ptr<MediaBuffer> input,
   inputs[0].size = static_cast<uint32_t>(input->GetValidSize());
   inputs[0].fmt = tensor_fmt;
   inputs[0].buf = input->GetPtr();
+  input->BeginCPUAccess(true);
   int ret = rknn_inputs_set(ctx, 1, inputs);
+  input->EndCPUAccess(true);
   if (ret < 0) {
     RKMEDIA_LOGI("Fail to rknn_input_set, ret=%d\n", ret);
     return -1;
@@ -291,8 +300,10 @@ int RKNNFilter::Process(std::shared_ptr<MediaBuffer> input,
     __free_rknnoutputs(out);
     return -1;
   }
-  for (uint32_t i = 0; i < output_want_float.size(); i++)
-    outputs[i].want_float = output_want_float[i] ? 1 : 0;
+  for (uint32_t i = 0; i < io_num.n_output; ++i) {
+    outputs[i].index = i;
+    outputs[i].want_float = !output_want_float.empty() && output_want_float[i];
+  }
   ret = rknn_outputs_get(ctx, io_num.n_output, outputs, NULL);
   if (ret < 0) {
     RKMEDIA_LOGI("Fail to rknn_outputs_get, ret=%d\n", ret);

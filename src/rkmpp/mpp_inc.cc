@@ -171,7 +171,10 @@ MPP_RET init_mpp_buffer(MppBuffer &buffer,
 
     memset(&info, 0, sizeof(info));
     info.type = MPP_BUFFER_TYPE_ION;
-    info.size = size;
+    // DMA output capacity can exceed the current image payload.
+    if (frame_size > mb->GetSize())
+      return MPP_NOK;
+    info.size = frame_size ? frame_size : size;
     info.fd = fd;
     info.ptr = ptr;
 

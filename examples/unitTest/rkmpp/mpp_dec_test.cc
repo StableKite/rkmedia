@@ -266,14 +266,17 @@ int main(int argc, char **argv) {
     out_info.height = height;
     out_info.vir_width = UPALIGNTO16(width);
     out_info.vir_height = UPALIGNTO16(height);
-    const size_t out_len = CalPixFmtSize(out_info);
+    // Reserve the aligned MPP JPEG slot, including 4:2:2 headroom.
+    const int out_len = CalPixFmtSize(PIX_FMT_NV16, out_info.vir_width,
+                                      out_info.vir_height);
+    if (out_len <= 0)
+      return EXIT_FAILURE;
     auto mb = easymedia::MediaBuffer::Alloc2(
         out_len, easymedia::MediaBuffer::MemType::MEM_HARD_WARE);
-    assert(mb.GetSize() >= out_len);
+    assert(mb.GetSize() >= static_cast<size_t>(out_len));
     std::shared_ptr<easymedia::MediaBuffer> output =
         std::make_shared<easymedia::ImageBuffer>(mb, out_info);
-    assert(output && output->GetSize() >= out_len);
-    output->SetValidSize(output->GetSize());
+    assert(output && output->GetSize() >= static_cast<size_t>(out_len));
     input->BeginCPUAccess(false);
     const size_t rsize = fread(input->GetPtr(), 1, static_cast<size_t>(len),
                                single_file);
@@ -282,10 +285,11 @@ int main(int argc, char **argv) {
     assert(rsize == static_cast<size_t>(len));
     input->SetValidSize(rsize);
     int ret = mpp_dec->Process(input, output);
-    if (ret)
+    if (ret) {
       fprintf(stderr, "mpp dec process ret = %d\n", ret);
-    else
-      dump_output(output);
+      return EXIT_FAILURE;
+    }
+    dump_output(output);
   }
 
   std::thread *out_thread = nullptr;
