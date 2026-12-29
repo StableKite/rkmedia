@@ -57,6 +57,9 @@ static void test_audio_attributes(void) {
   device[0] = 'x';
   CHECK(!RK_MPI_AI_EnableChn(0));
   CHECK(!RK_MPI_AO_EnableChn(0));
+  RK_S32 volume = 123456;
+  CHECK(RK_MPI_AI_GetVolume(0, &volume) < 0 && volume == 123456);
+  CHECK(RK_MPI_AO_GetVolume(0, &volume) < 0 && volume == 123456);
   AO_CHN_STATE_S status;
   CHECK(!RK_MPI_AO_QueryChnStat(0, &status));
   CHECK(status.u32ChnBusyNum + status.u32ChnFreeNum == status.u32ChnTotalNum);

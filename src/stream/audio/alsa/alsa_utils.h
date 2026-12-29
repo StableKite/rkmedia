@@ -34,6 +34,10 @@ typedef enum rk_AI_LAYOUT_E {
 
 snd_pcm_format_t SampleFormatToAlsaFormat(SampleFormat fmt);
 int SampleFormatToInterleaved(SampleFormat fmt);
+// For planar PCM, planes points to one scratch pointer per channel.
+size_t TransferPcm(snd_pcm_t *pcm, bool capture, void *data, size_t size,
+                   size_t count, size_t frame_size, int channels,
+                   void **planes);
 void ShowAlsaAvailableFormats(snd_pcm_t *handle, snd_pcm_hw_params_t *params);
 int ParseAlsaParams(const char *param,
                     std::map<std::string, std::string> &params,

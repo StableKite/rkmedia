@@ -4,8 +4,9 @@
 
 #include "stream.h"
 
-#include <assert.h>
-#include <errno.h>
+#include <algorithm>
+#include <climits>
+#include <new>
 
 #include "../rk_audio.h"
 #include "alsa_utils.h"
@@ -40,16 +41,12 @@ public:
   virtual int IoCtrl(unsigned long int request, ...) final;
 
 private:
-  size_t Writei(const void *ptr, size_t size, size_t nmemb);
-  size_t Writen(const void *ptr, size_t size, size_t nmemb);
-
-private:
+  std::unique_ptr<void *[]> planes;
   SampleInfo sample_info = {};
   std::string device;
   snd_pcm_t *alsa_handle;
   size_t frame_size;
-  int interleaved;
-  AI_LAYOUT_E layout;
+  AI_LAYOUT_E layout = AI_LAYOUT_NORMAL;
 
 #ifdef AUDIO_ALGORITHM_ENABLE
   bool bVqeEnable;
@@ -70,18 +67,11 @@ AlsaPlayBackStream::AlsaPlayBackStream(const char *param)
       bVqeEnable(false), pstVqeHandle(NULL)
 #endif
 {
-  memset(&sample_info, 0, sizeof(sample_info));
-  sample_info.fmt = SAMPLE_FMT_NONE;
   std::map<std::string, std::string> params;
-  int ret = ParseAlsaParams(param, params, device, sample_info, layout);
-  UNUSED(ret);
-  if (device.empty())
-    device = "default";
-  if (SampleInfoIsValid(sample_info))
-    SetWriteable(true);
-  else
-    RKMEDIA_LOGI("missing some necessary param\n");
-  interleaved = SampleFormatToInterleaved(sample_info.fmt);
+  if (!ParseAlsaParams(param, params, device, sample_info, layout))
+    return;
+  frame_size = GetSampleSize(sample_info);
+  SetWriteable(true);
 
 #ifdef AUDIO_ALGORITHM_ENABLE
   memset(&stVqeConfig, 0, sizeof(stVqeConfig));
@@ -95,264 +85,89 @@ AlsaPlayBackStream::~AlsaPlayBackStream() {
 }
 
 size_t AlsaPlayBackStream::Write(const void *ptr, size_t size, size_t nmemb) {
-  if (interleaved)
-    return Writei(ptr, size, nmemb);
-  else
-    return Writen(ptr, size, nmemb);
-}
-
-size_t AlsaPlayBackStream::Writei(const void *ptr, size_t size, size_t nmemb) {
-  size_t buffer_len = size * nmemb;
-  snd_pcm_sframes_t frames =
-      (size == frame_size ? nmemb : buffer_len / frame_size);
-  while (frames > 0) {
-    // SND_PCM_ACCESS_RW_INTERLEAVED
-    int status = snd_pcm_writei(alsa_handle, ptr, frames);
-    if (status < 0) {
-      if (status == -EAGAIN) {
-        /* Apparently snd_pcm_recover() doesn't handle this case - does it
-         * assume snd_pcm_wait() above? */
-        std::this_thread::sleep_for(std::chrono::microseconds(100));
-        errno = EAGAIN;
-        RKMEDIA_LOGI("ALSA write failed : %s\n", snd_strerror(status));
-        return 0;
-      }
-      status = snd_pcm_recover(alsa_handle, status, 0);
-      if (status < 0) {
-        /* Hmm, not much we can do - abort */
-        RKMEDIA_LOGI("ALSA write failed (unrecoverable): %s\n",
-                     snd_strerror(status));
-        errno = EIO;
-        goto out;
-      }
-      errno = EIO;
-      goto out;
-    }
-    frames -= status;
-  }
-
-out:
-  return (buffer_len - frames * frame_size) / size;
-}
-
-size_t AlsaPlayBackStream::Writen(const void *ptr, size_t size, size_t nmemb) {
-  uint8_t *bufs[32];
-  int channels = sample_info.channels;
-  size_t sample_size = frame_size / channels;
-  size_t buffer_len = size * nmemb;
-  snd_pcm_sframes_t frames =
-      (size == frame_size ? nmemb : buffer_len / frame_size);
-
-  for (int channel = 0; channel < channels; channel++)
-    bufs[channel] = (uint8_t *)ptr + frames * sample_size * channel;
-
-  while (frames > 0) {
-    // SND_PCM_ACCESS_RW_NONINTERLEAVED
-    int status = snd_pcm_writen(alsa_handle, (void **)bufs, frames);
-    if (status < 0) {
-      if (status == -EAGAIN) {
-        /* Apparently snd_pcm_recover() doesn't handle this case - does it
-         * assume snd_pcm_wait() above? */
-        std::this_thread::sleep_for(std::chrono::microseconds(100));
-        errno = EAGAIN;
-        return 0;
-      }
-      status = snd_pcm_recover(alsa_handle, status, 0);
-      if (status < 0) {
-        /* Hmm, not much we can do - abort */
-        RKMEDIA_LOGI("ALSA write failed (unrecoverable): %s\n",
-                     snd_strerror(status));
-        errno = EIO;
-        goto out;
-      }
-      errno = EIO;
-      goto out;
-    }
-    frames -= status;
-    for (int channel = 0; channel < channels; channel++)
-      bufs[channel] += sample_size * status;
-  }
-
-out:
-  return (buffer_len - frames * frame_size) / size;
+  return TransferPcm(alsa_handle, false, const_cast<void *>(ptr), size, nmemb,
+                     frame_size, sample_info.channels, planes.get());
 }
 
 bool AlsaPlayBackStream::Write(std::shared_ptr<MediaBuffer> mb) {
-  if (mb->IsValid()) {
+  if (!mb || !mb->GetPtr() || !mb->IsValid() ||
+      mb->GetValidSize() > mb->GetSize() || mb->GetValidSize() % frame_size)
+    return false;
+  const auto bytes = mb->GetValidSize();
 #ifdef AUDIO_ALGORITHM_ENABLE
-    if (pstVqeHandle && !bVqeEnable) {
-      RK_AUDIO_VQE_Deinit(pstVqeHandle);
-      pstVqeHandle = NULL;
-    }
-    if (pstVqeHandle) {
-      int ret =
-          RK_AUDIO_VQE_Handle(pstVqeHandle, mb->GetPtr(), mb->GetValidSize());
-      if (ret < 0)
-        return 0;
-    }
-#endif
-    Write(mb->GetPtr(), 1, mb->GetValidSize());
-    return 0;
+  if (pstVqeHandle && !bVqeEnable) {
+    RK_AUDIO_VQE_Deinit(pstVqeHandle);
+    pstVqeHandle = nullptr;
   }
-  return -1;
-  /*
-  if (mb->IsValid()) {
-    auto in = std::static_pointer_cast<SampleBuffer>(mb);
-    Write(in->GetPtr(), in->GetSampleSize(), in->GetSamples());
-    return 0;
-  }*/
-  return -1;
+  if (pstVqeHandle &&
+      (bytes > INT_MAX ||
+       RK_AUDIO_VQE_Handle(pstVqeHandle, mb->GetPtr(), bytes) < 0))
+    return false;
+#endif
+  return Write(mb->GetPtr(), 1, bytes) == bytes;
 }
 
-static int ALSA_finalize_hardware(snd_pcm_t *pcm_handle, uint32_t samples,
-                                  int sample_size,
-                                  snd_pcm_hw_params_t *hwparams,
-                                  snd_pcm_uframes_t *period_size) {
-  int status;
-  snd_pcm_uframes_t bufsize;
-  int ret = 0;
-
-  status = snd_pcm_hw_params(pcm_handle, hwparams);
-  if (status < 0) {
-    RKMEDIA_LOGI("Couldn't set pcm_hw_params: %s\n", snd_strerror(status));
-    ret = -1;
-    goto err;
-  }
-
-  /* Get samples for the actual buffer size */
-  status = snd_pcm_hw_params_get_buffer_size(hwparams, &bufsize);
-  if (status < 0) {
-    RKMEDIA_LOGI("Couldn't get buffer size: %s\n", snd_strerror(status));
-    ret = -1;
-    goto err;
-  }
-
-#ifndef NDEBUG
-  if (bufsize != samples * sample_size) {
-    RKMEDIA_LOGW("bufsize != samples * %d; %lu != %u * %d\n", sample_size,
-                 bufsize, samples, sample_size);
-  }
-#else
-  UNUSED(samples);
-  UNUSED(sample_size);
-#endif
-
-err:
-  snd_pcm_hw_params_get_period_size(hwparams, period_size, NULL);
-#ifndef NDEBUG
-  /* This is useful for debugging */
-  do {
-    unsigned int periods = 0;
-    snd_pcm_hw_params_get_periods(hwparams, &periods, NULL);
-    RKMEDIA_LOGI("ALSA: period size = %ld, periods = %u, buffer size = %lu\n",
-                 *period_size, periods, bufsize);
-  } while (0);
-#endif
-  return ret;
-}
-
-static int ALSA_set_period_size(snd_pcm_t *pcm_handle, uint32_t samples,
-                                int sample_size, snd_pcm_hw_params_t *params,
-                                snd_pcm_uframes_t *period_size) {
-  int status;
-  snd_pcm_hw_params_t *hwparams;
-  snd_pcm_uframes_t frames;
-  unsigned int periods;
-
-  /* Copy the hardware parameters for this setup */
-  snd_pcm_hw_params_alloca(&hwparams);
-  snd_pcm_hw_params_copy(hwparams, params);
-
-  frames = samples;
-  status = snd_pcm_hw_params_set_period_size_near(pcm_handle, hwparams, &frames,
-                                                  NULL);
-  if (status < 0) {
-    RKMEDIA_LOGI("Couldn't set period size<%d> : %s\n", (int)frames,
-                 snd_strerror(status));
+static int ApplyHardwareParams(snd_pcm_t *pcm, snd_pcm_hw_params_t *params,
+                               snd_pcm_uframes_t period,
+                               snd_pcm_uframes_t buffer,
+                               snd_pcm_uframes_t &actual_period) {
+  snd_pcm_hw_params_t *candidate;
+  snd_pcm_hw_params_alloca(&candidate);
+  snd_pcm_hw_params_copy(candidate, params);
+  if (period) {
+    if (snd_pcm_hw_params_set_period_size_near(pcm, candidate, &period,
+                                               nullptr) < 0 ||
+        !period)
+      return -1;
+    auto periods = static_cast<unsigned>(1 + (buffer - 1) / period);
+    if (snd_pcm_hw_params_set_periods_near(pcm, candidate, &periods, nullptr) <
+        0)
+      return -1;
+  } else if (snd_pcm_hw_params_set_buffer_size_near(pcm, candidate, &buffer) <
+             0) {
     return -1;
   }
-
-  // when enable dmixer in asound.conf, rv1108 need large buffersize
-  if (samples * sample_size < AlsaPlayBackStream::kPresetMinBufferSize)
-    periods = (AlsaPlayBackStream::kPresetMinBufferSize + frames - 1) / frames;
-  else
-    periods = (samples * sample_size + frames - 1) / frames;
-
-  status =
-      snd_pcm_hw_params_set_periods_near(pcm_handle, hwparams, &periods, NULL);
-  if (status < 0) {
-    RKMEDIA_LOGI("Couldn't set periods<%d> : %s\n", periods,
-                 snd_strerror(status));
+  if (snd_pcm_hw_params(pcm, candidate) < 0 ||
+      snd_pcm_hw_params_get_period_size(candidate, &actual_period, nullptr) <
+          0 ||
+      !actual_period)
     return -1;
-  }
-
-  return ALSA_finalize_hardware(pcm_handle, samples, sample_size, hwparams,
-                                period_size);
-}
-
-static int ALSA_set_buffer_size(snd_pcm_t *pcm_handle, uint32_t samples,
-                                int sample_size, snd_pcm_hw_params_t *params,
-                                snd_pcm_uframes_t *period_size) {
-  int status;
-  snd_pcm_hw_params_t *hwparams;
-  snd_pcm_uframes_t frames;
-  /* Copy the hardware parameters for this setup */
-  snd_pcm_hw_params_alloca(&hwparams);
-  snd_pcm_hw_params_copy(hwparams, params);
-
-  frames = samples * sample_size;
-  if (frames < AlsaPlayBackStream::kPresetMinBufferSize)
-    frames = AlsaPlayBackStream::kPresetMinBufferSize;
-  status =
-      snd_pcm_hw_params_set_buffer_size_near(pcm_handle, hwparams, &frames);
-  if (status < 0) {
-    RKMEDIA_LOGI("Couldn't set buffer size<%d> : %s\n", (int)frames,
-                 snd_strerror(status));
-    return -1;
-  }
-
-  return ALSA_finalize_hardware(pcm_handle, samples, sample_size, hwparams,
-                                period_size);
+  return 0;
 }
 
 int AlsaPlayBackStream::Open() {
-  if (device.empty())
-    device = "default";
-  snd_pcm_t *pcm_handle = NULL;
-  snd_pcm_hw_params_t *hwparams = NULL;
-  snd_pcm_sw_params_t *swparams = NULL;
-  snd_pcm_uframes_t period_size = 0;
-  uint32_t frames;
   if (!Writeable())
     return -1;
-  int status = snd_pcm_hw_params_malloc(&hwparams);
-  if (status < 0) {
-    RKMEDIA_LOGI("snd_pcm_hw_params_malloc failed\n");
+  const unsigned scaled = static_cast<uint64_t>(sample_info.sample_rate) *
+                          kPresetFrames / kPresetSampleRate;
+  const unsigned preset =
+      std::min<unsigned>(kPresetFrames, 1u << MATH_LOG2(scaled));
+  const unsigned frames = std::max<unsigned>(sample_info.nb_samples, preset);
+  if (frame_size > UINT_MAX / frames)
     return -1;
-  }
-  status = snd_pcm_sw_params_malloc(&swparams);
-  if (status < 0) {
-    RKMEDIA_LOGI("snd_pcm_sw_params_malloc failed\n");
-    goto err;
-  }
+  // Retain the large buffer needed by the RV1108 dmixer configuration.
+  const unsigned buffer =
+      std::max<unsigned>(kPresetMinBufferSize, frames * frame_size);
+  snd_pcm_t *pcm_handle;
+  snd_pcm_hw_params_t *hwparams;
+  snd_pcm_sw_params_t *swparams;
+  snd_pcm_uframes_t period_size = 0;
+  snd_pcm_hw_params_alloca(&hwparams);
+  snd_pcm_sw_params_alloca(&swparams);
+  int status;
   pcm_handle = AlsaCommonOpenSetHwParams(
       device.c_str(), SND_PCM_STREAM_PLAYBACK, 0, sample_info, hwparams);
   if (!pcm_handle)
+    return -1;
+  if (ApplyHardwareParams(pcm_handle, hwparams, frames, buffer, period_size) <
+          0 &&
+      ApplyHardwareParams(pcm_handle, hwparams, 0, buffer, period_size) < 0)
     goto err;
-  frames = std::min<int>(kPresetFrames,
-                         2 << (MATH_LOG2(sample_info.sample_rate *
-                                         kPresetFrames / kPresetSampleRate) -
-                               1));
-  /* fix underrun, set period size not less than transport chunk size */
-  frames = std::max<int>(sample_info.nb_samples, frames);
-  frame_size = GetSampleSize(sample_info);
-  if (frame_size == 0)
-    goto err;
-  if (ALSA_set_period_size(pcm_handle, frames, frame_size, hwparams,
-                           &period_size) < 0 &&
-      ALSA_set_buffer_size(pcm_handle, frames, frame_size, hwparams,
-                           &period_size) < 0) {
-    goto err;
+
+  if (!SampleFormatToInterleaved(sample_info.fmt)) {
+    planes.reset(new (std::nothrow) void *[sample_info.channels]);
+    if (!planes)
+      goto err;
   }
   status = snd_pcm_sw_params_current(pcm_handle, swparams);
   if (status < 0) {
@@ -366,6 +181,8 @@ int AlsaPlayBackStream::Open() {
                  (int)period_size, snd_strerror(status));
     goto err;
   }
+  if (period_size > ULONG_MAX / kStartDelays)
+    goto err;
   status = snd_pcm_sw_params_set_start_threshold(pcm_handle, swparams,
                                                  period_size * kStartDelays);
   if (status < 0) {
@@ -379,23 +196,11 @@ int AlsaPlayBackStream::Open() {
                  snd_strerror(status));
     goto err;
   }
-  /* Switch to blocking mode for playback */
-  // snd_pcm_nonblock(pcm_handle, 0);
-
-  snd_pcm_hw_params_free(hwparams);
-  snd_pcm_sw_params_free(swparams);
   alsa_handle = pcm_handle;
   return 0;
 
 err:
-  if (hwparams)
-    snd_pcm_hw_params_free(hwparams);
-  if (swparams)
-    snd_pcm_sw_params_free(swparams);
-  if (pcm_handle) {
-    snd_pcm_drain(pcm_handle);
-    snd_pcm_close(pcm_handle);
-  }
+  snd_pcm_close(pcm_handle);
   return -1;
 }
 
@@ -423,9 +228,7 @@ int AlsaPlayBackStream::IoCtrl(unsigned long int request, ...) {
     ret = SetPlaybackVolume(device, *((int *)arg));
     break;
   case G_ALSA_VOLUME:
-    int volume;
-    ret = GetPlaybackVolume(device, volume);
-    *((int *)arg) = volume;
+    ret = GetPlaybackVolume(device, *static_cast<int *>(arg));
     break;
 #ifdef AUDIO_ALGORITHM_ENABLE
   case S_VQE_ENABLE:

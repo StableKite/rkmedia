@@ -4,6 +4,7 @@
 
 #include "alsa_utils.h"
 
+#include "../../../parse_number.h"
 #include "key_string.h"
 #include "utils.h"
 
@@ -42,41 +43,86 @@ void ShowAlsaAvailableFormats(snd_pcm_t *handle, snd_pcm_hw_params_t *params) {
   }
 }
 
+size_t TransferPcm(snd_pcm_t *pcm, bool capture, void *data, size_t size,
+                   size_t count, size_t frame_size, int channels,
+                   void **planes) {
+  if (!size || !count)
+    return 0;
+  if (!pcm || !data || !frame_size || count > SIZE_MAX / size) {
+    errno = EINVAL;
+    return 0;
+  }
+
+  auto bytes = static_cast<uint8_t *>(data);
+  const size_t frames = size * count / frame_size;
+  const size_t width = frame_size / channels;
+  size_t done = 0;
+  bool recovered = false;
+  while (done < frames) {
+    const auto remaining = frames - done;
+    snd_pcm_sframes_t n;
+    if (planes) {
+      for (int c = 0; c < channels; ++c)
+        planes[c] = bytes + (c * frames + done) * width;
+      n = capture ? snd_pcm_readn(pcm, planes, remaining)
+                  : snd_pcm_writen(pcm, planes, remaining);
+    } else {
+      auto cursor = bytes + done * frame_size;
+      n = capture ? snd_pcm_readi(pcm, cursor, remaining)
+                  : snd_pcm_writei(pcm, cursor, remaining);
+    }
+    if (!n || n == -EAGAIN) {
+      errno = EAGAIN;
+      break;
+    }
+    if (n < 0) {
+      // Retry an interrupted call or xrun once at this position. A failing
+      // device must not trap a stream worker in a retry loop.
+      if (!recovered && snd_pcm_recover(pcm, n, 1) == 0) {
+        recovered = true;
+        continue;
+      }
+      errno = -n;
+      break;
+    }
+    recovered = false;
+    done += n;
+  }
+
+  // Consumers expect planes concatenated at the actual sample count.
+  if (capture && planes && done && done < frames) {
+    for (int c = 1; c < channels; ++c)
+      memmove(bytes + c * done * width, bytes + c * frames * width,
+              done * width);
+  }
+  return done * frame_size / size;
+}
+
 int ParseAlsaParams(const char *param,
                     std::map<std::string, std::string> &params,
                     std::string &device, SampleInfo &sample_info,
                     AI_LAYOUT_E &layout) {
-  int ret = 0;
-  if (!easymedia::parse_media_param_map(param, params))
+  using easymedia::ParseInt;
+  if (!param || !easymedia::parse_media_param_map(param, params))
     return 0;
-  for (auto &p : params) {
-    const std::string &key = p.first;
-    if (key == KEY_SAMPLE_FMT) {
-      SampleFormat fmt = StringToSampleFmt(p.second.c_str());
-      if (fmt == SAMPLE_FMT_NONE) {
-        RKMEDIA_LOGI("unknown pcm fmt: %s\n", p.second.c_str());
-        return 0;
-      }
-      sample_info.fmt = fmt;
-      ret++;
-    } else if (key == KEY_CHANNELS) {
-      sample_info.channels = stoi(p.second);
-      ret++;
-    } else if (key == KEY_SAMPLE_RATE) {
-      sample_info.sample_rate = stoi(p.second);
-      ret++;
-    } else if (key == KEY_DEVICE) {
-      device = p.second;
-      ret++;
-    } else if (key == KEY_FRAMES) {
-      sample_info.nb_samples = stoi(p.second);
-      ret++;
-    } else if (key == KEY_LAYOUT) {
-      layout = (AI_LAYOUT_E)stoi(p.second);
-      ret++;
-    }
-  }
-  return ret;
+  sample_info.fmt = StringToSampleFmt(params[KEY_SAMPLE_FMT].c_str());
+  if (!ParseInt(params[KEY_CHANNELS], sample_info.channels) ||
+      !ParseInt(params[KEY_SAMPLE_RATE], sample_info.sample_rate) ||
+      (params.count(KEY_FRAMES) &&
+       !ParseInt(params[KEY_FRAMES], sample_info.nb_samples)) ||
+      !SampleInfoIsValid(sample_info))
+    return 0;
+
+  int value = AI_LAYOUT_NORMAL;
+  if (params.count(KEY_LAYOUT) &&
+      (!ParseInt(params[KEY_LAYOUT], value) || value < AI_LAYOUT_NORMAL ||
+       value >= AI_LAYOUT_BUTT))
+    return 0;
+  layout = static_cast<AI_LAYOUT_E>(value);
+  device = params[KEY_DEVICE];
+  if (device.empty())
+    device = "default";
+  return 1;
 }
 
 #ifdef AUDIO_ALGORITHM_ENABLE
@@ -150,7 +196,7 @@ snd_pcm_t *AlsaCommonOpenSetHwParams(const char *device,
                                      snd_pcm_hw_params_t *hwparams) {
   snd_pcm_t *pcm_handle = NULL;
   unsigned int rate = sample_info.sample_rate;
-  unsigned int channels;
+  unsigned int channels = 0;
   snd_pcm_format_t pcm_fmt = SampleFormatToAlsaFormat(sample_info.fmt);
   int interleaved = SampleFormatToInterleaved(sample_info.fmt);
   if (pcm_fmt == SND_PCM_FORMAT_UNKNOWN)
@@ -170,13 +216,10 @@ snd_pcm_t *AlsaCommonOpenSetHwParams(const char *device,
 #ifndef NDEBUG
   {
     snd_output_t *log = NULL;
-    snd_output_stdio_attach(&log, stderr, 0);
-    // fprintf(stderr, "HW Params of device \"%s\":\n",
-    //        snd_pcm_name(pcm_handle));
-    RKMEDIA_LOGI("--------------------\n");
-    snd_pcm_hw_params_dump(hwparams, log);
-    RKMEDIA_LOGI("--------------------\n");
-    snd_output_close(log);
+    if (snd_output_stdio_attach(&log, stderr, 0) == 0) {
+      snd_pcm_hw_params_dump(hwparams, log);
+      snd_output_close(log);
+    }
   }
 #endif
 
@@ -227,7 +270,6 @@ snd_pcm_t *AlsaCommonOpenSetHwParams(const char *device,
 
 err:
   if (pcm_handle) {
-    snd_pcm_drain(pcm_handle);
     snd_pcm_close(pcm_handle);
   }
   return NULL;

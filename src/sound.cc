@@ -8,6 +8,7 @@
 
 #include "key_string.h"
 #include "media_type.h"
+#include "parse_number.h"
 #include "utils.h"
 
 static const struct SampleFormatEntry {
@@ -28,16 +29,20 @@ const char *SampleFmtToString(SampleFormat fmt) {
 }
 
 SampleFormat StringToSampleFmt(const char *fmt_str) {
+  if (!fmt_str)
+    return SAMPLE_FMT_NONE;
   FIND_ENTRY_TARGET_BY_STRCMP(fmt_str, sample_format_string_map, fmt_str, fmt)
   return SAMPLE_FMT_NONE;
 }
 
 bool SampleInfoIsValid(const SampleInfo &sample_info) {
-  return (sample_info.fmt != SAMPLE_FMT_NONE) && (sample_info.channels > 0) &&
-         (sample_info.sample_rate > 0);
+  return sample_info.sample_rate > 0 && sample_info.nb_samples >= 0 &&
+         GetSampleSize(sample_info) != 0;
 }
 
 size_t GetSampleSize(const SampleInfo &sample_info) {
+  if (sample_info.channels <= 0)
+    return 0;
   size_t sample_size = sample_info.channels;
   switch (sample_info.fmt) {
   case SAMPLE_FMT_U8:
@@ -47,12 +52,12 @@ size_t GetSampleSize(const SampleInfo &sample_info) {
     return sample_size;
   case SAMPLE_FMT_S16:
   case SAMPLE_FMT_S16P:
-    return sample_size << 1;
+    return sample_size <= SIZE_MAX / 2 ? sample_size * 2 : 0;
   case SAMPLE_FMT_S32:
   case SAMPLE_FMT_S32P:
   case SAMPLE_FMT_FLT:
   case SAMPLE_FMT_FLTP:
-    return sample_size << 2;
+    return sample_size <= SIZE_MAX / 4 ? sample_size * 4 : 0;
   default:
     return 0;
   }
@@ -64,17 +69,22 @@ bool ParseSampleInfoFromMap(std::map<std::string, std::string> &params,
                             SampleInfo &si) {
   std::string value;
   CHECK_EMPTY(value, params, KEY_INPUTDATATYPE)
-  si.fmt = StringToSampleFmt(value.c_str());
-  if (si.fmt == SAMPLE_FMT_NONE) {
+  SampleInfo info = {};
+  info.fmt = StringToSampleFmt(value.c_str());
+  if (info.fmt == SAMPLE_FMT_NONE) {
     RKMEDIA_LOGI("unsupport sample fmt %s\n", value.c_str());
     return false;
   }
   CHECK_EMPTY(value, params, KEY_CHANNELS)
-  si.channels = std::stoi(value);
+  if (!ParseInt(value, info.channels))
+    return false;
   CHECK_EMPTY(value, params, KEY_SAMPLE_RATE)
-  si.sample_rate = std::stoi(value);
+  if (!ParseInt(value, info.sample_rate))
+    return false;
   CHECK_EMPTY(value, params, KEY_FRAMES)
-  si.nb_samples = std::stoi(value);
+  if (!ParseInt(value, info.nb_samples) || !SampleInfoIsValid(info))
+    return false;
+  si = info;
   return true;
 }
 

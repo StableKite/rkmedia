@@ -19,6 +19,13 @@ Set `ALSA_CAPTURE` and `ALSA_PLAYBACK` to
 `ON` to exercise capture, playback and queue shutdown through an isolated
 ALSA null PCM. The test-specific configuration only applies to the CTest
 process. It does not configure a system mixer or exercise a physical codec.
+The `alsa` test also works with either direction enabled alone. Static Linux
+builds wrap the four PCM transfer functions to check short transfers,
+interrupted calls, channel order and zero progress. The normal null PCM
+checks run in both static and shared builds. Playback via
+`Stream::Write(shared_ptr<MediaBuffer>)` now returns true on success and false
+on invalid or incomplete writes. A failed mixer query preserves its output
+argument. Raw stream I/O reports only whole elements transferred.
 
 The flow tests cover all three full-queue policies, multiple producers,
 clearing a queue during a blocked send, release callbacks that query the

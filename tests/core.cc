@@ -81,7 +81,25 @@ static void TestPool() {
   CHECK(!pool.GetBuffer(false));
 }
 
+static void TestAudioFormats() {
+  CHECK(StringToSampleFmt(nullptr) == SAMPLE_FMT_NONE);
+  for (int i = 0; i < SAMPLE_FMT_NB; ++i) {
+    const auto fmt = static_cast<SampleFormat>(i);
+    CHECK(SampleFmtToString(fmt) &&
+          StringToSampleFmt(SampleFmtToString(fmt)) == fmt);
+    SampleInfo info = {fmt, 2, 44100, 0};
+    CHECK(SampleInfoIsValid(info));
+    CHECK(GetSampleSize(info) == 2 || GetSampleSize(info) == 4 ||
+          GetSampleSize(info) == 8);
+    info.channels = -1;
+    CHECK(!SampleInfoIsValid(info) && !GetSampleSize(info));
+  }
+  CHECK(!SampleInfoIsValid({SAMPLE_FMT_NB, 2, 48000, 1024}));
+  CHECK(!SampleInfoIsValid({SAMPLE_FMT_S16, 2, 48000, -1}));
+}
+
 int main() {
+  TestAudioFormats();
   TestFormats();
   TestClone();
   TestPool();

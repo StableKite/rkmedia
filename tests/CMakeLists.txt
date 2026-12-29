@@ -22,6 +22,22 @@ if(FLOW)
   endif()
 endif()
 rkmedia_test(c_api c_api.c)
+if(STREAM AND (ALSA_CAPTURE OR ALSA_PLAYBACK))
+  rkmedia_test(alsa alsa.cc)
+  set_tests_properties(alsa PROPERTIES ENVIRONMENT
+    "ALSA_CONFIG_PATH=${CMAKE_CURRENT_SOURCE_DIR}/alsa-null.conf")
+  foreach(direction CAPTURE PLAYBACK)
+    if(ALSA_${direction})
+      target_compile_definitions(rkmedia_test_alsa PRIVATE TEST_${direction})
+    endif()
+  endforeach()
+  # Interpose on the static library's PCM calls to force short transfers.
+  if(NOT BUILD_SHARED_LIBS AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_compile_definitions(rkmedia_test_alsa PRIVATE TEST_PCM_PARTIAL)
+    set_property(TARGET rkmedia_test_alsa APPEND_STRING PROPERTY LINK_FLAGS
+      " -Wl,--wrap=snd_pcm_writei,--wrap=snd_pcm_writen,--wrap=snd_pcm_readi,--wrap=snd_pcm_readn")
+  endif()
+endif()
 if(STREAM AND FLOW AND ALSA_CAPTURE AND ALSA_PLAYBACK)
   target_compile_definitions(rkmedia_test_c_api PRIVATE RKMEDIA_TEST_ALSA)
   set_tests_properties(c_api PROPERTIES ENVIRONMENT

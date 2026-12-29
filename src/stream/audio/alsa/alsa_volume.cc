@@ -4,98 +4,75 @@
 
 #include "alsa_volume.h"
 #include "alsa_utils.h"
-#include "utils.h"
+#include <cmath>
+#include <memory>
 
-typedef enum {
-  GET,
-  SET,
-} OPS;
+enum Operation { GET, SET };
+enum Device { CAPTURE_DEV, PLAYBACK_DEV };
 
-typedef enum {
-  CAPTURE_DEV,
-  PLAYBACK_DEV,
-} SUB_DEVICE;
-
-static int mixer_control(const char *device, SUB_DEVICE subdev, OPS ops,
+static int mixer_control(const char *device, Device direction, Operation op,
                          int &volume) {
-  long volMin, volMax, leftVal, rightVal;
-  int ret;
+  if (op == SET && (volume < 0 || volume > 100))
+    return -EINVAL;
+
   snd_mixer_t *handle;
-  snd_mixer_elem_t *elem;
-  //snd_mixer_selem_id_t *sid;
+  int ret = snd_mixer_open(&handle, 0);
+  if (ret < 0)
+    return ret;
+  std::unique_ptr<snd_mixer_t, decltype(&snd_mixer_close)> mixer(
+      handle, snd_mixer_close);
+  if ((ret = snd_mixer_attach(handle, device)) < 0 ||
+      (ret = snd_mixer_selem_register(handle, nullptr, nullptr)) < 0 ||
+      (ret = snd_mixer_load(handle)) < 0)
+    return ret;
 
-  //snd_mixer_selem_id_alloca(&sid);
-  volMin = 0;
-  volMax = 0;
-  leftVal = 0;
-  rightVal = 0;
-  handle = NULL;
-
-  if ((ret = snd_mixer_open(&handle, 0)) < 0) {
-    RKMEDIA_LOGI("snd_mixer_open failed\n");
-    goto exit;
-  }
-
-  ret = snd_mixer_attach(handle, device);
-  if (ret < 0) {
-    RKMEDIA_LOGI("snd_mixer_attach failed\n");
-    goto exit;
-  }
-  snd_mixer_selem_register(handle, NULL, NULL);
-  snd_mixer_load(handle);
-
-  elem = snd_mixer_first_elem(handle);
-  while (elem) {
-    if (snd_mixer_selem_is_active(elem)) {
-      if ((subdev == CAPTURE_DEV) && snd_mixer_selem_has_capture_volume(elem))
-        break;
-      if ((subdev == PLAYBACK_DEV) && snd_mixer_selem_has_playback_volume(elem))
-        break;
-    }
+  const bool capture = direction == CAPTURE_DEV;
+  auto has_volume = capture ? snd_mixer_selem_has_capture_volume
+                            : snd_mixer_selem_has_playback_volume;
+  auto elem = snd_mixer_first_elem(handle);
+  while (elem && (!snd_mixer_selem_is_active(elem) || !has_volume(elem)))
     elem = snd_mixer_elem_next(elem);
-  }
+  if (!elem)
+    return -ENOENT;
 
-  if (!elem) {
-    RKMEDIA_LOGI("snd_mixer_find_selem Err\n");
-    ret = -ENOENT;
-    goto exit;
-  }
+  long low, high;
+  auto range = capture ? snd_mixer_selem_get_capture_volume_range
+                       : snd_mixer_selem_get_playback_volume_range;
+  ret = range(elem, &low, &high);
+  if (ret < 0 || high <= low)
+    return ret < 0 ? ret : -ERANGE;
 
-  if (subdev == CAPTURE_DEV) {
-    snd_mixer_selem_get_capture_volume_range(elem, &volMin, &volMax);
-    if (ops == GET) {
-      snd_mixer_selem_get_capture_volume(elem, SND_MIXER_SCHN_FRONT_LEFT,
-                                         &leftVal);
-      snd_mixer_selem_get_capture_volume(elem, SND_MIXER_SCHN_FRONT_RIGHT,
-                                         &rightVal);
-      volume = ((leftVal + rightVal) >> 1) * 100 / (volMax - volMin);
+  auto present = capture ? snd_mixer_selem_has_capture_channel
+                         : snd_mixer_selem_has_playback_channel;
+  auto get = capture ? snd_mixer_selem_get_capture_volume
+                     : snd_mixer_selem_get_playback_volume;
+  auto set = capture ? snd_mixer_selem_set_capture_volume
+                     : snd_mixer_selem_set_playback_volume;
+  const long double span = static_cast<long double>(high) - low;
+  long double total = 0;
+  unsigned count = 0;
+  for (auto channel : {SND_MIXER_SCHN_FRONT_LEFT, SND_MIXER_SCHN_FRONT_RIGHT}) {
+    if (!present(elem, channel))
+      continue;
+    if (op == GET) {
+      long value;
+      ret = get(elem, channel, &value);
+      if (ret < 0)
+        return ret;
+      total += static_cast<long double>(value) - low;
     } else {
-      leftVal = volume * (volMax - volMin) / 100;
-      snd_mixer_selem_set_capture_volume(elem, SND_MIXER_SCHN_FRONT_LEFT,
-                                         leftVal);
-      snd_mixer_selem_set_capture_volume(elem, SND_MIXER_SCHN_FRONT_RIGHT,
-                                         leftVal);
+      const auto value = std::lround(low + volume * span / 100);
+      ret = set(elem, channel, value);
+      if (ret < 0)
+        return ret;
     }
-  } else {
-    snd_mixer_selem_get_playback_volume_range(elem, &volMin, &volMax);
-    if (ops == GET) {
-      snd_mixer_selem_get_playback_volume(elem, SND_MIXER_SCHN_FRONT_LEFT,
-                                          &leftVal);
-      snd_mixer_selem_get_playback_volume(elem, SND_MIXER_SCHN_FRONT_RIGHT,
-                                          &rightVal);
-      volume = ((leftVal + rightVal) >> 1) * 100 / (volMax - volMin);
-    } else {
-      leftVal = volume * (volMax - volMin) / 100;
-      snd_mixer_selem_set_playback_volume(elem, SND_MIXER_SCHN_FRONT_LEFT,
-                                          leftVal);
-      snd_mixer_selem_set_playback_volume(elem, SND_MIXER_SCHN_FRONT_RIGHT,
-                                          leftVal);
-    }
+    ++count;
   }
-exit:
-  if (handle)
-    snd_mixer_close(handle);
-  return ret;
+  if (!count)
+    return -ENOENT;
+  if (op == GET)
+    volume = std::lround(100 * total / (span * count));
+  return 0;
 }
 
 int SetCaptureVolume(std::string card, int volume) {
