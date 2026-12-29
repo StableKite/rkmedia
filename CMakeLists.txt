@@ -329,6 +329,16 @@ include_directories(include/easymedia)
 include_directories(include/rkmedia)
 add_subdirectory(src)
 
+# Static factories register themselves in translation-unit initializers.
+# Keep all of them when linking an in-tree executable, as in the .pc file.
+add_library(rkmedia_runtime INTERFACE)
+if(NOT BUILD_SHARED_LIBS AND UNIX)
+  target_link_libraries(rkmedia_runtime INTERFACE
+                        -Wl,--whole-archive easymedia -Wl,--no-whole-archive)
+else()
+  target_link_libraries(rkmedia_runtime INTERFACE easymedia)
+endif()
+
 option(COMPILES_EXAMPLES "Enable compiles examples" OFF)
 if(COMPILES_EXAMPLES)
   include(CTest)

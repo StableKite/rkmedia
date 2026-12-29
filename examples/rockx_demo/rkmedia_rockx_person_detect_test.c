@@ -824,7 +824,7 @@ int main(int argc, char **argv) {
 
   // init rtsp
   printf("init rtsp\n");
-  g_rtsplive = create_rtsp_demo(554);
+  g_rtsplive = rtsp_new_demo(554);
 
   // init mpi
   printf("init mpi\n");

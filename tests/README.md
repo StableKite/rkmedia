@@ -98,3 +98,44 @@ class or build configuration.
 * Recompile clients that use inline Flow setters to pick up locking changes.
   Code compiled using the original inline definitions will keep those
   definitions even when linked with the updated library.
+
+## RTSP examples and SSD input
+
+The in-tree `rkmedia_runtime` CMake target retains the library's factory
+registrars in static executables. Use it for new in-tree examples and tests.
+
+The bundled `examples/librtsp/librtsp.a` is for 32-bit ARM. For other targets
+provide an SDK library implementing `examples/librtsp/rtsp_demo.h`. Set
+`-DRKMEDIA_RTSP_LIBRARY=/absolute/path/to/librtsp.a` to select a specific
+build. The examples use `rtsp_new_demo`, available in the bundled library and
+in the [external implementation used for the AArch64 tests](https://github.com/bxinquan/rtsp_demo/tree/73a1ea3875386c9849e6f6f295dd44c4565c8aa3).
+This dependency serves the C examples. The Live555 module is separate.
+
+The SSD example consumes two NV12 streams. The bundled RV1109/RV1126 model
+targets those devices. On RK3588 supply a matching Toolkit2 model with
+`-p`. The expected input is a packed 300×300×3 tensor. Outputs contain
+1917×4 box coordinates and 1917×91 class scores in that order. The original
+conversion produced BGR bytes. Use `--rgb` for models expecting RGB.
+RGA converts and resizes in a single operation using an aligned destination.
+Rows are then compacted in place for the model.
+
+The host test `ssd_files` reads the supplied labels and priors and checks
+missing and incomplete inputs. On a board with RGA and RKNN enabled,
+`ssd_rga` checks all 90,000 output pixels for both channel orders using a
+padded NV12 source, first via a virtual address and then via DMA-BUF.
+Camera capture, inference with a board-specific SSD model and the complete
+RTSP pipeline require separate integration tests.
+
+## Extended RGA run
+
+Run `rkmedia_test_rga 86400 rga.csv` directly on Linux with a fresh log
+path. Each cycle creates and destroys both channels in sequence, checks
+64 DMA-backed frames, exercises luma queries, and holds a buffer across
+channel destruction. The default CTest invocation runs one cycle.
+
+The timed mode uses a monotonic clock and a 90-second watchdog per cycle.
+The CSV records the first cycle, approximately one sample per minute and
+the final cycle. Check the exit status, elapsed seconds, frame count, open
+descriptors and resident memory. Redirect verbose console output to avoid
+filling a RAM-backed filesystem. Keep the CSV outside the temporary directory
+if a reboot would discard the evidence.

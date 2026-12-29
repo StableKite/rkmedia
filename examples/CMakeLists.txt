@@ -8,7 +8,19 @@
 
 project(rkmedia_examples)
 
-add_definitions(-g -O0 -ggdb -gdwarf -funwind-tables -rdynamic)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  add_compile_options(-funwind-tables)
+  set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -rdynamic")
+endif()
+
+# The bundled archive targets ARM32. Resolve a target SDK library first.
+# A NOTFOUND result is only an error for targets that actually need RTSP.
+find_library(RKMEDIA_RTSP_LIBRARY NAMES rtsp
+             DOC "Library implementing the rtsp_demo.h API for the target")
+if(NOT RKMEDIA_RTSP_LIBRARY AND CMAKE_SIZEOF_VOID_P EQUAL 4
+   AND CMAKE_SYSTEM_PROCESSOR MATCHES "^[Aa][Rr][Mm]")
+  set(RKMEDIA_RTSP_LIBRARY "${CMAKE_CURRENT_SOURCE_DIR}/librtsp/librtsp.a")
+endif()
 
 aux_source_directory(common COMMON_SRC)
 
@@ -22,28 +34,23 @@ if(V4L2_CAPTURE)
 # rkmedia_vi_venc_test
 #--------------------------
 add_executable(rkmedia_vi_venc_test rkmedia_vi_venc_test.c ${COMMON_SRC})
-add_dependencies(rkmedia_vi_venc_test easymedia)
-target_link_libraries(rkmedia_vi_venc_test easymedia)
+target_link_libraries(rkmedia_vi_venc_test rkmedia_runtime)
 target_include_directories(rkmedia_vi_venc_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
 install(TARGETS rkmedia_vi_venc_test RUNTIME DESTINATION "bin")
 
 #--------------------------
 # rkmedia_vi_venc_rtsp_test
 #--------------------------
-link_directories(${PROJECT_SOURCE_DIR}/librtsp/)
 add_executable(rkmedia_vi_venc_rtsp_test rkmedia_vi_venc_rtsp_test.c ${COMMON_SRC})
-add_dependencies(rkmedia_vi_venc_rtsp_test easymedia)
-target_link_libraries(rkmedia_vi_venc_rtsp_test easymedia rtsp)
+target_link_libraries(rkmedia_vi_venc_rtsp_test rkmedia_runtime ${RKMEDIA_RTSP_LIBRARY})
 target_include_directories(rkmedia_vi_venc_rtsp_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
 install(TARGETS rkmedia_vi_venc_rtsp_test RUNTIME DESTINATION "bin")
 
 #--------------------------
 # rkmedia_venc_rotation_test
 #--------------------------
-link_directories(${PROJECT_SOURCE_DIR}/librtsp/)
 add_executable(rkmedia_venc_rotation_test rkmedia_venc_rotation_test.c ${COMMON_SRC})
-add_dependencies(rkmedia_venc_rotation_test easymedia)
-target_link_libraries(rkmedia_venc_rotation_test easymedia rtsp)
+target_link_libraries(rkmedia_venc_rotation_test rkmedia_runtime ${RKMEDIA_RTSP_LIBRARY})
 target_include_directories(rkmedia_venc_rotation_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
 install(TARGETS rkmedia_venc_rotation_test RUNTIME DESTINATION "bin")
 
@@ -51,8 +58,7 @@ install(TARGETS rkmedia_venc_rotation_test RUNTIME DESTINATION "bin")
 # rkmedia_venc_osd_test
 #--------------------------
 add_executable(rkmedia_venc_osd_test rkmedia_venc_osd_test.c ${COMMON_SRC})
-add_dependencies(rkmedia_venc_osd_test easymedia)
-target_link_libraries(rkmedia_venc_osd_test easymedia)
+target_link_libraries(rkmedia_venc_osd_test rkmedia_runtime)
 target_include_directories(rkmedia_venc_osd_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
 install(TARGETS rkmedia_venc_osd_test RUNTIME DESTINATION "bin")
 
@@ -60,8 +66,7 @@ install(TARGETS rkmedia_venc_osd_test RUNTIME DESTINATION "bin")
 #  rkmedia_venc_jpeg_test
 #--------------------------
 add_executable(rkmedia_venc_jpeg_test rkmedia_venc_jpeg_test.c ${COMMON_SRC})
-add_dependencies(rkmedia_venc_jpeg_test easymedia)
-target_link_libraries(rkmedia_venc_jpeg_test easymedia)
+target_link_libraries(rkmedia_venc_jpeg_test rkmedia_runtime)
 target_include_directories(rkmedia_venc_jpeg_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
 install(TARGETS rkmedia_venc_jpeg_test RUNTIME DESTINATION "bin")
 
@@ -69,8 +74,7 @@ install(TARGETS rkmedia_venc_jpeg_test RUNTIME DESTINATION "bin")
 #  rkmedia_venc_mjpeg_test
 #--------------------------
 add_executable(rkmedia_venc_mjpeg_test rkmedia_venc_mjpeg_test.c ${COMMON_SRC})
-add_dependencies(rkmedia_venc_mjpeg_test easymedia)
-target_link_libraries(rkmedia_venc_mjpeg_test easymedia)
+target_link_libraries(rkmedia_venc_mjpeg_test rkmedia_runtime)
 target_include_directories(rkmedia_venc_mjpeg_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
 install(TARGETS rkmedia_venc_mjpeg_test RUNTIME DESTINATION "bin")
 
@@ -78,8 +82,7 @@ install(TARGETS rkmedia_venc_mjpeg_test RUNTIME DESTINATION "bin")
 #  rkmedia_venc_cover_test
 #--------------------------
 add_executable(rkmedia_venc_cover_test rkmedia_venc_cover_test.c ${COMMON_SRC})
-add_dependencies(rkmedia_venc_cover_test easymedia)
-target_link_libraries(rkmedia_venc_cover_test easymedia)
+target_link_libraries(rkmedia_venc_cover_test rkmedia_runtime)
 target_include_directories(rkmedia_venc_cover_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
 install(TARGETS rkmedia_venc_cover_test RUNTIME DESTINATION "bin")
 
@@ -88,8 +91,7 @@ install(TARGETS rkmedia_venc_cover_test RUNTIME DESTINATION "bin")
 #  rkmedia_venc_smartp_test
 #--------------------------
 add_executable(rkmedia_venc_smartp_test rkmedia_venc_smartp_test.c ${COMMON_SRC})
-add_dependencies(rkmedia_venc_smartp_test easymedia)
-target_link_libraries(rkmedia_venc_smartp_test easymedia)
+target_link_libraries(rkmedia_venc_smartp_test rkmedia_runtime)
 target_include_directories(rkmedia_venc_smartp_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
 install(TARGETS rkmedia_venc_smartp_test RUNTIME DESTINATION "bin")
 
@@ -97,8 +99,7 @@ install(TARGETS rkmedia_venc_smartp_test RUNTIME DESTINATION "bin")
 #  rkmedia_venc_avbr_test
 #--------------------------
 add_executable(rkmedia_venc_avbr_test rkmedia_venc_avbr_test.c ${COMMON_SRC})
-add_dependencies(rkmedia_venc_avbr_test easymedia)
-target_link_libraries(rkmedia_venc_avbr_test easymedia)
+target_link_libraries(rkmedia_venc_avbr_test rkmedia_runtime)
 target_include_directories(rkmedia_venc_avbr_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
 install(TARGETS rkmedia_venc_avbr_test RUNTIME DESTINATION "bin")
 
@@ -106,8 +107,7 @@ install(TARGETS rkmedia_venc_avbr_test RUNTIME DESTINATION "bin")
 #  rkmedia_venc_roi_osd_test
 #--------------------------
 add_executable(rkmedia_venc_roi_osd_test rkmedia_venc_roi_osd_test.c ${COMMON_SRC})
-add_dependencies(rkmedia_venc_roi_osd_test easymedia)
-target_link_libraries(rkmedia_venc_roi_osd_test easymedia)
+target_link_libraries(rkmedia_venc_roi_osd_test rkmedia_runtime)
 target_include_directories(rkmedia_venc_roi_osd_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
 install(TARGETS rkmedia_venc_roi_osd_test RUNTIME DESTINATION "bin")
 
@@ -115,8 +115,7 @@ install(TARGETS rkmedia_venc_roi_osd_test RUNTIME DESTINATION "bin")
 #  rkmedia_main_stream_with_jpeg_test
 #--------------------------
 add_executable(rkmedia_main_stream_with_jpeg_test rkmedia_main_stream_with_jpeg_test.c ${COMMON_SRC})
-add_dependencies(rkmedia_main_stream_with_jpeg_test easymedia)
-target_link_libraries(rkmedia_main_stream_with_jpeg_test easymedia)
+target_link_libraries(rkmedia_main_stream_with_jpeg_test rkmedia_runtime)
 target_include_directories(rkmedia_main_stream_with_jpeg_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
 install(TARGETS rkmedia_main_stream_with_jpeg_test RUNTIME DESTINATION "bin")
 endif() #if(V4L2_CAPTURE)
@@ -125,8 +124,7 @@ endif() #if(V4L2_CAPTURE)
 #  rkmedia_venc_local_file_test
 #--------------------------
 add_executable(rkmedia_venc_local_file_test rkmedia_venc_local_file_test.c)
-add_dependencies(rkmedia_venc_local_file_test easymedia)
-target_link_libraries(rkmedia_venc_local_file_test easymedia)
+target_link_libraries(rkmedia_venc_local_file_test rkmedia_runtime)
 target_include_directories(rkmedia_venc_local_file_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
 install(TARGETS rkmedia_venc_local_file_test RUNTIME DESTINATION "bin")
 endif() #if(RKMPP_ENCODER)
@@ -137,8 +135,7 @@ if(DRM_DISPLAY)
 #  rkmedia_vdec_test
 #--------------------------
 add_executable(rkmedia_vdec_test rkmedia_vdec_test.c ${COMMON_SRC})
-add_dependencies(rkmedia_vdec_test easymedia)
-target_link_libraries(rkmedia_vdec_test easymedia)
+target_link_libraries(rkmedia_vdec_test rkmedia_runtime)
 target_include_directories(rkmedia_vdec_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
 install(TARGETS rkmedia_vdec_test RUNTIME DESTINATION "bin")
 endif() #if(DRM_DISPLAY)
@@ -156,8 +153,7 @@ if(V4L2_CAPTURE)
 #  rkmedia_isp_test
 #--------------------------
 add_executable(rkmedia_isp_test rkmedia_isp_test.c ${COMMON_SRC})
-add_dependencies(rkmedia_isp_test easymedia)
-target_link_libraries(rkmedia_isp_test easymedia)
+target_link_libraries(rkmedia_isp_test rkmedia_runtime)
 target_include_directories(rkmedia_isp_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
 install(TARGETS rkmedia_isp_test RUNTIME DESTINATION "bin")
 
@@ -165,8 +161,7 @@ install(TARGETS rkmedia_isp_test RUNTIME DESTINATION "bin")
 #  rkmedia_fake_vi_test
 #--------------------------
 add_executable(rkmedia_fake_vi_test rkmedia_fake_vi_test.c ${COMMON_SRC})
-add_dependencies(rkmedia_fake_vi_test easymedia)
-target_link_libraries(rkmedia_fake_vi_test easymedia)
+target_link_libraries(rkmedia_fake_vi_test rkmedia_runtime)
 target_include_directories(rkmedia_fake_vi_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
 install(TARGETS rkmedia_fake_vi_test RUNTIME DESTINATION "bin")
 
@@ -183,8 +178,7 @@ if(ALSA_CAPTURE)
 #  rkmedia_ai_test
 #--------------------------
 add_executable(rkmedia_ai_test rkmedia_ai_test.c)
-add_dependencies(rkmedia_ai_test easymedia)
-target_link_libraries(rkmedia_ai_test easymedia)
+target_link_libraries(rkmedia_ai_test rkmedia_runtime)
 target_include_directories(rkmedia_ai_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
 install(TARGETS rkmedia_ai_test RUNTIME DESTINATION "bin")
 
@@ -192,8 +186,7 @@ install(TARGETS rkmedia_ai_test RUNTIME DESTINATION "bin")
 #  rkmedia_multi_ai_test
 #--------------------------
 add_executable(rkmedia_multi_ai_test multi_audio_test/rkmedia_multi_ai_test.c)
-add_dependencies(rkmedia_multi_ai_test easymedia)
-target_link_libraries(rkmedia_multi_ai_test easymedia)
+target_link_libraries(rkmedia_multi_ai_test rkmedia_runtime)
 target_include_directories(rkmedia_multi_ai_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
 install(TARGETS rkmedia_multi_ai_test RUNTIME DESTINATION "bin")
 
@@ -202,8 +195,7 @@ if(AUDIO_ENCODER)
 #  rkmedia_ai_aenc_test
 #--------------------------
 add_executable(rkmedia_ai_aenc_test rkmedia_ai_aenc_test.c)
-add_dependencies(rkmedia_ai_aenc_test easymedia)
-target_link_libraries(rkmedia_ai_aenc_test easymedia)
+target_link_libraries(rkmedia_ai_aenc_test rkmedia_runtime)
 target_include_directories(rkmedia_ai_aenc_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
 install(TARGETS rkmedia_ai_aenc_test RUNTIME DESTINATION "bin")
 endif() #if(AUDIO_ENCODER)
@@ -214,8 +206,7 @@ if(ALSA_PLAYBACK)
 #  rkmedia_ao_test
 #--------------------------
 add_executable(rkmedia_ao_test rkmedia_ao_test.c)
-add_dependencies(rkmedia_ao_test easymedia)
-target_link_libraries(rkmedia_ao_test easymedia)
+target_link_libraries(rkmedia_ao_test rkmedia_runtime)
 target_include_directories(rkmedia_ao_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
 install(TARGETS rkmedia_ao_test RUNTIME DESTINATION "bin")
 
@@ -223,8 +214,7 @@ install(TARGETS rkmedia_ao_test RUNTIME DESTINATION "bin")
 #  rkmedia_multi_ao_test
 #--------------------------
 add_executable(rkmedia_multi_ao_test multi_audio_test/rkmedia_multi_ao_test.c)
-add_dependencies(rkmedia_multi_ao_test easymedia)
-target_link_libraries(rkmedia_multi_ao_test easymedia)
+target_link_libraries(rkmedia_multi_ao_test rkmedia_runtime)
 target_include_directories(rkmedia_multi_ao_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
 install(TARGETS rkmedia_multi_ao_test RUNTIME DESTINATION "bin")
 
@@ -233,8 +223,7 @@ if(AUDIO_DECODER)
 #  rkmedia_adec_ao_test
 #--------------------------
 add_executable(rkmedia_adec_ao_test rkmedia_adec_ao_test.c)
-add_dependencies(rkmedia_adec_ao_test easymedia)
-target_link_libraries(rkmedia_adec_ao_test easymedia)
+target_link_libraries(rkmedia_adec_ao_test rkmedia_runtime)
 target_include_directories(rkmedia_adec_ao_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
 install(TARGETS rkmedia_adec_ao_test RUNTIME DESTINATION "bin")
 endif() #if(AUDIO_DECODER)
@@ -245,8 +234,7 @@ if(ALSA_CAPTURE AND ALSA_PLAYBACK AND AUDIO_ENCODER AND AUDIO_DECODER AND AUDIO_
 #  rkmedia_audio_test
 #--------------------------
 add_executable(rkmedia_audio_test rkmedia_audio_test.c)
-add_dependencies(rkmedia_audio_test easymedia)
-target_link_libraries(rkmedia_audio_test easymedia)
+target_link_libraries(rkmedia_audio_test rkmedia_runtime)
 target_include_directories(rkmedia_audio_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
 install(TARGETS rkmedia_audio_test RUNTIME DESTINATION "bin")
 endif()
@@ -259,8 +247,7 @@ if(MOVE_DETECTION)
 #  rkmedia_vi_md_test
 #--------------------------
 add_executable(rkmedia_vi_md_test rkmedia_vi_md_test.c ${COMMON_SRC})
-add_dependencies(rkmedia_vi_md_test easymedia)
-target_link_libraries(rkmedia_vi_md_test easymedia)
+target_link_libraries(rkmedia_vi_md_test rkmedia_runtime)
 target_include_directories(rkmedia_vi_md_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
 install(TARGETS rkmedia_vi_md_test RUNTIME DESTINATION "bin")
 endif() #if(MOVE_DETECTION)
@@ -274,8 +261,7 @@ if(OCCLUSION_DETECTION)
 #  rkmedia_vi_od_test
 #--------------------------
 add_executable(rkmedia_vi_od_test rkmedia_vi_od_test.c ${COMMON_SRC})
-add_dependencies(rkmedia_vi_od_test easymedia)
-target_link_libraries(rkmedia_vi_od_test easymedia)
+target_link_libraries(rkmedia_vi_od_test rkmedia_runtime)
 target_include_directories(rkmedia_vi_od_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
 install(TARGETS rkmedia_vi_od_test RUNTIME DESTINATION "bin")
 endif() #if(OCCLUSION_DETECTION)
@@ -290,8 +276,7 @@ if(V4L2_CAPTURE)
 # rkmedia_rga_api_test
 #--------------------------
 add_executable(rkmedia_rga_api_test rkmedia_rga_api_test.c ${COMMON_SRC})
-add_dependencies(rkmedia_rga_api_test easymedia)
-target_link_libraries(rkmedia_rga_api_test easymedia rga)
+target_link_libraries(rkmedia_rga_api_test rkmedia_runtime rga)
 target_include_directories(rkmedia_rga_api_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
 install(TARGETS rkmedia_rga_api_test RUNTIME DESTINATION "bin")
 
@@ -299,8 +284,7 @@ install(TARGETS rkmedia_rga_api_test RUNTIME DESTINATION "bin")
 #  rkmedia_vi_rga_test
 #--------------------------
 add_executable(rkmedia_vi_rga_test rkmedia_vi_rga_test.c ${COMMON_SRC})
-add_dependencies(rkmedia_vi_rga_test easymedia)
-target_link_libraries(rkmedia_vi_rga_test easymedia)
+target_link_libraries(rkmedia_vi_rga_test rkmedia_runtime)
 target_include_directories(rkmedia_vi_rga_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
 install(TARGETS rkmedia_vi_rga_test RUNTIME DESTINATION "bin")
 
@@ -308,18 +292,15 @@ install(TARGETS rkmedia_vi_rga_test RUNTIME DESTINATION "bin")
 #  rkmedia_rga_osd_test
 #--------------------------
 add_executable(rkmedia_rga_osd_test rkmedia_rga_osd_test.c ${COMMON_SRC})
-add_dependencies(rkmedia_rga_osd_test easymedia)
-target_link_libraries(rkmedia_rga_osd_test easymedia rga)
+target_link_libraries(rkmedia_rga_osd_test rkmedia_runtime rga)
 target_include_directories(rkmedia_rga_osd_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
 install(TARGETS rkmedia_rga_osd_test RUNTIME DESTINATION "bin")
 
 #--------------------------
 # rkmedia_rga_crop_venc_test
 #--------------------------
-link_directories(${PROJECT_SOURCE_DIR}/librtsp/)
 add_executable(rkmedia_rga_crop_venc_test rkmedia_rga_crop_venc_test.c ${COMMON_SRC})
-add_dependencies(rkmedia_rga_crop_venc_test easymedia)
-target_link_libraries(rkmedia_rga_crop_venc_test rtsp easymedia rga)
+target_link_libraries(rkmedia_rga_crop_venc_test ${RKMEDIA_RTSP_LIBRARY} rkmedia_runtime rga)
 target_include_directories(rkmedia_rga_crop_venc_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
 install(TARGETS rkmedia_rga_crop_venc_test RUNTIME DESTINATION "bin")
 endif() #if(V4L2_CAPTURE)
@@ -334,10 +315,8 @@ if(V4L2_CAPTURE)
 #--------------------------
 #  rkmedia_vi_rockx_venc_rtsp_test
 #--------------------------
-link_directories(${PROJECT_SOURCE_DIR}/librtsp/)
 add_executable(rkmedia_vi_rockx_venc_rtsp_test rkmedia_vi_rockx_venc_rtsp_test.c ${COMMON_SRC})
-add_dependencies(rkmedia_vi_rockx_venc_rtsp_test easymedia)
-target_link_libraries(rkmedia_vi_rockx_venc_rtsp_test rtsp rockx easymedia rga)
+target_link_libraries(rkmedia_vi_rockx_venc_rtsp_test ${RKMEDIA_RTSP_LIBRARY} rockx rkmedia_runtime rga)
 target_include_directories(rkmedia_vi_rockx_venc_rtsp_test PRIVATE ${CMAKE_SOURCE_DIR}/include ${CMAKE_SYSROOT}/usr/include/rockx)
 install(TARGETS rkmedia_vi_rockx_venc_rtsp_test RUNTIME DESTINATION "bin")
 install(FILES rtsp-nn.cfg DESTINATION share)
@@ -352,10 +331,14 @@ if(V4L2_CAPTURE)
 #--------------------------
 #  rkmedia_vi_rknn_venc_rtsp_test
 #--------------------------
-link_directories(${PROJECT_SOURCE_DIR}/librtsp/)
 add_executable(rkmedia_vi_rknn_venc_rtsp_test rkmedia_vi_rknn_venc_rtsp_test.c ${COMMON_SRC})
-add_dependencies(rkmedia_vi_rknn_venc_rtsp_test easymedia)
-target_link_libraries(rkmedia_vi_rknn_venc_rtsp_test rtsp rknn_api m easymedia rga)
+if(RKNN_TOOLKIT2_LIBRARY AND RKNN_TOOLKIT2_INCLUDE_DIR)
+  target_compile_definitions(rkmedia_vi_rknn_venc_rtsp_test PRIVATE RKMEDIA_RKNN_TOOLKIT2)
+  target_include_directories(rkmedia_vi_rknn_venc_rtsp_test PRIVATE ${RKNN_TOOLKIT2_INCLUDE_DIR})
+  target_link_libraries(rkmedia_vi_rknn_venc_rtsp_test rtsp ${RKNN_TOOLKIT2_LIBRARY} m rkmedia_runtime rga)
+else()
+  target_link_libraries(rkmedia_vi_rknn_venc_rtsp_test rtsp rknn_api m rkmedia_runtime rga)
+endif()
 target_include_directories(rkmedia_vi_rknn_venc_rtsp_test PRIVATE ${CMAKE_SOURCE_DIR}/include ${CMAKE_SYSROOT}/usr/include/rknn)
 install(TARGETS rkmedia_vi_rknn_venc_rtsp_test RUNTIME DESTINATION "bin")
 install(FILES rtsp-nn.cfg DESTINATION share)
@@ -372,8 +355,7 @@ if(V4L2_CAPTURE)
 #  rkmedia_vi_get_frame_test
 #--------------------------
 add_executable(rkmedia_vi_get_frame_test rkmedia_vi_get_frame_test.c ${COMMON_SRC})
-add_dependencies(rkmedia_vi_get_frame_test easymedia)
-target_link_libraries(rkmedia_vi_get_frame_test easymedia)
+target_link_libraries(rkmedia_vi_get_frame_test rkmedia_runtime)
 target_include_directories(rkmedia_vi_get_frame_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
 install(TARGETS rkmedia_vi_get_frame_test RUNTIME DESTINATION "bin")
 
@@ -381,8 +363,7 @@ install(TARGETS rkmedia_vi_get_frame_test RUNTIME DESTINATION "bin")
 #  rkmedia_vi_electrostatic_protection
 #--------------------------
 add_executable(rkmedia_vi_electrostatic_protection rkmedia_vi_electrostatic_protection.c ${COMMON_SRC})
-add_dependencies(rkmedia_vi_electrostatic_protection easymedia)
-target_link_libraries(rkmedia_vi_electrostatic_protection easymedia)
+target_link_libraries(rkmedia_vi_electrostatic_protection rkmedia_runtime)
 target_include_directories(rkmedia_vi_electrostatic_protection PRIVATE ${CMAKE_SOURCE_DIR}/include)
 install(TARGETS rkmedia_vi_electrostatic_protection RUNTIME DESTINATION "bin")
 
@@ -390,8 +371,7 @@ install(TARGETS rkmedia_vi_electrostatic_protection RUNTIME DESTINATION "bin")
 #  rkmedia_vi_luma_only_mode_test
 #--------------------------
 add_executable(rkmedia_vi_luma_only_mode_test rkmedia_vi_luma_only_mode_test.c ${COMMON_SRC})
-add_dependencies(rkmedia_vi_luma_only_mode_test easymedia)
-target_link_libraries(rkmedia_vi_luma_only_mode_test easymedia)
+target_link_libraries(rkmedia_vi_luma_only_mode_test rkmedia_runtime)
 target_include_directories(rkmedia_vi_luma_only_mode_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
 install(TARGETS rkmedia_vi_luma_only_mode_test RUNTIME DESTINATION "bin")
 
@@ -400,8 +380,7 @@ if(DRM_DISPLAY)
 #  rkmedia_vi_insert_user_picture_test
 #--------------------------
 add_executable(rkmedia_vi_insert_user_picture_test rkmedia_vi_insert_user_picture_test.c ${COMMON_SRC})
-add_dependencies(rkmedia_vi_insert_user_picture_test easymedia)
-target_link_libraries(rkmedia_vi_insert_user_picture_test easymedia)
+target_link_libraries(rkmedia_vi_insert_user_picture_test rkmedia_runtime)
 target_include_directories(rkmedia_vi_insert_user_picture_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
 install(TARGETS rkmedia_vi_insert_user_picture_test RUNTIME DESTINATION "bin")
 
@@ -409,8 +388,7 @@ install(TARGETS rkmedia_vi_insert_user_picture_test RUNTIME DESTINATION "bin")
 #  rkmedia_vi_double_cameras_test
 #--------------------------
 add_executable(rkmedia_vi_double_cameras_test rkmedia_vi_double_cameras_test.c ${COMMON_SRC})
-add_dependencies(rkmedia_vi_double_cameras_test easymedia)
-target_link_libraries(rkmedia_vi_double_cameras_test easymedia)
+target_link_libraries(rkmedia_vi_double_cameras_test rkmedia_runtime)
 target_include_directories(rkmedia_vi_double_cameras_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
 install(TARGETS rkmedia_vi_double_cameras_test RUNTIME DESTINATION "bin")
 
@@ -418,8 +396,7 @@ install(TARGETS rkmedia_vi_double_cameras_test RUNTIME DESTINATION "bin")
 #  rkmedia_vi_double_cameras_switch_test
 #--------------------------
 add_executable(rkmedia_vi_double_cameras_switch_test rkmedia_vi_double_cameras_switch_test.c ${COMMON_SRC})
-add_dependencies(rkmedia_vi_double_cameras_switch_test easymedia)
-target_link_libraries(rkmedia_vi_double_cameras_switch_test easymedia)
+target_link_libraries(rkmedia_vi_double_cameras_switch_test rkmedia_runtime)
 target_include_directories(rkmedia_vi_double_cameras_switch_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
 install(TARGETS rkmedia_vi_double_cameras_switch_test RUNTIME DESTINATION "bin")
 endif() #if(DRM_DISPLAY)
@@ -429,8 +406,7 @@ if(COMPILES_UVC_EXAMPLE)
 #  rkmedia_vi_uvc_test
 #--------------------------
 add_executable(rkmedia_vi_uvc_test rkmedia_vi_uvc_test.c ${COMMON_SRC})
-add_dependencies(rkmedia_vi_uvc_test easymedia)
-target_link_libraries(rkmedia_vi_uvc_test easymedia rkuvc)
+target_link_libraries(rkmedia_vi_uvc_test rkmedia_runtime rkuvc)
 target_include_directories(rkmedia_vi_uvc_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
 install(TARGETS rkmedia_vi_uvc_test RUNTIME DESTINATION "bin")
 endif() #if(COMPILES_UVC_EXAMPLE)
@@ -440,8 +416,7 @@ if(RKMPP_ENCODER)
 #  rkmedia_vi_multi_bind_test
 #--------------------------
 add_executable(rkmedia_vi_multi_bind_test rkmedia_vi_multi_bind_test.c ${COMMON_SRC})
-add_dependencies(rkmedia_vi_multi_bind_test easymedia)
-target_link_libraries(rkmedia_vi_multi_bind_test easymedia)
+target_link_libraries(rkmedia_vi_multi_bind_test rkmedia_runtime)
 target_include_directories(rkmedia_vi_multi_bind_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
 install(TARGETS rkmedia_vi_multi_bind_test RUNTIME DESTINATION "bin")
 endif() #if(RKMPP_ENCODER)
@@ -457,8 +432,7 @@ if(V4L2_CAPTURE)
 #  rkmedia_vi_vo_test
 #--------------------------
 add_executable(rkmedia_vi_vo_test rkmedia_vi_vo_test.c ${COMMON_SRC})
-add_dependencies(rkmedia_vi_vo_test easymedia)
-target_link_libraries(rkmedia_vi_vo_test easymedia)
+target_link_libraries(rkmedia_vi_vo_test rkmedia_runtime)
 target_include_directories(rkmedia_vi_vo_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
 install(TARGETS rkmedia_vi_vo_test RUNTIME DESTINATION "bin")
 
@@ -466,8 +440,7 @@ install(TARGETS rkmedia_vi_vo_test RUNTIME DESTINATION "bin")
 #  rkmedia_vi_vp_vo_test
 #--------------------------
 add_executable(rkmedia_vi_vp_vo_test rkmedia_vi_vp_vo_test.c ${COMMON_SRC})
-add_dependencies(rkmedia_vi_vp_vo_test easymedia)
-target_link_libraries(rkmedia_vi_vp_vo_test easymedia)
+target_link_libraries(rkmedia_vi_vp_vo_test rkmedia_runtime)
 target_include_directories(rkmedia_vi_vp_vo_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
 install(TARGETS rkmedia_vi_vp_vo_test RUNTIME DESTINATION "bin")
 
@@ -475,8 +448,7 @@ install(TARGETS rkmedia_vi_vp_vo_test RUNTIME DESTINATION "bin")
 #  rkmedia_vmix_vo_test
 #--------------------------
 add_executable(rkmedia_vmix_vo_test rkmedia_vmix_vo_test.c ${COMMON_SRC})
-add_dependencies(rkmedia_vmix_vo_test easymedia)
-target_link_libraries(rkmedia_vmix_vo_test easymedia)
+target_link_libraries(rkmedia_vmix_vo_test rkmedia_runtime)
 target_include_directories(rkmedia_vmix_vo_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
 install(TARGETS rkmedia_vmix_vo_test RUNTIME DESTINATION "bin")
 
@@ -484,8 +456,7 @@ install(TARGETS rkmedia_vmix_vo_test RUNTIME DESTINATION "bin")
 #  rkmedia_vmix_vo_dvr_test
 #--------------------------
 add_executable(rkmedia_vmix_vo_dvr_test rkmedia_vmix_vo_dvr_test.c ${COMMON_SRC})
-add_dependencies(rkmedia_vmix_vo_dvr_test easymedia)
-target_link_libraries(rkmedia_vmix_vo_dvr_test easymedia)
+target_link_libraries(rkmedia_vmix_vo_dvr_test rkmedia_runtime)
 target_include_directories(rkmedia_vmix_vo_dvr_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
 install(TARGETS rkmedia_vmix_vo_dvr_test RUNTIME DESTINATION "bin")
 
@@ -493,8 +464,7 @@ install(TARGETS rkmedia_vmix_vo_dvr_test RUNTIME DESTINATION "bin")
 #  rkmedia_vo_scale_test
 #--------------------------
 add_executable(rkmedia_vo_scale_test rkmedia_vo_scale_test.c ${COMMON_SRC})
-add_dependencies(rkmedia_vo_scale_test easymedia)
-target_link_libraries(rkmedia_vo_scale_test easymedia)
+target_link_libraries(rkmedia_vo_scale_test rkmedia_runtime)
 target_include_directories(rkmedia_vo_scale_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
 install(TARGETS rkmedia_vo_scale_test RUNTIME DESTINATION "bin")
 endif() #if(V4L2_CAPTURE)
@@ -503,8 +473,7 @@ endif() #if(V4L2_CAPTURE)
 #  rkmedia_vo_display_test
 #--------------------------
 add_executable(rkmedia_vo_display_test rkmedia_vo_display_test.c ${COMMON_SRC})
-add_dependencies(rkmedia_vo_display_test easymedia)
-target_link_libraries(rkmedia_vo_display_test easymedia)
+target_link_libraries(rkmedia_vo_display_test rkmedia_runtime)
 target_include_directories(rkmedia_vo_display_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
 install(TARGETS rkmedia_vo_display_test RUNTIME DESTINATION "bin")
 endif() #if(DRM_DISPLAY)
@@ -516,8 +485,7 @@ endif() #if(DRM_DISPLAY)
 # rkmedia_muxer_test
 #--------------------------
 add_executable(rkmedia_muxer_test rkmedia_muxer_test.c ${COMMON_SRC})
-add_dependencies(rkmedia_muxer_test easymedia)
-target_link_libraries(rkmedia_muxer_test easymedia)
+target_link_libraries(rkmedia_muxer_test rkmedia_runtime)
 target_include_directories(rkmedia_muxer_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
 install(TARGETS rkmedia_muxer_test RUNTIME DESTINATION "bin")
 

@@ -8,6 +8,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -59,7 +60,7 @@ static void print_usage(const RK_CHAR *name) {
 }
 
 static void *GetMediaBuffer(void *arg) {
-  int chn = (int)arg;
+  int chn = (int)(intptr_t)arg;
 
   MEDIA_BUFFER mb = NULL;
   while (!quit) {
@@ -209,17 +210,26 @@ int main(int argc, char *argv[]) {
       cmd, sizeof(cmd),
       "media-ctl -d %s -l '\"rkispp_input_image\":0->\"rkispp-subdev\":0[1]'",
       media);
-  system(cmd);
+  if (system(cmd) != 0) {
+    fprintf(stderr, "Failed to configure media pipeline with %s\n", cmd);
+    return EXIT_FAILURE;
+  }
   snprintf(cmd, sizeof(cmd),
            "media-ctl -d %s --set-v4l2 "
            "'\"rkispp-subdev\":0[fmt:YUYV8_2X8/1920x1080]'",
            media);
-  system(cmd);
+  if (system(cmd) != 0) {
+    fprintf(stderr, "Failed to configure media pipeline with %s\n", cmd);
+    return EXIT_FAILURE;
+  }
   snprintf(cmd, sizeof(cmd),
            "media-ctl -d %s --set-v4l2 "
            "'\"rkispp-subdev\":2[fmt:YUYV8_2X8/1920x1080]'",
            media);
-  system(cmd);
+  if (system(cmd) != 0) {
+    fprintf(stderr, "Failed to configure media pipeline with %s\n", cmd);
+    return EXIT_FAILURE;
+  }
 
   VI_CHN_ATTR_S vi_chn_attr;
   vi_chn_attr.pcVideoNode = "rkispp_scale0";
@@ -351,21 +361,21 @@ int main(int argc, char *argv[]) {
 
   pthread_t th2, th4, th5;
   int chn = 2;
-  pthread_create(&th2, NULL, GetMediaBuffer, (void *)chn);
+  pthread_create(&th2, NULL, GetMediaBuffer, (void *)(intptr_t)chn);
   ret = RK_MPI_VI_StartStream(2, 2);
   if (ret) {
     printf("Start VI[2] failed! ret=%d\n", ret);
     return -1;
   }
   chn = 4;
-  pthread_create(&th4, NULL, GetMediaBuffer, (void *)chn);
+  pthread_create(&th4, NULL, GetMediaBuffer, (void *)(intptr_t)chn);
   ret = RK_MPI_VI_StartStream(4, 4);
   if (ret) {
     printf("Start VI[4] failed! ret=%d\n", ret);
     return -1;
   }
   chn = 5;
-  pthread_create(&th5, NULL, GetMediaBuffer, (void *)chn);
+  pthread_create(&th5, NULL, GetMediaBuffer, (void *)(intptr_t)chn);
   ret = RK_MPI_VI_StartStream(5, 5);
   if (ret) {
     printf("Start VI[5] failed! ret=%d\n", ret);

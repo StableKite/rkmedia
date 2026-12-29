@@ -32,7 +32,7 @@ static void sigterm_handler(int sig) {
 
 void encoder_output_cb(void *handle,
                        std::shared_ptr<easymedia::MediaBuffer> mb) {
-  printf("==Encoder Output CallBack recived: %p(%s), %p, %d, %dBytes\n", handle,
+  printf("==Encoder Output CallBack received: %p(%s), %p, %d, %zuBytes\n", handle,
          (char *)handle, mb->GetPtr(), mb->GetFD(), mb->GetValidSize());
 
   if (save_file)

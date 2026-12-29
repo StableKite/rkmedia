@@ -1,7 +1,10 @@
 #include "check.h"
 #include "rkmedia_api.h"
-#include <string.h>
+#include <dirent.h>
+#include <errno.h>
 #include <pthread.h>
+#include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 static void *send_frames(void *buffer) {
@@ -72,12 +75,78 @@ static void round_trip(IMAGE_TYPE_E fmt, unsigned bytes) {
   CHECK(!RK_MPI_MB_EndCPUAccess(held, RK_TRUE));
   CHECK(!RK_MPI_MB_ReleaseBuffer(held));
   CHECK(!RK_MPI_MB_ReleaseBuffer(src));
-  printf("32 frames matched, %u bytes per frame\n", bytes);
 }
 
-int main(void) {
+static double monotonic_seconds(void) {
+  struct timespec ts;
+  CHECK(!clock_gettime(CLOCK_MONOTONIC, &ts));
+  return ts.tv_sec + ts.tv_nsec / 1e9;
+}
+
+static void report(FILE *log, double elapsed, unsigned long cycles) {
+  DIR *fds = opendir("/proc/self/fd");
+  CHECK(fds);
+  unsigned count = 0;
+  struct dirent *entry;
+  while ((entry = readdir(fds)))
+    if (entry->d_name[0] != '.' && atoi(entry->d_name) != dirfd(fds))
+      ++count;
+  CHECK(!closedir(fds));
+
+  FILE *status = fopen("/proc/self/status", "r");
+  CHECK(status);
+  char line[256];
+  unsigned long rss = 0;
+  while (fgets(line, sizeof(line), status))
+    if (sscanf(line, "VmRSS: %lu", &rss) == 1)
+      break;
+  CHECK(!fclose(status) && rss);
+  CHECK(fprintf(log, "%.3f,%lu,%llu,%u,%lu\n", elapsed, cycles,
+                64ULL * cycles, count, rss) > 0);
+  CHECK(!fflush(log));
+}
+
+int main(int argc, char **argv) {
+  FILE *log = NULL;
+  long seconds = 0;
+  if (argc != 1) {
+    if (argc != 3) {
+      fprintf(stderr, "usage: %s [seconds new-log.csv]\n", argv[0]);
+      return EXIT_FAILURE;
+    }
+    errno = 0;
+    char *end;
+    seconds = strtol(argv[1], &end, 10);
+    if (errno || *end || seconds <= 0)
+      return EXIT_FAILURE;
+    log = fopen(argv[2], "wx");
+    if (!log) {
+      perror(argv[2]);
+      return EXIT_FAILURE;
+    }
+    CHECK(fputs("elapsed_s,cycles,compared_frames,open_fds,rss_kib\n", log) >= 0);
+  }
   CHECK(!RK_MPI_SYS_Init());
-  round_trip(IMAGE_TYPE_NV12, 128 * 64 * 3 / 2);
-  round_trip(IMAGE_TYPE_RGB888, 128 * 64 * 3);
+  const double start = monotonic_seconds();
+  double elapsed, next_report = 0;
+  unsigned long cycles = 0;
+  do {
+    if (log)
+      alarm(90);
+    round_trip(IMAGE_TYPE_NV12, 128 * 64 * 3 / 2);
+    round_trip(IMAGE_TYPE_RGB888, 128 * 64 * 3);
+    ++cycles;
+    elapsed = monotonic_seconds() - start;
+    if (log && (elapsed >= next_report || elapsed >= seconds)) {
+      report(log, elapsed, cycles);
+      next_report = elapsed + 60;
+    }
+  } while (elapsed < seconds);
+  if (log) {
+    alarm(0);
+    CHECK(!fclose(log));
+  }
+  printf("RGA: %lu cycles, %llu NV12 and RGB888 frames matched in %.3f s\n",
+         cycles, 64ULL * cycles, elapsed);
   return 0;
 }

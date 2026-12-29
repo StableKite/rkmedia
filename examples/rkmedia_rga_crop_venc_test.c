@@ -47,7 +47,7 @@ static void *GetVencBuffer(void *arg) {
   // init rtsp
   rtsp_demo_handle rtsplive = NULL;
   rtsp_session_handle session;
-  rtsplive = create_rtsp_demo(554);
+  rtsplive = rtsp_new_demo(554);
   session = rtsp_new_session(rtsplive, "/live/main_stream");
   rtsp_set_video(session, RTSP_CODEC_ID_VIDEO_H264, NULL, 0);
   rtsp_sync_video_ts(session, rtsp_get_reltime(), rtsp_get_ntptime());

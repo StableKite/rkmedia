@@ -2,11 +2,13 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#include <assert.h>
-#include <fcntl.h>
+#include <errno.h>
+#include <limits.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -19,17 +21,18 @@
 
 #define INBUF_SIZE 4096
 
-#define SCREEN_WIDTH 720
-#define SCREEN_HEIGHT 1280
-
-static bool quit = false;
+static volatile sig_atomic_t interrupted;
+static atomic_bool quit;
+static RK_U32 display_width = 720;
+static RK_U32 display_height = 1280;
 static void sigterm_handler(int sig) {
-  fprintf(stderr, "signal %d\n", sig);
-  quit = true;
+  (void)sig;
+  interrupted = 1;
 }
 
 static void *GetMediaBuffer(void *arg) {
-  (void)arg;
+  int *result = arg;
+  *result = EXIT_FAILURE;
   MEDIA_BUFFER mb = NULL;
   int ret = 0;
 
@@ -43,6 +46,7 @@ static void *GetMediaBuffer(void *arg) {
 
   mb = RK_MPI_SYS_GetMediaBuffer(RK_ID_VDEC, 0, 5000);
   if (!mb) {
+    quit = true;
     printf("RK_MPI_SYS_GetMediaBuffer get null buffer in 5s...\n");
     return NULL;
   }
@@ -52,6 +56,7 @@ static void *GetMediaBuffer(void *arg) {
   if (ret) {
     printf("Get image info failed! ret = %d\n", ret);
     RK_MPI_MB_ReleaseBuffer(mb);
+    quit = true;
     return NULL;
   }
 
@@ -61,50 +66,61 @@ static void *GetMediaBuffer(void *arg) {
          RK_MPI_MB_GetModeID(mb), RK_MPI_MB_GetChannelID(mb),
          RK_MPI_MB_GetTimestamp(mb), stImageInfo.u32Width,
          stImageInfo.u32Height, stImageInfo.enImgType);
-  RK_MPI_MB_ReleaseBuffer(mb);
 
   VO_CHN_ATTR_S stVoAttr = {0};
-  memset(&stVoAttr, 0, sizeof(stVoAttr));
   stVoAttr.pcDevNode = "/dev/dri/card0";
   stVoAttr.emPlaneType = VO_PLANE_OVERLAY;
   stVoAttr.enImgType = stImageInfo.enImgType;
   stVoAttr.u16Zpos = 1;
-  stVoAttr.u32Width = SCREEN_WIDTH;
-  stVoAttr.u32Height = SCREEN_HEIGHT;
+  stVoAttr.u32Width = display_width;
+  stVoAttr.u32Height = display_height;
   stVoAttr.stImgRect.s32X = 0;
   stVoAttr.stImgRect.s32Y = 0;
   stVoAttr.stImgRect.u32Width = stImageInfo.u32Width;
   stVoAttr.stImgRect.u32Height = stImageInfo.u32Height;
   stVoAttr.stDispRect.s32X = 0;
   stVoAttr.stDispRect.s32Y = 0;
-  stVoAttr.stDispRect.u32Width = stImageInfo.u32Width;
-  stVoAttr.stDispRect.u32Height = stImageInfo.u32Height;
+  stVoAttr.stDispRect.u32Width = display_width;
+  stVoAttr.stDispRect.u32Height = display_height;
   ret = RK_MPI_VO_CreateChn(0, &stVoAttr);
   if (ret) {
+    RK_MPI_MB_ReleaseBuffer(mb);
     printf("Create VO[0] failed! ret=%d\n", ret);
-    quit = false;
+    quit = true;
     return NULL;
   }
 
-  // VDEC->VO
+  // The format probe consumed the first frame. This may be the only frame
+  // in the file, so display it before binding the remaining stream.
+  ret = RK_MPI_SYS_SendMediaBuffer(RK_ID_VO, 0, mb);
+  RK_MPI_MB_ReleaseBuffer(mb);
+  if (ret) {
+    RK_MPI_VO_DestroyChn(0);
+    quit = true;
+    return NULL;
+  }
   ret = RK_MPI_SYS_Bind(&VdecChn, &VoChn);
   if (ret) {
     printf("Bind VDEC[0] to VO[0] failed! ret=%d\n", ret);
-    quit = false;
+    RK_MPI_VO_DestroyChn(0);
+    quit = true;
     return NULL;
   }
 
-  while (!quit) {
-    usleep(500000);
+  while (!quit && !interrupted) {
+    usleep(50000);
   }
 
   ret = RK_MPI_SYS_UnBind(&VdecChn, &VoChn);
   if (ret)
     printf("UnBind VDECp[0] to VO[0] failed! ret=%d\n", ret);
 
+  *result = ret ? EXIT_FAILURE : EXIT_SUCCESS;
   ret = RK_MPI_VO_DestroyChn(VoChn.s32ChnId);
-  if (ret)
+  if (ret) {
+    *result = EXIT_FAILURE;
     printf("Destroy VO[0] failed! ret=%d\n", ret);
+  }
 
   return NULL;
 }
@@ -121,10 +137,15 @@ static void print_usage() {
   printf("\t-t: codec type, Default H264, support H264/H265/JPEG.\n");
 }
 
+static RK_U32 parse_dimension(const char *text) {
+  char *end;
+  errno = 0;
+  long value = strtol(text, &end, 10);
+  return errno || *end || value <= 0 || value > INT_MAX ? 0 : (RK_U32)value;
+}
+
 int main(int argc, char *argv[]) {
   RK_CHAR *pcFileName = NULL;
-  RK_U32 u32DispWidth = 720;
-  RK_U32 u32DispHeight = 1280;
   RK_BOOL bIsHardware = RK_TRUE;
   RK_U32 u32Loop = 0;
   CODEC_TYPE_E enCodecType = RK_CODEC_TYPE_H264;
@@ -133,10 +154,10 @@ int main(int argc, char *argv[]) {
   while ((c = getopt(argc, argv, optstr)) != -1) {
     switch (c) {
     case 'w':
-      u32DispWidth = atoi(optarg);
+      display_width = parse_dimension(optarg);
       break;
     case 'h':
-      u32DispHeight = atoi(optarg);
+      display_height = parse_dimension(optarg);
       break;
     case 'i':
       pcFileName = optarg;
@@ -154,6 +175,9 @@ int main(int argc, char *argv[]) {
         enCodecType = RK_CODEC_TYPE_H265;
       } else if (strcmp(optarg, "JPEG") == 0) {
         enCodecType = RK_CODEC_TYPE_JPEG;
+      } else {
+        print_usage();
+        return EXIT_FAILURE;
       }
       break;
     case '?':
@@ -163,8 +187,12 @@ int main(int argc, char *argv[]) {
     }
   }
 
+  if (!pcFileName || !display_width || !display_height) {
+    print_usage();
+    return EXIT_FAILURE;
+  }
   printf("#FileName: %s\n", pcFileName);
-  printf("#Display wxh: %dx%d\n", u32DispWidth, u32DispHeight);
+  printf("#Display wxh: %ux%u\n", display_width, display_height);
   printf("#Decode Mode: %s\n", bIsHardware ? "Hardware" : "Software");
   printf("#Loop Cnt: %d\n", u32Loop);
 
@@ -172,14 +200,17 @@ int main(int argc, char *argv[]) {
 
   FILE *infile = fopen(pcFileName, "rb");
   if (!infile) {
-    fprintf(stderr, "Could not open %s\n", pcFileName);
-    return 0;
+    perror(pcFileName);
+    return EXIT_FAILURE;
   }
 
-  RK_MPI_SYS_Init();
+  if (RK_MPI_SYS_Init()) {
+    fclose(infile);
+    return EXIT_FAILURE;
+  }
 
   // VDEC
-  VDEC_CHN_ATTR_S stVdecAttr;
+  VDEC_CHN_ATTR_S stVdecAttr = {0};
   stVdecAttr.enCodecType = enCodecType;
   stVdecAttr.enMode = VIDEO_MODE_FRAME;
   if (bIsHardware) {
@@ -194,53 +225,67 @@ int main(int argc, char *argv[]) {
     stVdecAttr.enDecodecMode = VIDEO_DECODEC_SOFTWARE;
   }
 
+  RK_U32 data_size = INBUF_SIZE;
+  if (stVdecAttr.enMode == VIDEO_MODE_FRAME) {
+    if (fseek(infile, 0, SEEK_END) != 0) {
+      fclose(infile);
+      return EXIT_FAILURE;
+    }
+    long length = ftell(infile);
+    if (length <= 0 || (unsigned long)length > UINT32_MAX ||
+        fseek(infile, 0, SEEK_SET) != 0) {
+      fclose(infile);
+      return EXIT_FAILURE;
+    }
+    data_size = (RK_U32)length;
+  }
+
   ret = RK_MPI_VDEC_CreateChn(0, &stVdecAttr);
   if (ret) {
-    printf("Create Vdec[0] failed! ret=%d\n", ret);
-    return -1;
+    fprintf(stderr, "Create VDEC[0] failed! ret=%d\n", ret);
+    fclose(infile);
+    return EXIT_FAILURE;
   }
 
   pthread_t read_thread;
-  pthread_create(&read_thread, NULL, GetMediaBuffer, NULL);
-
-  int data_size;
-  int read_size;
-  if (stVdecAttr.enMode == VIDEO_MODE_STREAM) {
-    data_size = INBUF_SIZE;
-  } else if (stVdecAttr.enMode == VIDEO_MODE_FRAME) {
-    fseek(infile, 0, SEEK_END);
-    data_size = ftell(infile);
-    fseek(infile, 0, SEEK_SET);
+  int display_result = EXIT_FAILURE;
+  if (pthread_create(&read_thread, NULL, GetMediaBuffer, &display_result)) {
+    RK_MPI_VDEC_DestroyChn(0);
+    fclose(infile);
+    return EXIT_FAILURE;
   }
 
-  while (!quit) {
+  while (!quit && !interrupted) {
     MEDIA_BUFFER mb = RK_MPI_MB_CreateBuffer(data_size, RK_FALSE, 0);
-  RETRY:
-    /* read raw data from the input file */
-    read_size = fread(RK_MPI_MB_GetPtr(mb), 1, data_size, infile);
-    if (!read_size || feof(infile)) {
-      if (u32Loop) {
-        fseek(infile, 0, SEEK_SET);
-        goto RETRY;
-      } else {
-        RK_MPI_MB_ReleaseBuffer(mb);
-        break;
-      }
+    if (!mb) {
+      ret = EXIT_FAILURE;
+      break;
     }
-    RK_MPI_MB_SetSize(mb, read_size);
-    printf("#Send packet(%p, %zuBytes) to VDEC[0].\n", RK_MPI_MB_GetPtr(mb),
-           RK_MPI_MB_GetSize(mb));
-    ret = RK_MPI_SYS_SendMediaBuffer(RK_ID_VDEC, 0, mb);
+    size_t read_size = fread(RK_MPI_MB_GetPtr(mb), 1, data_size, infile);
+    // A short final read may set EOF while still returning valid data.
+    if (!read_size || ferror(infile)) {
+      RK_MPI_MB_ReleaseBuffer(mb);
+      if (ferror(infile)) {
+        ret = EXIT_FAILURE;
+      } else if (u32Loop && ftell(infile) > 0) {
+        if (!fseek(infile, 0, SEEK_SET))
+          continue;
+        ret = EXIT_FAILURE;
+      }
+      break;
+    }
+    ret = RK_MPI_MB_SetSize(mb, read_size);
+    if (!ret)
+      ret = RK_MPI_SYS_SendMediaBuffer(RK_ID_VDEC, 0, mb);
     RK_MPI_MB_ReleaseBuffer(mb);
-
+    if (ret)
+      break;
     usleep(30 * 1000);
   }
 
   quit = true;
   pthread_join(read_thread, NULL);
-
-  RK_MPI_VDEC_DestroyChn(0);
+  int destroy_result = RK_MPI_VDEC_DestroyChn(0);
   fclose(infile);
-
-  return 0;
+  return ret || destroy_result || display_result ? EXIT_FAILURE : EXIT_SUCCESS;
 }

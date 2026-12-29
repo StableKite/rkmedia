@@ -273,7 +273,8 @@ int main(int argc, char *argv[]) {
   printf("#Usage: input 'quit' to exit programe!\n"
          "peress any other key to capture one picture to file\n");
   while (!quit) {
-    fgets(cmd, sizeof(cmd), stdin);
+    if (!fgets(cmd, sizeof(cmd), stdin))
+      break;
     printf("#Input cmd:%s\n", cmd);
     if (strstr(cmd, "quit")) {
       printf("#Get 'quit' cmd!\n");

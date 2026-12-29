@@ -264,7 +264,7 @@ private:
   std::vector<std::shared_ptr<void>> related_sptrs;
 };
 
-MediaBuffer::MemType StringToMemType(const char *s);
+_API MediaBuffer::MemType StringToMemType(const char *s);
 
 // Audio sample buffer
 class _API SampleBuffer : public MediaBuffer {

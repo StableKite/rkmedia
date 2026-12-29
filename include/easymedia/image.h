@@ -111,7 +111,7 @@ _API const char *PixFmtToString(PixelFormat fmt);
 #include <vector>
 
 namespace easymedia {
-bool ParseImageInfoFromMap(std::map<std::string, std::string> &params,
+_API bool ParseImageInfoFromMap(std::map<std::string, std::string> &params,
                            ImageInfo &ii, bool input = true);
 _API std::string to_param_string(const ImageInfo &ii, bool input = true);
 

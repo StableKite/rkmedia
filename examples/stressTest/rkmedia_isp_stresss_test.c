@@ -508,7 +508,7 @@ int main(int argc, char *argv[]) {
 
   RK_MPI_SYS_Init();
   // init rtsp
-  g_rtsplive = create_rtsp_demo(554);
+  g_rtsplive = rtsp_new_demo(554);
   g_session = rtsp_new_session(g_rtsplive, "/live/main_stream");
   rtsp_set_video(g_session, RTSP_CODEC_ID_VIDEO_H264, NULL, 0);
   rtsp_sync_video_ts(g_session, rtsp_get_reltime(), rtsp_get_ntptime());

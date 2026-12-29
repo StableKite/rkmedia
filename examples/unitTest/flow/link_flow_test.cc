@@ -4,6 +4,7 @@
 
 #include <assert.h>
 #include <fcntl.h>
+#include <inttypes.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -33,7 +34,7 @@ static void SigTermHandler(int sig) {
 
 void PushVideoHandler(unsigned char *buffer, unsigned int buffer_size,
                       int64_t present_time, int nal_type) {
-  printf("PushVideoHandler buffer %p, buffer_size %d present_time %lld "
+  printf("PushVideoHandler buffer %p, buffer_size %u present_time %" PRId64 " "
          "nal_type %d\n",
          buffer, buffer_size, present_time, nal_type);
 }

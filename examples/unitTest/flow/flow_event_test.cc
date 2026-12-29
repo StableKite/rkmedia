@@ -22,11 +22,9 @@
 #include "stream.h"
 #include "utils.h"
 
-static bool quit = false;
-static void sigterm_handler(int sig) {
-  fprintf(stderr, "signal %d\n", sig);
-  quit = true;
-}
+static std::atomic<bool> quit(false);
+static volatile sig_atomic_t interrupted;
+static void sigterm_handler(int) { interrupted = 1; }
 
 namespace easymedia {
 
@@ -46,47 +44,9 @@ private:
   ImageInfo info;
   int fps;
   int loop_time;
-  bool loop;
+  std::atomic<bool> loop;
   std::thread *read_thread;
 };
-
-MediaBuffer::MemType StringToMemType(const char *s) {
-  if (s) {
-#ifdef LIBION
-    if (!strcmp(s, KEY_MEM_ION) || !strcmp(s, KEY_MEM_HARDWARE))
-      return MediaBuffer::MemType::MEM_HARD_WARE;
-#endif
-#ifdef LIBDRM
-    if (!strcmp(s, KEY_MEM_DRM) || !strcmp(s, KEY_MEM_HARDWARE))
-      return MediaBuffer::MemType::MEM_HARD_WARE;
-#endif
-    RKMEDIA_LOGI(
-        "warning: %s is not supported or not integrated, fallback to common\n",
-        s);
-  }
-  return MediaBuffer::MemType::MEM_COMMON;
-}
-
-bool ParseImageInfoFromMap(std::map<std::string, std::string> &params,
-                           ImageInfo &info, bool input) {
-  std::string value;
-  const char *type = input ? KEY_INPUTDATATYPE : KEY_OUTPUTDATATYPE;
-  CHECK_EMPTY(value, params, type)
-  info.pix_fmt = StringToPixFmt(value.c_str());
-  if (info.pix_fmt == PIX_FMT_NONE) {
-    RKMEDIA_LOGI("unsupport pix fmt %s\n", value.c_str());
-    return false;
-  }
-  CHECK_EMPTY(value, params, KEY_BUFFER_WIDTH)
-  info.width = std::stoi(value);
-  CHECK_EMPTY(value, params, KEY_BUFFER_HEIGHT)
-  info.height = std::stoi(value);
-  CHECK_EMPTY(value, params, KEY_BUFFER_VIR_WIDTH)
-  info.vir_width = std::stoi(value);
-  CHECK_EMPTY(value, params, KEY_BUFFER_VIR_HEIGHT)
-  info.vir_height = std::stoi(value);
-  return true;
-}
 
 TestReadFlow::TestReadFlow(const char *param)
     : mtype(MediaBuffer::MemType::MEM_COMMON), read_size(0), fps(0),
@@ -157,7 +117,7 @@ TestReadFlow::~TestReadFlow() {
 
 void TestReadFlow::ReadThreadRun() {
   source_start_cond_mtx->lock();
-  if (down_flow_num == 0)
+  while (loop && waite_down_flow && down_flow_num == 0 && IsEnable())
     source_start_cond_mtx->wait();
   source_start_cond_mtx->unlock();
   AutoPrintLine apl(__func__);
@@ -170,7 +130,9 @@ void TestReadFlow::ReadThreadRun() {
       alloc_size = info.vir_width * info.vir_height * num / den;
     }
   }
-  while (loop) {
+  int cnt = 0;
+  int msg_param = 0;
+  while (loop && IsEnable()) {
     if (fstream->Eof()) {
       if (loop_time-- > 0) {
         fstream->Seek(0, SEEK_SET);
@@ -185,11 +147,9 @@ void TestReadFlow::ReadThreadRun() {
       continue;
     }
 #if FLOW_EVENT_TEST
-    static int cnt = 0;
     cnt++;
     if ((cnt % 15) == 1) {
       int msg_id = 2;
-      static int msg_param = 0;
       msg_param++;
       EventParamPtr param = std::make_shared<EventParam>(msg_id, msg_param);
       char *params = (char *)malloc(24);
@@ -217,7 +177,9 @@ void TestReadFlow::ReadThreadRun() {
       buffer->SetValidSize(size);
     }
     if (is_image) {
-      if (!fstream->ReadImage(buffer->GetPtr(), info) && !fstream->Eof()) {
+      if (!fstream->ReadImage(buffer->GetPtr(), info)) {
+        if (fstream->Eof())
+          continue;
         SetDisable();
         break;
       }
@@ -466,7 +428,7 @@ int main(int argc, char **argv) {
   PARAM_STRING_APPEND(flow_param, KEY_INPUTDATATYPE,
                       IMAGE_NV12); // IMAGE_NV12 IMAGE_YUYV422
   PARAM_STRING_APPEND(flow_param, KEY_OUTPUTDATATYPE, VIDEO_H264);
-  MediaConfig enc_config;
+  MediaConfig enc_config = {};
   VideoConfig &vid_cfg = enc_config.vid_cfg;
   ImageConfig &img_cfg = vid_cfg.image_cfg;
   img_cfg.image_info = info;
@@ -515,14 +477,14 @@ int main(int argc, char **argv) {
     exit(EXIT_FAILURE);
   }
 
-  enc_flow_->AddDownFlow(output_flow_, 0, 0);
-  input_flow_->AddDownFlow(enc_flow_, 0, 0);
-
   input_flow_->RegisterEventHandler(input_flow_, InputFlowEventProc);
   enc_flow_->RegisterEventHandler(enc_flow_, EncFlowEventProc);
   output_flow_->RegisterEventHandler(output_flow_, OutPutFlowEventProc);
 
-  while (!quit)
+  enc_flow_->AddDownFlow(output_flow_, 0, 0);
+  input_flow_->AddDownFlow(enc_flow_, 0, 0);
+
+  while (!quit && !interrupted)
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
 
   output_flow_->UnRegisterEventHandler();

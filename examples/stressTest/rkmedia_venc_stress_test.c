@@ -23,13 +23,7 @@ static void sigterm_handler(int sig) {
 }
 static int g_frame_cnt;
 
-static inline void PrintRss(const char *tag, int seq) {
-  pid_t id = getpid();
-  char cmd[64] = {0};
-  printf("==========[%s]:%d\n", tag, seq);
-  sprintf(cmd, "cat /proc/%d/status | grep RSS", id);
-  system(cmd);
-}
+#include "rss.h"
 
 #define MAIN_STREAM_VENC_CHN 0
 #define SUB0_STREAM_VENC_CHN 1

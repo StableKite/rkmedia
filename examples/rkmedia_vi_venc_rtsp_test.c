@@ -176,7 +176,7 @@ int main(int argc, char *argv[]) {
   }
 
   // init rtsp
-  g_rtsplive = create_rtsp_demo(554);
+  g_rtsplive = rtsp_new_demo(554);
   g_rtsp_session = rtsp_new_session(g_rtsplive, "/live/main_stream");
   if (enCodecType == RK_CODEC_TYPE_H264) {
     rtsp_set_video(g_rtsp_session, RTSP_CODEC_ID_VIDEO_H264, NULL, 0);

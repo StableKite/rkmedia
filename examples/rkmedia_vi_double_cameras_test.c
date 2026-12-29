@@ -14,8 +14,6 @@
 
 #include "common/sample_common.h"
 #include "rkmedia_api.h"
-#include <rga/RgaApi.h>
-#include <rga/rga.h>
 
 static int video_width = 1920;
 static int video_height = 1080;
