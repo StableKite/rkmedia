@@ -49,21 +49,13 @@ private:
   AI_LAYOUT_E layout;
 
 #ifdef AUDIO_ALGORITHM_ENABLE
-  // for audio process, like aec/anr
-  bool bVqeEnable;
-  VQE_CONFIG_S stVqeConfig;
-  AUDIO_VQE_S *pstVqeHandle;
+  AudioVqe vqe{true};
 #endif
 };
 
 AlsaCaptureStream::AlsaCaptureStream(const char *param)
     : alsa_handle(NULL), frame_size(0), buffer_time(-1),
-      layout(AI_LAYOUT_NORMAL)
-#ifdef AUDIO_ALGORITHM_ENABLE
-      ,
-      bVqeEnable(false), pstVqeHandle(NULL)
-#endif
-{
+      layout(AI_LAYOUT_NORMAL) {
   std::map<std::string, std::string> params;
   if (!ParseAlsaParams(param, params, device, output_sample_info, layout))
     return;
@@ -77,28 +69,11 @@ AlsaCaptureStream::AlsaCaptureStream(const char *param)
   if (!frame_size || frame_size > INT_MAX ||
       static_cast<size_t>(alsa_sample_info.nb_samples) > INT_MAX / frame_size)
     return;
-  SetReadable(true);
-
 #ifdef AUDIO_ALGORITHM_ENABLE
-  memset(&stVqeConfig, 0, sizeof(stVqeConfig));
-  stVqeConfig.u32VQEMode = VQE_MODE_BUTT;
-
-  ParseVQEParams(param, params, &bVqeEnable, &stVqeConfig);
-  RKMEDIA_LOGD("VqeEnable is %d\n", bVqeEnable);
-  RKMEDIA_LOGD("VqeConfig.u32VQEMode is %d\n", stVqeConfig.u32VQEMode);
-  RKMEDIA_LOGD("OpenMask is %d\n", stVqeConfig.stAiTalkConfig.u32OpenMask);
-  RKMEDIA_LOGD("WorkSampleRate is %d\n",
-               stVqeConfig.stAiTalkConfig.s32WorkSampleRate);
-  RKMEDIA_LOGD("FrameSample is %d\n",
-               stVqeConfig.stAiTalkConfig.s32FrameSample);
-  RKMEDIA_LOGD("ParamFilePath is %s\n",
-               stVqeConfig.stAiTalkConfig.aParamFilePath);
-  if (bVqeEnable)
-    pstVqeHandle = RK_AUDIO_VQE_Init(alsa_sample_info, layout, &stVqeConfig);
+  if (!vqe.Configure(alsa_sample_info, layout, params))
+    return;
 #endif
-
-  RKMEDIA_LOGI("%s: Layout %d, output chan %d, alsa chan %d\n", __func__,
-               layout, output_sample_info.channels, alsa_sample_info.channels);
+  SetReadable(true);
 }
 
 AlsaCaptureStream::~AlsaCaptureStream() {
@@ -128,22 +103,13 @@ std::shared_ptr<MediaBuffer> AlsaCaptureStream::Read() {
     buffer_time = now.tv_sec * 1000000LL + now.tv_nsec / 1000;
   }
 
-  size_t frames;
-  do {
-    frames = Read(bytes, frame_size, alsa_sample_info.nb_samples);
-    if (!frames)
-      return nullptr;
 #ifdef AUDIO_ALGORITHM_ENABLE
-    if (pstVqeHandle && !bVqeEnable) {
-      RK_AUDIO_VQE_Deinit(pstVqeHandle);
-      pstVqeHandle = nullptr;
-    }
-    if (pstVqeHandle &&
-        RK_AUDIO_VQE_Handle(pstVqeHandle, bytes, frames * frame_size) < 0)
-      continue;
+  const auto frames = vqe.Read(*this, bytes, alsa_sample_info.nb_samples);
+#else
+  const auto frames = Read(bytes, frame_size, alsa_sample_info.nb_samples);
 #endif
-    break;
-  } while (true);
+  if (!frames)
+    return nullptr;
 
   if (layout != AI_LAYOUT_NORMAL && output_sample_info.channels == 1) {
     const auto width = frame_size / 2;
@@ -249,33 +215,9 @@ int AlsaCaptureStream::IoCtrl(unsigned long int request, ...) {
     break;
 #ifdef AUDIO_ALGORITHM_ENABLE
   case S_VQE_ENABLE:
-    bVqeEnable = *((int *)arg);
-    if (bVqeEnable) {
-      if (pstVqeHandle) {
-        RKMEDIA_LOGI("already enabled\n");
-        return -1;
-      }
-      if (stVqeConfig.u32VQEMode == VQE_MODE_BUTT ||
-          stVqeConfig.u32VQEMode == VQE_MODE_AO) {
-        RKMEDIA_LOGI("wrong u32VQEMode\n");
-        return -1;
-      }
-      pstVqeHandle = RK_AUDIO_VQE_Init(alsa_sample_info, layout, &stVqeConfig);
-      if (!pstVqeHandle)
-        return -1;
-    }
-    break;
   case S_VQE_ATTR:
-    if (bVqeEnable) {
-      RKMEDIA_LOGI(
-          "bVqeEnable already enable, please disable it before set attr");
-      return -1;
-    }
-    stVqeConfig = *((VQE_CONFIG_S *)arg);
-    break;
   case G_VQE_ATTR:
-    *((VQE_CONFIG_S *)arg) = stVqeConfig;
-    break;
+    return vqe.Control(request, arg);
 #endif
   default:
     ret = -1;

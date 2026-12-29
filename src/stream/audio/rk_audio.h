@@ -5,20 +5,38 @@
 #ifndef EASYMEDIA_RK_AUDIO_H_
 #define EASYMEDIA_RK_AUDIO_H_
 
-#include <cstddef>
-
+#ifdef AUDIO_ALGORITHM_ENABLE
 #include "alsa/alsa_utils.h"
-#include "filter.h"
-#include "sound.h"
+#include "stream.h"
 
-typedef struct rkAUDIO_VQE_S AUDIO_VQE_S;
+#include <memory>
+#include <mutex>
 
-bool RK_AUDIO_VQE_Support();
-AUDIO_VQE_S *RK_AUDIO_VQE_Init(const SampleInfo &sample_info,
-                               AI_LAYOUT_E layout, VQE_CONFIG_S *config);
-void RK_AUDIO_VQE_Deinit(AUDIO_VQE_S *handle);
-int RK_AUDIO_VQE_Handle(AUDIO_VQE_S *handle, void *buffer, int bytes);
-// void rk_audio_vqe_bind(AUDIO_VQE_S *tx, AUDIO_VQE_S *rx); //for
-// aec tx rx
+namespace easymedia {
 
-#endif // EASYMEDIA_RK_AUDIO_H_
+class AudioVqe {
+public:
+  explicit AudioVqe(bool capture) : capture_(capture) {
+    config_.u32VQEMode = VQE_MODE_BUTT;
+  }
+  bool Configure(const SampleInfo &info, AI_LAYOUT_E layout,
+                 const std::map<std::string, std::string> &params);
+  int Control(unsigned long request, void *arg);
+  size_t Read(Stream &stream, void *buffer, size_t frames);
+  bool Write(Stream &stream, const void *buffer, size_t frames);
+
+private:
+  struct Session;
+  std::shared_ptr<Session> Current();
+  bool Accepts(VQE_MODE_E mode) const;
+  const bool capture_;
+  SampleInfo info_ = {};
+  AI_LAYOUT_E layout_ = AI_LAYOUT_NORMAL;
+  VQE_CONFIG_S config_ = {};
+  std::mutex mutex_;
+  std::shared_ptr<Session> session_;
+};
+
+} // namespace easymedia
+#endif
+#endif

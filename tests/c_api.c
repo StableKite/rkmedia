@@ -71,6 +71,38 @@ static void test_audio_attributes(void) {
   play.u32OpenMask = 3;
   CHECK(RK_MPI_AI_GetTalkVqeAttr(0, &talk) != 0 && talk.u32OpenMask == 7);
   CHECK(RK_MPI_AO_GetVqeAttr(0, &play) != 0 && play.u32OpenMask == 3);
+#else
+  AI_TALKVQE_CONFIG_S talk = {0};
+  AI_RECORDVQE_CONFIG_S record = {0};
+  AO_VQE_CONFIG_S play = {0};
+  CHECK(RK_MPI_AI_EnableVqe(0) != 0 && RK_MPI_AO_EnableVqe(0) != 0);
+  talk.s32FrameSample = 320;
+  talk.s32WorkSampleRate = 16000;
+  strcpy(talk.aParamFilePath, "capture.bin");
+  CHECK(!RK_MPI_AI_SetTalkVqeAttr(0, &talk));
+  memset(&talk, 0, sizeof(talk));
+  CHECK(!RK_MPI_AI_GetTalkVqeAttr(0, &talk) && talk.s32FrameSample == 320 &&
+        !strcmp(talk.aParamFilePath, "capture.bin"));
+  CHECK(RK_MPI_AI_GetRecordVqeAttr(0, &record) != 0);
+  record.stAnrConfig.fNoiseFactor = 0.98f;
+  record.s32FrameSample = 321;
+  CHECK(!RK_MPI_AI_SetRecordVqeAttr(0, &record));
+  CHECK(RK_MPI_AI_EnableVqe(0) != 0);
+  record.s32FrameSample = 160;
+  CHECK(!RK_MPI_AI_SetRecordVqeAttr(0, &record));
+  memset(&record, 0, sizeof(record));
+  CHECK(!RK_MPI_AI_GetRecordVqeAttr(0, &record) &&
+        record.stAnrConfig.fNoiseFactor == 0.98f &&
+        record.s32FrameSample == 160);
+  CHECK(RK_MPI_AI_GetTalkVqeAttr(0, &talk) != 0);
+  play.s32FrameSample = 256;
+  play.s32WorkSampleRate = 16000;
+  strcpy(play.aParamFilePath, "playback.bin");
+  CHECK(!RK_MPI_AO_SetVqeAttr(0, &play));
+  memset(&play, 0, sizeof(play));
+  CHECK(!RK_MPI_AO_GetVqeAttr(0, &play) && play.s32FrameSample == 256 &&
+        !strcmp(play.aParamFilePath, "playback.bin"));
+  CHECK(!RK_MPI_AI_DisableVqe(0) && !RK_MPI_AO_DisableVqe(0));
 #endif
   CHECK(!RK_MPI_AI_StartStream(0));
   MEDIA_BUFFER frame = RK_MPI_SYS_GetMediaBuffer(RK_ID_AI, 0, 1000);

@@ -27,6 +27,24 @@ checks run in both static and shared builds. Playback via
 on invalid or incomplete writes. A failed mixer query preserves its output
 argument. Raw stream I/O reports only whole elements transferred.
 
+To check the VQE adapter on a host, enable ALSA and pass
+`-DRKMEDIA_RKAP_TEST_INCLUDE_DIR=/path/to/rkap/headers`. The directory must
+contain RKAP_3A.h, RKAP_ANR.h and RKAP_Common.h. The separate `vqe_adapter`
+executable compiles the adapter against test doubles. It exercises frame
+boundaries, mono data, microphone/reference order, error returns, concurrent
+enable/disable and teardown. With `FILTER=ON` it covers the AEC and ANR
+filter factories too. The test doubles are local to the test executable.
+The `anr` hardware test requires `RKMEDIA_HARDWARE_TESTS=ON`, `ANR=ON`,
+`FILTER=ON` and the real Rockchip libraries.
+
+With `AUDIO_ALGORITHM=ON`, capture and playback use the configured RKAP
+frame size. Zero selects 20 ms. Invalid frame lengths or a work rate that
+differs from PCM are rejected on enable. Playback can buffer an incomplete
+frame until the next write. Disabling VQE or closing a stream discards
+that remainder. VQE operates on interleaved S16 PCM. The AEC filter also
+supports planar S16 input and produces mono S16 buffers. Its factory keeps
+accepting legacy requests with no output type key.
+
 The flow tests cover all three full-queue policies, multiple producers,
 clearing a queue during a blocked send, release callbacks that query the
 queue, repeated connections and shutdown of a 60-second timer. CTest limits

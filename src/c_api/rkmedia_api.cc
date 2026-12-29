@@ -5268,7 +5268,7 @@ RK_S32 RK_MPI_AI_EnableVqe(AI_CHN AiChn) {
   if (g_ai_chns[AiChn].status <= CHN_STATUS_READY) {
     return -RK_ERR_AI_NOTOPEN;
   }
-  RK_BOOL bEnable = RK_TRUE;
+  int bEnable = RK_TRUE;
   return g_ai_chns[AiChn].rkmedia_flow->Control(easymedia::S_VQE_ENABLE, &bEnable);
 }
 
@@ -5279,7 +5279,7 @@ RK_S32 RK_MPI_AI_DisableVqe(AI_CHN AiChn) {
   if (g_ai_chns[AiChn].status <= CHN_STATUS_READY) {
     return -RK_ERR_AI_NOTOPEN;
   }
-  RK_BOOL bEnable = RK_FALSE;
+  int bEnable = RK_FALSE;
   return g_ai_chns[AiChn].rkmedia_flow->Control(easymedia::S_VQE_ENABLE, &bEnable);
 }
 
@@ -5517,7 +5517,7 @@ RK_S32 RK_MPI_AO_EnableVqe(AO_CHN AoChn) {
   if (g_ao_chns[AoChn].status <= CHN_STATUS_READY) {
     return -RK_ERR_AO_NOTOPEN;
   }
-  RK_BOOL bEnable = RK_TRUE;
+  int bEnable = RK_TRUE;
   return g_ao_chns[AoChn].rkmedia_flow->Control(easymedia::S_VQE_ENABLE, &bEnable);
 }
 
@@ -5528,7 +5528,7 @@ RK_S32 RK_MPI_AO_DisableVqe(AO_CHN AoChn) {
   if (g_ao_chns[AoChn].status <= CHN_STATUS_READY) {
     return -RK_ERR_AO_NOTOPEN;
   }
-  RK_BOOL bEnable = RK_FALSE;
+  int bEnable = RK_FALSE;
   return g_ao_chns[AoChn].rkmedia_flow->Control(easymedia::S_VQE_ENABLE, &bEnable);
 }
 

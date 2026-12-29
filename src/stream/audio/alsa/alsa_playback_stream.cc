@@ -49,9 +49,7 @@ private:
   AI_LAYOUT_E layout = AI_LAYOUT_NORMAL;
 
 #ifdef AUDIO_ALGORITHM_ENABLE
-  bool bVqeEnable;
-  VQE_CONFIG_S stVqeConfig;
-  AUDIO_VQE_S *pstVqeHandle;
+  AudioVqe vqe{false};
 #endif
 };
 
@@ -61,22 +59,16 @@ const int AlsaPlayBackStream::kPresetSampleRate =
     48000; // the same to asound.conf
 const int AlsaPlayBackStream::kPresetMinBufferSize = 8192;
 AlsaPlayBackStream::AlsaPlayBackStream(const char *param)
-    : alsa_handle(NULL), frame_size(0)
-#ifdef AUDIO_ALGORITHM_ENABLE
-      ,
-      bVqeEnable(false), pstVqeHandle(NULL)
-#endif
-{
+    : alsa_handle(NULL), frame_size(0) {
   std::map<std::string, std::string> params;
   if (!ParseAlsaParams(param, params, device, sample_info, layout))
     return;
   frame_size = GetSampleSize(sample_info);
-  SetWriteable(true);
-
 #ifdef AUDIO_ALGORITHM_ENABLE
-  memset(&stVqeConfig, 0, sizeof(stVqeConfig));
-  stVqeConfig.u32VQEMode = VQE_MODE_BUTT;
+  if (!vqe.Configure(sample_info, layout, params))
+    return;
 #endif
+  SetWriteable(true);
 }
 
 AlsaPlayBackStream::~AlsaPlayBackStream() {
@@ -95,16 +87,10 @@ bool AlsaPlayBackStream::Write(std::shared_ptr<MediaBuffer> mb) {
     return false;
   const auto bytes = mb->GetValidSize();
 #ifdef AUDIO_ALGORITHM_ENABLE
-  if (pstVqeHandle && !bVqeEnable) {
-    RK_AUDIO_VQE_Deinit(pstVqeHandle);
-    pstVqeHandle = nullptr;
-  }
-  if (pstVqeHandle &&
-      (bytes > INT_MAX ||
-       RK_AUDIO_VQE_Handle(pstVqeHandle, mb->GetPtr(), bytes) < 0))
-    return false;
-#endif
+  return vqe.Write(*this, mb->GetPtr(), bytes / frame_size);
+#else
   return Write(mb->GetPtr(), 1, bytes) == bytes;
+#endif
 }
 
 static int ApplyHardwareParams(snd_pcm_t *pcm, snd_pcm_hw_params_t *params,
@@ -232,32 +218,9 @@ int AlsaPlayBackStream::IoCtrl(unsigned long int request, ...) {
     break;
 #ifdef AUDIO_ALGORITHM_ENABLE
   case S_VQE_ENABLE:
-    bVqeEnable = *((int *)arg);
-    if (bVqeEnable) {
-      if (pstVqeHandle) {
-        RKMEDIA_LOGI("already enabled\n");
-        return -1;
-      }
-      if (stVqeConfig.u32VQEMode != VQE_MODE_AO) {
-        RKMEDIA_LOGI("wrong u32VQEMode\n");
-        return -1;
-      }
-      pstVqeHandle = RK_AUDIO_VQE_Init(sample_info, layout, &stVqeConfig);
-      if (!pstVqeHandle)
-        return -1;
-    }
-    break;
   case S_VQE_ATTR:
-    if (bVqeEnable) {
-      RKMEDIA_LOGI(
-          "bVqeEnable already enable, please disable it before set attr");
-      return -1;
-    }
-    stVqeConfig = *((VQE_CONFIG_S *)arg);
-    break;
   case G_VQE_ATTR:
-    *((VQE_CONFIG_S *)arg) = stVqeConfig;
-    break;
+    return vqe.Control(request, arg);
 #endif
   default:
     ret = -1;
