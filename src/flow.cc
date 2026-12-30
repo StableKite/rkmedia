@@ -13,6 +13,7 @@
 
 #include "buffer.h"
 #include "key_string.h"
+#include "parse_number.h"
 #include "utils.h"
 
 namespace easymedia {
@@ -103,7 +104,7 @@ bool FlowCoroutine::Start() {
     break;
   case Model::SYNC:
     fetch_input_func = &FlowCoroutine::SyncFetchInput;
-    send_down_func = &FlowCoroutine::SendBufferDown;
+    send_down_func = &FlowCoroutine::SendBufferDownFromDeque;
     break;
   default:
     RKMEDIA_LOGI("invalid model %d\n", (int)model);
@@ -299,8 +300,13 @@ void FlowCoroutine::SendBufferDownFromDeque(
     SendNullBufferDown(fm, in, flows);
     return;
   }
-  if (fm.cached_buffers.empty())
+  if (fm.cached_buffers.empty()) {
+    // Keep the historical empty synchronous notification for filters that
+    // consume an input without setting an output.
+    if (model == Model::SYNC)
+      SendBufferDown(fm, in, flows, true);
     return;
+  }
   for (auto &buffer : fm.cached_buffers) {
     OutputHoldRelated(fm, buffer, in);
     for (auto &f : flows) {
@@ -598,7 +604,8 @@ Flow::FlowMap::FlowMap(FlowMap &&fm) : FlowMap() {
 void Flow::FlowMap::Init(Model m, HoldInputMode hold_in) {
   assert(!valid);
   valid = true;
-  if (m == Model::ASYNCCOMMON)
+  // Synchronous codecs can also emit multiple frames for a single input.
+  if (m == Model::ASYNCCOMMON || m == Model::SYNC)
     set_output_behavior = &FlowMap::SetOutputToQueueBehavior;
   else
     set_output_behavior = &FlowMap::SetOutputBehavior;
@@ -1069,24 +1076,45 @@ InputMode GetInputModelByString(const std::string &in_model) {
   return InputMode::NONE;
 }
 
+static bool ParseInterval(const std::string &rate, float &interval) {
+  const auto slash = rate.find('/');
+  double fps;
+  if (slash == std::string::npos) {
+    char *end;
+    errno = 0;
+    fps = std::strtod(rate.c_str(), &end);
+    if (errno || !ParsedEntireValue(rate, end) || !std::isfinite(fps) || fps <= 0)
+      return false;
+  } else {
+    int num, den;
+    if (!ParseInt(rate.substr(0, slash), num) || num <= 0 ||
+        !ParseInt(rate.substr(slash + 1), den) || den <= 0)
+      return false;
+    fps = static_cast<double>(num) / den;
+  }
+  if (fps < 1000.0 / INT_MAX || fps > 1e9)
+    return false;
+  const auto ms = static_cast<float>(1000.0 / fps);
+  if (static_cast<double>(ms) > INT_MAX)
+    return false;
+  interval = ms;
+  return true;
+}
+
 void ParseParamToSlotMap(std::map<std::string, std::string> &params,
                          SlotMap &sm, int &input_maxcachenum) {
-  float fps = 0.0f;
-  std::string &fps_str = params[KEY_FPS];
-  if (!fps_str.empty()) {
-    fps = std::stof(fps_str);
-    if (fps > 0.0f)
-      sm.interval = 1000.0f / fps;
-  }
+  const auto &rate = params[KEY_FPS];
+  if (!rate.empty() && !ParseInterval(rate, sm.interval))
+    RKMEDIA_LOGW("Ignoring invalid flow frame rate\n");
   sm.thread_model = GetModelByString(params[KEK_THREAD_SYNC_MODEL]);
   sm.mode_when_full = GetInputModelByString(params[KEK_INPUT_MODEL]);
   std::string &cache_num_str = params[KEY_INPUT_CACHE_NUM];
   int cache_num = -1;
   if (!cache_num_str.empty()) {
-    cache_num = std::stoi(cache_num_str);
-    if (cache_num <= 0)
-      RKMEDIA_LOGW("input cache num = %d\n", cache_num);
-    input_maxcachenum = cache_num;
+    if (ParseInt(cache_num_str, cache_num) && cache_num >= 0)
+      input_maxcachenum = cache_num;
+    else
+      RKMEDIA_LOGW("Ignoring invalid input cache size\n");
   }
 }
 

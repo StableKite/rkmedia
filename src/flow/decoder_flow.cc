@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#include <assert.h>
+#include "../parse_number.h"
 
 #include "buffer.h"
 #include "decoder.h"
@@ -27,24 +27,40 @@ public:
 private:
   std::shared_ptr<Decoder> decoder;
   bool support_async;
-  Model thread_model;
-  std::vector<std::shared_ptr<MediaBuffer>> out_buffers;
   bool is_single_frame_out;
 
   friend bool do_decode(Flow *f, MediaBufferVector &input_vector);
 };
 
 VideoDecoderFlow::VideoDecoderFlow(const char *param)
-    : support_async(true), thread_model(Model::NONE) {
+    : support_async(true), is_single_frame_out(false) {
   std::list<std::string> separate_list;
   std::map<std::string, std::string> params;
-  if (!ParseWrapFlowParams(param, params, separate_list)) {
+  if (!param || !ParseWrapFlowParams(param, params, separate_list) ||
+      separate_list.empty()) {
     SetError(-EINVAL);
     return;
   }
   std::string &name = params[KEY_NAME];
   const char *decoder_name = name.c_str();
   const std::string &decode_param = separate_list.back();
+  std::map<std::string, std::string> codec_params;
+  if (!parse_media_param_map(decode_param.c_str(), codec_params)) {
+    SetError(-EINVAL);
+    return;
+  }
+  const auto &split = codec_params[KEY_MPP_SPLIT_MODE];
+  const auto &timeout = codec_params[KEY_OUTPUT_TIMEOUT];
+  int auto_split = 1, tout = 0;
+  if ((!split.empty() && (!ParseInt(split, auto_split) ||
+                         (auto_split != 0 && auto_split != 1))) ||
+      (!timeout.empty() && !ParseInt(timeout, tout))) {
+    SetError(-EINVAL);
+    return;
+  }
+  // Only a blocking MPP decoder must stop after the first output. FFmpeg
+  // can return several buffered images, especially when draining at EOF.
+  is_single_frame_out = name == "rkmpp" && !auto_split && tout < 0;
   decoder = REFLECTOR(Decoder)::Create<VideoDecoder>(decoder_name,
                                                      decode_param.c_str());
   if (!decoder) {
@@ -57,7 +73,6 @@ VideoDecoderFlow::VideoDecoderFlow(const char *param)
   ParseParamToSlotMap(params, sm, input_maxcachenum);
   if (sm.thread_model == Model::NONE)
     sm.thread_model = Model::ASYNCCOMMON;
-  thread_model = sm.thread_model;
   if (sm.mode_when_full == InputMode::NONE)
     sm.mode_when_full = InputMode::BLOCKING;
   sm.input_slots.push_back(0);
@@ -70,28 +85,6 @@ VideoDecoderFlow::VideoDecoderFlow(const char *param)
     return;
   }
 
-  std::string split_mode;
-  std::string stimeout;
-  std::list<std::pair<const std::string, std::string &>> req_list;
-  req_list.push_back(std::pair<const std::string, std::string &>(
-      KEY_MPP_SPLIT_MODE, split_mode));
-  req_list.push_back(std::pair<const std::string, std::string &>(
-      KEY_OUTPUT_TIMEOUT, stimeout));
-  parse_media_param_match(param, params, req_list);
-
-  int auto_split = 0;
-  int tout = 0;
-  if (!split_mode.empty())
-    auto_split = std::stoi(split_mode);
-  if (!stimeout.empty())
-    tout = std::stoi(stimeout);
-
-  is_single_frame_out = false;
-  if (!auto_split && (tout < 0)) {
-    RKMEDIA_LOGI("MPP Decoder: Enable single frame output mode!\n");
-    is_single_frame_out = true;
-  }
-
   if (decoder->SendInput(nullptr) < 0 && errno == ENOSYS)
     support_async = false;
   SetFlowTag("VideoDecoderFlow");
@@ -99,31 +92,34 @@ VideoDecoderFlow::VideoDecoderFlow(const char *param)
 
 bool do_decode(Flow *f, MediaBufferVector &input_vector) {
   VideoDecoderFlow *flow = static_cast<VideoDecoderFlow *>(f);
-  auto decoder = flow->decoder;
+  auto &decoder = flow->decoder;
+  if (input_vector.empty())
+    return false;
   auto &in = input_vector[0];
   if (!in)
     return false;
   bool ret = true;
   std::shared_ptr<MediaBuffer> output;
   if (flow->support_async) {
-    int send_ret = 0;
-    do {
-      send_ret = decoder->SendInput(in);
-      if (send_ret != -EAGAIN)
-        break;
-      msleep(5);
-    } while (true);
-    if (send_ret)
-      return false;
-    do {
-      output = decoder->FetchOutput();
-      if (!output)
-        break;
-
-      ret = flow->SetOutput(output, 0);
-      if (flow->is_single_frame_out)
-        break;
-    } while (true);
+    while (flow->IsEnable()) {
+      int status = decoder->SendInput(in);
+      if (status && status != -EAGAIN)
+        return false;
+      // FFmpeg cannot accept more packets until pending frames are read.
+      bool produced = false;
+      while (flow->IsEnable() && (output = decoder->FetchOutput())) {
+        if (!flow->SetOutput(output, 0))
+          return false;
+        produced = true;
+        if (flow->is_single_frame_out)
+          break;
+      }
+      if (!status)
+        return true;
+      if (!produced)
+        msleep(5);
+    }
+    return false;
   } else {
     output = std::make_shared<ImageBuffer>();
     if (decoder->Process(in, output))

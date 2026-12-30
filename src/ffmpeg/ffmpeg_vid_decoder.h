@@ -5,6 +5,7 @@
 #define __FFMPEG_VID_DECODER_
 #include "decoder.h"
 #include "ffmpeg_utils.h"
+#include <vector>
 namespace easymedia {
 class FFMpegDecoder : public VideoDecoder {
 public:
@@ -26,6 +27,12 @@ private:
   const AVCodec *codec;
   AVCodecContext *ffmpeg_context;
   AVCodecParserContext *parser;
+  std::vector<uint8_t> padded;
+  std::shared_ptr<MediaBuffer> pending;
+  size_t offset = 0;
+  bool started = false;
+  bool draining = false;
+  bool retry = false;
 };
 } // namespace easymedia
 #endif // #ifndef __FFMPEG_VID_DECODER_

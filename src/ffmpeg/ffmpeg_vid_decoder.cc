@@ -1,5 +1,7 @@
 #include "ffmpeg_vid_decoder.h"
+#include "../parse_number.h"
 #include "buffer.h"
+#include <cstring>
 namespace easymedia {
 FFMpegDecoder::FFMpegDecoder(const char *param)
     : need_split(0), codec_id(AV_CODEC_ID_NONE), pkt(nullptr), codec(nullptr),
@@ -17,17 +19,15 @@ FFMpegDecoder::FFMpegDecoder(const char *param)
   req_list.push_back(std::pair<const std::string, std::string &>(
       KEY_MPP_SPLIT_MODE, split_mode));
 
-  int ret = parse_media_param_match(param, params, req_list);
-  if (ret == 0 || input_data_type.empty()) {
+  if (!param || !parse_media_param_match(param, params, req_list) ||
+      input_data_type.empty()) {
     RKMEDIA_LOGI("missing %s\n", KEY_INPUTDATATYPE);
     return;
   }
-  if (!split_mode.empty())
-    need_split = std::stoi(split_mode);
-  if (!input_data_type.empty()) {
-    codec_id = CodecTypeToAVCodecID(StringToCodecType(input_data_type.c_str()));
-  }
-  RKMEDIA_LOGI("codec_id = %d.\n", codec_id);
+  if (!split_mode.empty() &&
+      (!ParseInt(split_mode, need_split) || (need_split != 0 && need_split != 1)))
+    return;
+  codec_id = CodecTypeToAVCodecID(StringToCodecType(input_data_type.c_str()));
 }
 
 bool FFMpegDecoder::Init() {
@@ -36,7 +36,7 @@ bool FFMpegDecoder::Init() {
     return false;
   }
   codec = avcodec_find_decoder(codec_id);
-  if (!codec) {
+  if (!codec || codec->type != AVMEDIA_TYPE_VIDEO) {
     RKMEDIA_LOGI("Codec not found,\n");
     return false;
   }
@@ -55,11 +55,7 @@ bool FFMpegDecoder::Init() {
     return false;
   }
 
-  /* For some codecs, such as msmpeg4 and mpeg4, width and height
-    MUST be initialized there because this information is not
-  available in the bitstream. */
-
-  /* open it */
+  ffmpeg_context->pkt_timebase = AVRational{1, 1000000};
   if (avcodec_open2(ffmpeg_context, codec, NULL) < 0) {
     RKMEDIA_LOGI("Could not open codec\n");
     return false;
@@ -70,57 +66,89 @@ bool FFMpegDecoder::Init() {
 int FFMpegDecoder::Process(const std::shared_ptr<MediaBuffer> &input _UNUSED,
                            std::shared_ptr<MediaBuffer> &output _UNUSED,
                            std::shared_ptr<MediaBuffer> extra_output _UNUSED) {
-  return 0;
+  errno = ENOSYS;
+  return -ENOSYS;
 }
 
 int FFMpegDecoder::SendInput(const std::shared_ptr<MediaBuffer> &input) {
-  if (!input || !input->IsValid())
-    return avcodec_send_packet(ffmpeg_context, nullptr);
-  if (!input->GetPtr() || input->GetValidSize() > INT_MAX)
-    return -EINVAL;
-  int ret = 0;
-  int data_size = 0;
-  int one_frame_flag = 0;
-  uint8_t *data = (uint8_t *)input->GetPtr();
-  data_size = input->GetValidSize();
-  if (need_split) {
-    while (data_size > 0) {
-      ret =
-          av_parser_parse2(parser, ffmpeg_context, &pkt->data, &pkt->size, data,
-                           data_size, AV_NOPTS_VALUE, AV_NOPTS_VALUE, 0);
-      if (ret < 0 || (!ret && !pkt->size)) {
-        fprintf(stderr, "Error while parsing\n");
-        return -1;
-      }
-      data += ret;
-      data_size -= ret;
-      input->SetValidSize(data_size);
-      input->SetPtr(data);
-      if (pkt->size) {
-        ret = avcodec_send_packet(ffmpeg_context, pkt);
-        if (ret < 0) {
-          RKMEDIA_LOGI("%d: Error sending a packet for decoding\n", __LINE__);
-          return ret;
-        }
-        if (ret == 0)
-          one_frame_flag = 1;
-      }
-    }
-  } else {
-    pkt->data = data;
-    pkt->size = data_size;
-    pkt->pts = input->GetUSTimeStamp();
-    ret = avcodec_send_packet(ffmpeg_context, pkt);
-    if (ret < 0) {
-      RKMEDIA_LOGI("Error sending a packet for decoding\n");
-      return ret;
-    }
-    one_frame_flag = 1;
-  }
-  if (one_frame_flag)
+  // Flow probes asynchronous support with a null input before the first frame.
+  if (!input && !started)
     return 0;
-  else
-    return ret;
+  if (retry && pending != input)
+    return -EAGAIN;
+  const size_t size = input ? input->GetValidSize() : 0;
+  if (draining)
+    return size ? AVERROR_EOF : 0;
+  if (size && (!input->GetPtr() || size > input->GetSize() ||
+               size > INT_MAX - AV_INPUT_BUFFER_PADDING_SIZE))
+    return -EINVAL;
+  const bool flush = !size || input->IsEOF();
+  const auto pts = size ? input->GetUSTimeStamp() : AV_NOPTS_VALUE;
+  if (!retry) {
+    started = true;
+    offset = 0;
+    if (parser && size) {
+      // The parser requires zero padding. Caller-owned bytes, capacity and
+      // pointers must remain unchanged, including across EAGAIN retries.
+      padded.resize(size + AV_INPUT_BUFFER_PADDING_SIZE);
+      input->BeginCPUAccess(true);
+      memcpy(padded.data(), input->GetPtr(), size);
+      input->EndCPUAccess(true);
+      memset(padded.data() + size, 0, AV_INPUT_BUFFER_PADDING_SIZE);
+    }
+  }
+
+  auto finish = [&](int status) {
+    retry = status == AVERROR(EAGAIN);
+    if (retry) {
+      // Do not advance the parser again until this exact packet is accepted.
+      pending = input;
+      return -EAGAIN;
+    }
+    av_packet_unref(pkt);
+    pending.reset();
+    return status;
+  };
+  if (offset > size)
+    return finish(-EINVAL);
+  for (;;) {
+    if (pkt->size) {
+      int ret = avcodec_send_packet(ffmpeg_context, pkt);
+      if (ret < 0)
+        return finish(ret);
+      av_packet_unref(pkt);
+    }
+    if (offset == size && !flush)
+      return finish(0);
+    if (parser) {
+      int left = static_cast<int>(size - offset);
+      const auto ts = offset ? AV_NOPTS_VALUE : pts;
+      int used = av_parser_parse2(parser, ffmpeg_context, &pkt->data, &pkt->size,
+                                  left ? padded.data() + offset : nullptr,
+                                  left, ts, ts, -1);
+      if (used < 0 || used > left || (left && !used && !pkt->size))
+        return finish(-EINVAL);
+      offset += used;
+      pkt->pts = parser->pts;
+      pkt->dts = parser->dts;
+      if (left || pkt->size)
+        continue;
+    } else if (offset < size) {
+      pkt->data = static_cast<uint8_t *>(input->GetPtr());
+      pkt->size = static_cast<int>(size);
+      pkt->pts = pts;
+      offset = size;
+      continue;
+    }
+    // Drain the parser before the codec so a final partial access unit and
+    // delayed B-frames reach the caller in presentation order.
+    int ret = avcodec_send_packet(ffmpeg_context, nullptr);
+    if (!ret || ret == AVERROR_EOF) {
+      draining = true;
+      return finish(0);
+    }
+    return finish(ret);
+  }
 }
 
 std::shared_ptr<MediaBuffer> FFMpegDecoder::FetchOutput() {

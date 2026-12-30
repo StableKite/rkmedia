@@ -1,6 +1,7 @@
 #include "buffer.h"
 #include "check.h"
 #include "flow.h"
+#include "key_string.h"
 
 #include <chrono>
 #include <condition_variable>
@@ -184,7 +185,27 @@ private:
   bool started = false;
 };
 
+static void TestSlotParameters() {
+  SlotMap slots;
+  int limit = 3;
+  std::map<std::string, std::string> args;
+  args[KEY_FPS] = "30000/1001";
+  args[KEY_INPUT_CACHE_NUM] = "4";
+  ParseParamToSlotMap(args, slots, limit);
+  CHECK(limit == 4 && slots.interval > 33.36f && slots.interval < 33.37f);
+  args[KEY_FPS] = "12.5";
+  args[KEY_INPUT_CACHE_NUM] = "0";
+  ParseParamToSlotMap(args, slots, limit);
+  CHECK(limit == 0 && slots.interval == 80);
+  for (auto value : {"bad", "1/0", "nan", "40fps", "-3", "1e300", "1e-300"}) {
+    args[KEY_FPS] = args[KEY_INPUT_CACHE_NUM] = value;
+    ParseParamToSlotMap(args, slots, limit);
+    CHECK(limit == 0 && slots.interval == 80);
+  }
+}
+
 int main() {
+  TestSlotParameters();
   TestFullQueue(InputMode::BLOCKING);
   TestFullQueue(InputMode::DROPFRONT);
   TestFullQueue(InputMode::DROPCURRENT);

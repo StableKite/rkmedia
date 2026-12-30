@@ -43,6 +43,14 @@ initialization failure, decoder parameters, packet length, timestamps, retry
 and EOF with the SDK's real packet implementation. It can run under QEMU.
 The separate hardware test exercises actual encoding and decoding.
 
+`video_decode` uses libx264 to encode 12 distinct H.264 frames and checks
+presentation order, packet timestamps, parser retries, end of stream with and
+without data, and byte-sized fragments. Missing libx264 is reported as a skip.
+The decoder leaves the input buffer intact. After -EAGAIN, fetch pending
+images and retry with the same input. A synchronous flow now forwards all
+frames emitted in one call to downstream consumers. Flow intervals accept
+decimal rates and positive fractions such as 30000/1001.
+
 The `annexb` test covers mixed three- and four-byte prefixes, parameter sets,
 truncated units and H.264 and HEVC random-access frames. The combined getters
 return a contiguous view of the original bytes. Keep the input buffer alive.
