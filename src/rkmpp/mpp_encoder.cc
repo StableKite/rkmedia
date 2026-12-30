@@ -47,7 +47,8 @@ static bool WriteDebugFileFully(int fd, const void *buffer, size_t size) {
 
 MPPEncoder::MPPEncoder()
     : coding_type(MPP_VIDEO_CodingAutoDetect), output_mb_flags(0),
-      encoder_sta_en(false), stream_size_1s(0), frame_cnt_1s(0), last_ts(0),
+      encoder_sta_en(false), encoded_bps(0), encoded_fps(0),
+      stream_size_1s(0), frame_cnt_1s(0), last_ts(0),
       cur_ts(0), userdata_len(0), userdata_frame_id(0),
       userdata_all_frame_en(0) {
 #ifdef MPP_SUPPORT_HW_OSD
@@ -141,27 +142,20 @@ bool MPPEncoder::Init() {
     return false;
   }
 #endif
-  mpp_ctx = std::make_shared<MPPContext>();
-  if (!mpp_ctx)
-    return false;
-  MppCtx ctx = NULL;
-  MppApi *mpi = NULL;
-  ret = mpp_create(&ctx, &mpi);
-  if (ret) {
+  auto context = std::make_shared<MPPContext>();
+  MppApi *mpi = nullptr;
+  ret = mpp_create(&context->ctx, &mpi);
+  if (ret || !context->ctx || !mpi) {
     RKMEDIA_LOGI("mpp_create failed\n");
     return false;
   }
-  mpp_ctx->ctx = ctx;
-  mpp_ctx->mpi = mpi;
-  ret = mpp_init(ctx, MPP_CTX_ENC, coding_type);
+  ret = mpp_init(context->ctx, MPP_CTX_ENC, coding_type);
   if (ret != MPP_OK) {
     RKMEDIA_LOGI("mpp_init failed with type %d\n", coding_type);
-    mpp_destroy(ctx);
-    ctx = NULL;
-    mpi = NULL;
     return false;
   }
-
+  context->mpi = mpi;
+  mpp_ctx = std::move(context);
   return true;
 }
 
@@ -361,7 +355,10 @@ int MPPEncoder::Process(const std::shared_ptr<MediaBuffer> &input,
 
   if (!input)
     return 0;
-  if (!output)
+  if (!output || input->GetType() != Type::Image ||
+      input->GetPixelFormat() == PIX_FMT_NONE || !input->IsValid() ||
+      input->GetValidSize() > input->GetSize() ||
+      (!input->IsHwBuffer() && !input->GetPtr()))
     return -EINVAL;
 
   // all changes must set before encode and among the same thread

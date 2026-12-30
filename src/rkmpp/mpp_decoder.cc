@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 #include "mpp_decoder.h"
+#include "../parse_number.h"
 
 #include <assert.h>
 #include <unistd.h>
@@ -43,12 +44,11 @@ MPPDecoder::MPPDecoder(const char *param)
   req_list.push_back(std::pair<const std::string, std::string &>(
       KEY_OUTPUT_TIMEOUT, stimeout));
 
-  int ret = parse_media_param_match(param, params, req_list);
-  if (ret == 0 || input_data_type.empty()) {
+  if (!param || !parse_media_param_match(param, params, req_list) ||
+      input_data_type.empty()) {
     RKMEDIA_LOGI("missing %s\n", KEY_INPUTDATATYPE);
     return;
   }
-  coding_type = GetMPPCodingType(input_data_type);
   if (!output_data_type.empty()) {
     output_format = StringToPixFmt(output_data_type.c_str());
     if (output_format == PIX_FMT_NONE) {
@@ -57,23 +57,27 @@ MPPDecoder::MPPDecoder(const char *param)
     }
   }
   if (!limit_max_frame_num.empty()) {
-    fg_limit_num = std::stoi(limit_max_frame_num);
-    if (fg_limit_num > 0 && fg_limit_num <= 3) {
-      RKMEDIA_LOGI("invalid framegroup limit frame num: %d\n", fg_limit_num);
+    int limit;
+    if (!ParseInt(limit_max_frame_num, limit) || (limit > 0 && limit <= 3)) {
+      RKMEDIA_LOGI("invalid framegroup limit\n");
       return;
     }
+    fg_limit_num = limit;
   }
-  if (!split_mode.empty())
-    need_split = std::stoi(split_mode);
+  if (!split_mode.empty()) {
+    int split;
+    if (!ParseInt(split_mode, split) || (split != 0 && split != 1))
+      return;
+    need_split = split;
+  }
   if (!stimeout.empty()) {
-    int tout = std::stoi(stimeout);
-    if (tout == 0)
-      timeout = MPP_POLL_NON_BLOCK;
-    else if (tout < 0)
-      timeout = MPP_POLL_BLOCK;
-    else
-      timeout = (MppPollType)tout;
+    int tout;
+    if (!ParseInt(stimeout, tout) || tout > MPP_POLL_MAX)
+      return;
+    timeout = tout < 0 ? MPP_POLL_BLOCK : static_cast<MppPollType>(tout);
   }
+  // Init is called after construction even if an earlier parameter failed.
+  coding_type = GetMPPCodingType(input_data_type);
 }
 
 bool MPPDecoder::Init() {
@@ -83,20 +87,14 @@ bool MPPDecoder::Init() {
     // now mpp jpegd can not be async
     support_async = false;
   }
-  mpp_ctx = std::make_shared<MPPContext>();
-  if (!mpp_ctx)
-    return false;
-  MppCtx ctx = NULL;
-  MppApi *mpi = NULL;
-  MPP_RET ret = mpp_create(&ctx, &mpi);
-  if (MPP_OK != ret) {
+  auto context = std::make_shared<MPPContext>();
+  MppApi *mpi = nullptr;
+  MPP_RET ret = mpp_create(&context->ctx, &mpi);
+  if (ret != MPP_OK || !context->ctx || !mpi) {
     RKMEDIA_LOGI("mpp_create failed\n");
     return false;
   }
-  mpp_ctx->ctx = ctx;
-  mpp_ctx->mpi = mpi;
-  assert(ctx);
-  assert(mpi);
+  MppCtx ctx = context->ctx;
 
   MppParam param = NULL;
 
@@ -113,6 +111,7 @@ bool MPPDecoder::Init() {
     RKMEDIA_LOGI("mpp_init dec failed with type %d\n", coding_type);
     return false;
   }
+  context->mpi = mpi;
 
   if (timeout != MPP_POLL_NON_BLOCK) {
     // if timeout is MPP_POLL_BLOCK, some codec need a whole key frame with
@@ -126,18 +125,18 @@ bool MPPDecoder::Init() {
   }
 
   if (fg_limit_num > 0) {
-    ret = mpp_buffer_group_get_internal(&mpp_ctx->frame_group,
+    ret = mpp_buffer_group_get_internal(&context->frame_group,
                                         MPP_BUFFER_TYPE_ION);
     if (ret != MPP_OK) {
       RKMEDIA_LOGI("Failed to retrieve buffer group (ret = %d)\n", ret);
       return false;
     }
-    ret = mpi->control(ctx, MPP_DEC_SET_EXT_BUF_GROUP, mpp_ctx->frame_group);
+    ret = mpi->control(ctx, MPP_DEC_SET_EXT_BUF_GROUP, context->frame_group);
     if (ret != MPP_OK) {
       RKMEDIA_LOGI("Failed to assign buffer group (ret = %d)\n", ret);
       return false;
     }
-    ret = mpp_buffer_group_limit_config(mpp_ctx->frame_group, 0, fg_limit_num);
+    ret = mpp_buffer_group_limit_config(context->frame_group, 0, fg_limit_num);
     if (ret != MPP_OK) {
       RKMEDIA_LOGI("Failed to set buffer group limit (ret = %d)\n", ret);
       return false;
@@ -147,7 +146,7 @@ bool MPPDecoder::Init() {
 
   if (coding_type == MPP_VIDEO_CodingMJPEG && output_format != PIX_FMT_NONE) {
     auto oformat = ConvertToMppPixFmt(output_format);
-    if (oformat < 0) {
+    if (oformat == static_cast<MppFrameFormat>(-1)) {
       RKMEDIA_LOGI("unsupport set output format=%s\n",
                    PixFmtToString(output_format));
       return false;
@@ -159,6 +158,7 @@ bool MPPDecoder::Init() {
     }
   }
 
+  mpp_ctx = std::move(context);
   return true;
 }
 
@@ -373,7 +373,7 @@ int MPPDecoder::Process(const std::shared_ptr<MediaBuffer> &input,
       const ImageInfo &info = image_output->GetImageInfo();
       const auto mpp_fmt = ConvertToMppPixFmt(info.pix_fmt);
       if (info.width > 0 && info.height > 0 && info.vir_width > 0 &&
-          info.vir_height > 0 && mpp_fmt >= 0) {
+          info.vir_height > 0 && mpp_fmt != static_cast<MppFrameFormat>(-1)) {
         mpp_frame_set_width(frame, info.width);
         mpp_frame_set_height(frame, info.height);
         mpp_frame_set_hor_stride(frame, info.vir_width);
@@ -457,6 +457,8 @@ int MPPDecoder::SendInput(const std::shared_ptr<MediaBuffer> &input) {
   MppPacket packet = NULL;
   void *buffer = input->GetPtr();
   size_t size = input->GetValidSize();
+  if (size > input->GetSize() || (size && !buffer))
+    return -EINVAL;
 
   ret = mpp_packet_init(&packet, buffer, size);
   if (ret != MPP_OK) {

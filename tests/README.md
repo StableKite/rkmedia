@@ -36,6 +36,13 @@ The MPP adapter consumes only tagged results produced by the motion flow.
 Arbitrary related pointers, including pool leases and upstream images, are
 ignored. Use the motion helper instead of writing to slot zero directly.
 
+For static Linux builds with both MPP codecs, enable
+`-DRKMEDIA_MPP_ADAPTER_TESTS=ON` to run `mpp_adapter`. The test uses linker
+wrappers for MPP context and buffer group operations. It checks cleanup on
+initialization failure, decoder parameters, packet length, timestamps, retry
+and EOF with the SDK's real packet implementation. It can run under QEMU.
+The separate hardware test exercises actual encoding and decoding.
+
 The `annexb` test covers mixed three- and four-byte prefixes, parameter sets,
 truncated units and H.264 and HEVC random-access frames. The combined getters
 return a contiguous view of the original bytes. Keep the input buffer alive.

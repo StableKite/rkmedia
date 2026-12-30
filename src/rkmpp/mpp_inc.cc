@@ -145,8 +145,11 @@ MppEncRcMode GetMPPRCMode(const char *rc_mode) {
 
 MPPContext::MPPContext() : ctx(NULL), mpi(NULL), frame_group(NULL) {}
 MPPContext::~MPPContext() {
-  if (mpi) {
-    mpi->reset(ctx);
+  if (ctx) {
+    // A created context must be destroyed even if configuration or init
+    // failed. Only a successfully initialized codec can be reset.
+    if (mpi)
+      mpi->reset(ctx);
     mpp_destroy(ctx);
     ctx = NULL;
     RKMEDIA_LOGI("mpp destroy ctx done\n");

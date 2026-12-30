@@ -148,6 +148,21 @@ if(RKMEDIA_HARDWARE_TESTS AND RKRGA AND LIBDRM_FOUND AND FILTER)
     set_tests_properties(ssd_rga PROPERTIES LABELS hardware)
   endif()
 endif()
+if(RKMPP AND RKMPP_ENCODER AND RKMPP_DECODER AND ENCODER AND DECODER
+    AND NOT BUILD_SHARED_LIBS AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  option(RKMEDIA_MPP_ADAPTER_TESTS "Test MPP lifecycle with link-time substitutes" OFF)
+  if(RKMEDIA_MPP_ADAPTER_TESTS)
+    rkmedia_test(mpp_adapter mpp_adapter.cc)
+    get_directory_property(_mpp_headers DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/../src"
+      DEFINITION RKMEDIA_MPP_INCLUDE_DIRS)
+    target_include_directories(rkmedia_test_mpp_adapter SYSTEM PRIVATE ${_mpp_headers})
+    foreach(symbol mpp_create mpp_init mpp_destroy mpp_buffer_group_get
+                   mpp_buffer_group_limit_config mpp_buffer_group_put)
+      set_property(TARGET rkmedia_test_mpp_adapter APPEND_STRING PROPERTY
+        LINK_FLAGS " -Wl,--wrap=${symbol}")
+    endforeach()
+  endif()
+endif()
 if(RKMEDIA_HARDWARE_TESTS AND RKMPP AND RKMPP_ENCODER AND RKMPP_DECODER AND ENCODER AND DECODER)
   foreach(mode enc dec)
     rkmedia_test_executable(mpp_${mode} ../examples/unitTest/rkmpp/mpp_${mode}_test.cc)
