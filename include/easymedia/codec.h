@@ -22,6 +22,7 @@ public:
   void SetConfig(const MediaConfig &cfg) { config = cfg; }
   _API std::shared_ptr<MediaBuffer> GetExtraData(void **data = nullptr,
                                                  size_t *size = nullptr);
+  // With realloc=false external storage must outlive all returned views.
   _API bool SetExtraData(void *data, size_t size, bool realloc = true);
   void SetExtraData(const std::shared_ptr<MediaBuffer> &data) {
     extra_data = data;
@@ -44,11 +45,14 @@ private:
 };
 
 _API const uint8_t *find_nalu_startcode(const uint8_t *p, const uint8_t *end);
-// must be h264 data
+// Copy the leading Annex B parameter sets into separate buffers.
 _API std::list<std::shared_ptr<MediaBuffer>>
 split_h264_separate(const uint8_t *buffer, size_t length, int64_t timestamp);
 _API std::list<std::shared_ptr<MediaBuffer>>
 split_h265_separate(const uint8_t *buffer, size_t length, int64_t timestamp);
+// The getters borrow bytes from mb, including their Annex B prefixes. On
+// failure they return nullptr and set size to zero. Combined ranges include
+// intervening units. GetIntraFromBuffer returns the rest of the access unit.
 _API void *GetVpsFromBuffer(std::shared_ptr<MediaBuffer> &mb, int &size,
                             CodecType c_type);
 _API void *GetSpsFromBuffer(std::shared_ptr<MediaBuffer> &mb, int &size,

@@ -15,6 +15,27 @@ The core tests cover pixel formats, buffer sizes and metadata, C channel
 validation, pool exhaustion, copies held past pool shutdown, and eight concurrent
 workers sharing four buffers. Checks remain active in Release builds.
 
+The `annexb` test covers mixed three- and four-byte prefixes, parameter sets,
+truncated units and H.264 and HEVC random-access frames. The combined getters
+return a contiguous view of the original bytes. Keep the input buffer alive.
+Static builds also check that updating codec extradata preserves existing views.
+
+With `FFMPEG=ON` and `MUXER=ON`, `muxer` checks stream setup, rejection of
+invalid parameters, short writes and finalization. Use a single microsecond
+clock across tracks. Early versions reset each track to zero and discarded
+the initial audio/video offset. A null input or an EOF buffer finalizes the
+whole file. Check the return value, including on the final call. An output
+error invalidates that muxer. Create a new instance before retrying.
+Register callbacks before the header and return the full byte count on success.
+
+For a native build, enable `RKMEDIA_MUXER_INTEGRATION_TESTS=ON` to run
+`muxer_files`. This requires Python 3, ffprobe and an ffmpeg executable with
+lavfi, libx264, libx265 and AAC. The test generates a synthetic frame and
+silence locally. It checks MP4 and MPEG-TS via files and callbacks, decodes
+the results, compares pixel and sample data, and verifies frame timing at
+30000/1001 fps with a 100 ms audio delay. The FFmpeg libraries for RKMedia
+are selected using pkg-config. Use a fresh build directory per SDK.
+
 On Linux, `logging` checks live level changes, concurrent API access and
 descriptor cleanup. `LOG_INIT` starts at most one monitor per process.
 `LOG_DEINIT` wakes and joins it. The default control file is `/tmp/loglevel`.

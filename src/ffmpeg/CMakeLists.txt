@@ -6,9 +6,12 @@
 
 # vi: set noexpandtab syntax=cmake:
 
-option(FFMPEG "compile: ffmpeg wrapper" ${RKMEDIA_FULL_BUILD})
-
-pkg_check_modules(LIBAVFORMAT REQUIRED libavformat>=58.20.100)
+set(ffmpeg_modules libavformat>=58.20.100 libavcodec libavutil)
+if(FILTER)
+  list(INSERT ffmpeg_modules 2 libswresample)
+endif()
+pkg_check_modules(RKMEDIA_AV REQUIRED ${ffmpeg_modules})
+set(RKMEDIA_AV_INCLUDE_DIRS ${RKMEDIA_AV_INCLUDE_DIRS} PARENT_SCOPE)
 set(EASY_MEDIA_FFMPEG_SOURCE_FILES ffmpeg/ffmpeg_utils.cc)
 if(MUXER)
   set(EASY_MEDIA_FFMPEG_SOURCE_FILES ${EASY_MEDIA_FFMPEG_SOURCE_FILES}
@@ -38,8 +41,5 @@ set(EASY_MEDIA_SOURCE_FILES ${EASY_MEDIA_SOURCE_FILES}
                             ${EASY_MEDIA_FFMPEG_SOURCE_FILES} PARENT_SCOPE)
 set(EASY_MEDIA_DEPENDENT_LIBS
     ${EASY_MEDIA_DEPENDENT_LIBS}
-    avformat
-    avcodec
-    swresample
-    avutil
+    ${RKMEDIA_AV_LINK_LIBRARIES}
     PARENT_SCOPE)

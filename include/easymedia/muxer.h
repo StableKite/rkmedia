@@ -52,6 +52,8 @@ public:
     return true;
   }
 
+  // Register before writing the header. Return the number of bytes accepted
+  // from the callback. A short write or negative value signals an error.
   virtual bool SetWriteCallback(void *handler, write_callback_func callback) {
     m_handler = handler;
     m_write_callback_func = callback;
@@ -59,8 +61,8 @@ public:
   }
 
   virtual std::shared_ptr<MediaBuffer> WriteHeader(int stream_no) = 0;
-  // orig_data:
-  //    If nullptr, means flush for prepare ending close.
+  // Use one microsecond clock for all streams. A null buffer or a buffer
+  // marked EOF finalizes all streams, after any payload in that buffer.
   virtual std::shared_ptr<MediaBuffer>
   Write(std::shared_ptr<MediaBuffer> orig_data, int stream_no) = 0;
 

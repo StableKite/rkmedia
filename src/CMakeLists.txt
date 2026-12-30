@@ -190,6 +190,9 @@ set(LIBRARY_VERSION 1.0.1)
 set(LIBRARY_NAME easymedia)
 
 add_library(${LIBRARY_NAME} ${EASY_MEDIA_SOURCE_FILES})
+if(FFMPEG AND RKMEDIA_AV_INCLUDE_DIRS)
+  target_include_directories(${LIBRARY_NAME} SYSTEM PRIVATE ${RKMEDIA_AV_INCLUDE_DIRS})
+endif()
 file(GLOB EASY_MEDIA_RELEASE_HEADERS ${CMAKE_SOURCE_DIR}/include/${LIBRARY_NAME}/*.h
                                      ${CMAKE_SOURCE_DIR}/include/rkmedia/*.h)
 set_target_properties(${LIBRARY_NAME}
