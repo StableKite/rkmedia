@@ -2,7 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#include <assert.h>
+#include <cerrno>
+#include <climits>
 
 #include "buffer.h"
 #include "encoder.h"
@@ -37,79 +38,46 @@ private:
 };
 
 bool encode(Flow *f, MediaBufferVector &input_vector) {
-  AudioEncoderFlow *af = (AudioEncoderFlow *)f;
-  std::shared_ptr<AudioEncoder> enc = af->enc;
-  std::shared_ptr<MediaBuffer> &src = input_vector[0];
-  std::shared_ptr<MediaBuffer> dst;
-  bool result = true;
-  bool feed_null = false;
-  size_t limit_size = af->input_size;
-
-  if (!src)
+  auto *af = static_cast<AudioEncoderFlow *>(f);
+  if (input_vector.empty() || !input_vector[0])
     return false;
-
-  if (limit_size && (src->GetValidSize() > limit_size))
-    RKMEDIA_LOGW("AudioEncFlow: buffer(%d) is bigger than expected(%d)\n",
-                 (int)src->GetValidSize(), (int)limit_size);
-  else if (src->GetValidSize() < limit_size) {
-    // last frame?
-    if (src->GetValidSize() <= 0)
-      src->SetValidSize(0); // as null frame.
-    else if (src->GetSize() >= limit_size) {
-      char *null_ptr = (char *)src->GetPtr() + src->GetValidSize();
-      memset(null_ptr, 0, limit_size - src->GetValidSize());
-      src->SetValidSize(limit_size);
-      feed_null = true;
-    } else if (src->GetSize() == src->GetValidSize()) {
-      // case AAC it is ok
-    } else {
-      src->SetValidSize(0); // as null frame.
+  auto src = input_vector[0];
+  bool drain = !src->IsValid();
+  for (;;) {
+    if (drain) {
+      // A typed, zero-length frame also works with the Vorbis adapter.
+      auto end = std::make_shared<SampleBuffer>(
+          MediaBuffer(), af->enc->GetConfig().aud_cfg.sample_info);
+      end->SetSamples(0);
+      src = end;
     }
-  }
-
-  // last frame.
-  if ((src->GetValidSize() == limit_size) && src->IsEOF())
-    feed_null = true;
-
-  int ret = enc->SendInput(src);
-  if (ret < 0) {
-    fprintf(stderr, "[Audio]: frame encode failed, ret=%d\n", ret);
-    // return -1;
-  }
-
-  if (feed_null) {
-    auto null_buffer = MediaBuffer::Alloc(1, MediaBuffer::MemType::MEM_COMMON);
-    if (!null_buffer)
-      LOG_NO_MEMORY();
-    else
-      enc->SendInput(null_buffer);
-  }
-
-  while (ret >= 0) {
-    dst = enc->FetchOutput();
-    if (!dst) {
-      if (errno != EAGAIN) {
-        fprintf(stderr, "[Audio]: frame fetch failed, ret=%d\n", errno);
-        result = false;
-      }
-      break;
+    int ret = af->enc->SendInput(src);
+    if (ret < 0 && ret != -EAGAIN)
+      return false;
+    bool produced = false;
+    while (auto dst = af->enc->FetchOutput()) {
+      if (dst->IsEOF() || !dst->IsValid())
+        return true;
+      if (!af->SetOutput(dst, 0))
+        return false;
+      produced = true;
     }
-    size_t out_len = dst->GetValidSize();
-    if (out_len == 0)
-      break;
-    RKMEDIA_LOGD("[Audio]: frame encoded, out %d bytes\n\n", (int)out_len);
-    result = af->SetOutput(dst, 0);
-    if (!result)
-      break;
+    if (ret == -EAGAIN) {
+      if (!produced)
+        return false;
+      continue;
+    }
+    if (drain || !src->IsEOF())
+      return true;
+    drain = true;
   }
-
-  return result;
 }
 
 AudioEncoderFlow::AudioEncoderFlow(const char *param) {
   std::list<std::string> separate_list;
   std::map<std::string, std::string> params;
-  if (!ParseWrapFlowParams(param, params, separate_list)) {
+  if (!ParseWrapFlowParams(param, params, separate_list) ||
+      separate_list.empty()) {
     SetError(-EINVAL);
     return;
   }
@@ -141,7 +109,7 @@ AudioEncoderFlow::AudioEncoderFlow(const char *param) {
     return;
   }
   MediaConfig mc = {};
-  if (!ParseMediaConfigFromMap(enc_params, mc)) {
+  if (!ParseMediaConfigFromMap(enc_params, mc) || mc.type != Type::Audio) {
     SetError(-EINVAL);
     return;
   }
@@ -162,7 +130,14 @@ AudioEncoderFlow::AudioEncoderFlow(const char *param) {
   }
 
   enc = encoder;
-  input_size = enc->GetNbSamples() * GetSampleSize(mc.aud_cfg.sample_info);
+  int samples = enc->GetNbSamples();
+  auto stride = GetSampleSize(mc.aud_cfg.sample_info);
+  if (samples < 0 ||
+      (samples && stride > static_cast<size_t>(INT_MAX / samples))) {
+    SetError(-EINVAL);
+    return;
+  }
+  input_size = samples * stride;
 
   SlotMap sm;
   sm.input_slots.push_back(0);

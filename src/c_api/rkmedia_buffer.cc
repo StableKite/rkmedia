@@ -123,6 +123,7 @@ MEDIA_BUFFER RK_MPI_MB_CreateAudioBuffer(RK_U32 u32BufferSize,
   mb->ptr = rkmedia_mb->GetPtr();
   mb->fd = rkmedia_mb->GetFD();
   mb->size = 0;
+  rkmedia_mb->SetType(Type::Audio);
   mb->type = MB_TYPE_AUDIO;
   mb->timestamp = 0;
   mb->mode_id = RK_ID_UNKNOW;
@@ -349,6 +350,12 @@ MEDIA_BUFFER RK_MPI_MB_ConvertToAudBuffer(MEDIA_BUFFER mb) {
     return NULL;
   }
 
+  if (mb_impl->rkmedia_mb->GetType() != Type::Audio) {
+    // Change only this view. A zero-copy sibling can still be an image.
+    auto view = std::make_shared<easymedia::MediaBuffer>(*mb_impl->rkmedia_mb);
+    view->SetType(Type::Audio);
+    mb_impl->rkmedia_mb = std::move(view);
+  }
   mb_impl->type = MB_TYPE_AUDIO;
   return mb_impl;
 }
@@ -518,6 +525,8 @@ MEDIA_BUFFER RK_MPI_MB_POOL_GetBuffer(MEDIA_BUFFER_POOL MBPHandle,
     mb->rkmedia_mb = img_mb;
   } else {
     mb->type = pstMBPImpl->enType;
+    if (mb->type == MB_TYPE_AUDIO)
+      rkmedia_mb->SetType(Type::Audio);
     mb->rkmedia_mb = rkmedia_mb;
   }
   mb->ptr = mb->rkmedia_mb->GetPtr();

@@ -4,12 +4,14 @@
 
 #include "media_config.h"
 
+#include <cmath>
 #include <sstream>
 #include <strings.h>
 
 #include "encoder.h"
 #include "key_string.h"
 #include "media_type.h"
+#include "parse_number.h"
 #include "utils.h"
 
 namespace easymedia {
@@ -109,10 +111,14 @@ bool ParseMediaConfigFromMap(std::map<std::string, std::string> &params,
     if (!ParseSampleInfoFromMap(params, aud_cfg.sample_info))
       return false;
     CHECK_EMPTY(value, params, KEY_COMPRESS_BITRATE)
-    aud_cfg.bit_rate = std::stoi(value);
+    if (!ParseInt(value, aud_cfg.bit_rate) || aud_cfg.bit_rate < 0)
+      return false;
     CHECK_EMPTY(value, params, KEY_FLOAT_QUALITY)
-    aud_cfg.quality = std::stof(value);
-    // CHECK_EMPTY(value, params, KEY_CODECTYPE)
+    char *end = nullptr;
+    errno = 0;
+    aud_cfg.quality = std::strtof(value.c_str(), &end);
+    if (errno || !ParsedEntireValue(value, end) || !std::isfinite(aud_cfg.quality))
+      return false;
     aud_cfg.codec_type = codec_type;
     mc.type = Type::Audio;
     return true;

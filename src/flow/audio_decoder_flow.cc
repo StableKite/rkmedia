@@ -2,7 +2,9 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#include <assert.h>
+#include "../parse_number.h"
+#include <cerrno>
+#include <climits>
 
 #include "buffer.h"
 #include "decoder.h"
@@ -36,43 +38,41 @@ private:
 };
 
 bool decode(Flow *f, MediaBufferVector &input_vector) {
-  AudioDecoderFlow *af = (AudioDecoderFlow *)f;
-  std::shared_ptr<AudioDecoder> dec = af->dec;
-  std::shared_ptr<MediaBuffer> &src = input_vector[0];
-  std::shared_ptr<MediaBuffer> dst;
-  bool result = true;
-  if (!src)
+  auto *af = static_cast<AudioDecoderFlow *>(f);
+  if (input_vector.empty() || !input_vector[0])
     return false;
-  if (!src->IsValid()) {
-    dec->SendInput(src);
-    dst = dec->FetchOutput();
-    if (dst->IsEOF()) {
-      RKMEDIA_LOGI("decode, first EOF.\n");
+  // SendInput consumes bytes. Other outputs may share the same source.
+  auto src = std::make_shared<MediaBuffer>(*input_vector[0]);
+  bool drain = !src->IsValid();
+  for (;;) {
+    size_t before = src->GetValidSize();
+    int ret = af->dec->SendInput(drain ? nullptr : src);
+    if (ret < 0 && ret != -EAGAIN)
+      return false;
+    bool produced = false;
+    while (auto dst = af->dec->FetchOutput()) {
+      if (dst->IsEOF())
+        return true;
+      if (!af->SetOutput(dst, 0))
+        return false;
+      produced = true;
+    }
+    if (!produced &&
+        (ret == -EAGAIN || (!drain && before == src->GetValidSize())))
+      return false;
+    if (ret == -EAGAIN || src->IsValid())
+      continue;
+    if (drain || !src->IsEOF())
       return true;
-    }
+    drain = true;
   }
-  while (src->GetValidSize() > 0) {
-    dec->SendInput(src);
-    while (1) {
-      dst = dec->FetchOutput();
-      if (dst == nullptr) {
-        break;
-      }
-      if (dst->IsEOF()) {
-        RKMEDIA_LOGI("decode, second EOF.\n");
-        break;
-      }
-      af->SetOutput(dst, 0);
-    }
-  }
-  return result;
 }
 
 AudioDecoderFlow::AudioDecoderFlow(const char *param) {
-  printf("AudioDecoderFlow.\n");
   std::list<std::string> separate_list;
   std::map<std::string, std::string> params;
-  if (!ParseWrapFlowParams(param, params, separate_list)) {
+  if (!ParseWrapFlowParams(param, params, separate_list) ||
+      separate_list.empty()) {
     SetError(-EINVAL);
     return;
   }
@@ -85,7 +85,6 @@ AudioDecoderFlow::AudioDecoderFlow(const char *param) {
   const char *ccodec_name = codec_name.c_str();
 
   const std::string &dec_param_str = separate_list.back();
-  printf("dec_param_str = %s.\n", dec_param_str.c_str());
   std::map<std::string, std::string> dec_params;
 
   if (!parse_media_param_map(dec_param_str.c_str(), dec_params)) {
@@ -94,9 +93,22 @@ AudioDecoderFlow::AudioDecoderFlow(const char *param) {
   }
 
   MediaConfig mc = {};
-  std::string value = "";
-  AudioConfig &aud_cfg = mc.aud_cfg;
-  ParseSampleInfoFromMap(dec_params, aud_cfg.sample_info);
+  // Compressed input types are not PCM sample formats. Codecs without a
+  // parser (G.711) require the supplied sample rate and channel count.
+  auto &info = mc.aud_cfg.sample_info;
+  info.fmt = StringToSampleFmt(dec_params[KEY_OUTPUTDATATYPE].c_str());
+  if (info.fmt == SAMPLE_FMT_NONE)
+    info.fmt = SAMPLE_FMT_S16;
+  if ((!dec_params[KEY_CHANNELS].empty() &&
+       !ParseInt(dec_params[KEY_CHANNELS], info.channels)) ||
+      (!dec_params[KEY_SAMPLE_RATE].empty() &&
+       !ParseInt(dec_params[KEY_SAMPLE_RATE], info.sample_rate)) ||
+      (!dec_params[KEY_FRAMES].empty() &&
+       !ParseInt(dec_params[KEY_FRAMES], info.nb_samples)) ||
+      info.channels < 0 || info.sample_rate < 0 || info.nb_samples < 0) {
+    SetError(-EINVAL);
+    return;
+  }
   mc.type = Type::Audio;
   auto decoder = REFLECTOR(Decoder)::Create<AudioDecoder>(
       ccodec_name, dec_param_str.c_str());
@@ -114,7 +126,14 @@ AudioDecoderFlow::AudioDecoderFlow(const char *param) {
   }
 
   dec = decoder;
-  input_size = dec->GetNbSamples() * GetSampleSize(mc.aud_cfg.sample_info);
+  int samples = dec->GetNbSamples();
+  auto stride = GetSampleSize(info);
+  if (samples < 0 ||
+      (samples && stride > static_cast<size_t>(INT_MAX / samples))) {
+    SetError(-EINVAL);
+    return;
+  }
+  input_size = samples * stride;
 
   SlotMap sm;
   sm.input_slots.push_back(0);

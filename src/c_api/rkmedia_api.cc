@@ -906,6 +906,7 @@ static MB_TYPE_E GetBufferType(RkmediaChannel *target_chn) {
     break;
   case RK_ID_AI:
   case RK_ID_AENC:
+  case RK_ID_ADEC:
     type = MB_TYPE_AUDIO;
     break;
   default:
@@ -5570,24 +5571,13 @@ RK_S32 RK_MPI_AENC_CreateChn(AENC_CHN AencChn, const AENC_CHN_ATTR_S *pstAttr) {
 
   if (!pstAttr)
     return -RK_ERR_SYS_NOT_PERM;
-  g_aenc_mtx.lock();
+  std::lock_guard<std::mutex> guard(g_aenc_mtx);
+  auto &channel = g_aenc_chns[AencChn];
 
-  if (g_aenc_chns[AencChn].status != CHN_STATUS_CLOSED) {
-    g_aenc_mtx.unlock();
-    return -RK_ERR_AI_BUSY;
-  }
+  if (channel.status != CHN_STATUS_CLOSED)
+    return -RK_ERR_AENC_BUSY;
 
-  memcpy(&g_aenc_chns[AencChn].aenc_attr.attr, pstAttr,
-         sizeof(AENC_CHN_ATTR_S));
-  g_aenc_chns[AencChn].status = CHN_STATUS_READY;
-
-  std::string flow_name;
-  std::string param;
-  flow_name = "audio_enc";
-  param = "";
-  CODEC_TYPE_E codec_type = g_aenc_chns[AencChn].aenc_attr.attr.enCodecType;
-  PARAM_STRING_APPEND(param, KEY_NAME, "ffmpeg_aud");
-  PARAM_STRING_APPEND(param, KEY_OUTPUTDATATYPE, CodecToString(codec_type));
+  CODEC_TYPE_E codec_type = pstAttr->enCodecType;
   RK_S32 nb_sample = 0;
   RK_S32 channels = 0;
   RK_S32 sample_rate = 0;
@@ -5595,35 +5585,37 @@ RK_S32 RK_MPI_AENC_CreateChn(AENC_CHN AencChn, const AENC_CHN_ATTR_S *pstAttr) {
   switch (codec_type) {
   case RK_CODEC_TYPE_G711A:
     sample_format = RK_SAMPLE_FMT_S16;
-    nb_sample = g_aenc_chns[AencChn].aenc_attr.attr.stAencG711A.u32NbSample;
-    channels = g_aenc_chns[AencChn].aenc_attr.attr.stAencG711A.u32Channels;
-    sample_rate = g_aenc_chns[AencChn].aenc_attr.attr.stAencG711A.u32SampleRate;
+    nb_sample = pstAttr->stAencG711A.u32NbSample;
+    channels = pstAttr->stAencG711A.u32Channels;
+    sample_rate = pstAttr->stAencG711A.u32SampleRate;
     break;
   case RK_CODEC_TYPE_G711U:
     sample_format = RK_SAMPLE_FMT_S16;
-    nb_sample = g_aenc_chns[AencChn].aenc_attr.attr.stAencG711U.u32NbSample;
-    channels = g_aenc_chns[AencChn].aenc_attr.attr.stAencG711U.u32Channels;
-    sample_rate = g_aenc_chns[AencChn].aenc_attr.attr.stAencG711U.u32SampleRate;
+    nb_sample = pstAttr->stAencG711U.u32NbSample;
+    channels = pstAttr->stAencG711U.u32Channels;
+    sample_rate = pstAttr->stAencG711U.u32SampleRate;
     break;
   case RK_CODEC_TYPE_MP2:
     sample_format = RK_SAMPLE_FMT_S16;
-    channels = g_aenc_chns[AencChn].aenc_attr.attr.stAencMP2.u32Channels;
-    sample_rate = g_aenc_chns[AencChn].aenc_attr.attr.stAencMP2.u32SampleRate;
+    channels = pstAttr->stAencMP2.u32Channels;
+    sample_rate = pstAttr->stAencMP2.u32SampleRate;
     break;
   case RK_CODEC_TYPE_AAC:
     sample_format = RK_SAMPLE_FMT_FLTP;
-    channels = g_aenc_chns[AencChn].aenc_attr.attr.stAencAAC.u32Channels;
-    sample_rate = g_aenc_chns[AencChn].aenc_attr.attr.stAencAAC.u32SampleRate;
+    channels = pstAttr->stAencAAC.u32Channels;
+    sample_rate = pstAttr->stAencAAC.u32SampleRate;
     break;
   case RK_CODEC_TYPE_G726:
     sample_format = RK_SAMPLE_FMT_S16;
-    channels = g_aenc_chns[AencChn].aenc_attr.attr.stAencG726.u32Channels;
-    sample_rate = g_aenc_chns[AencChn].aenc_attr.attr.stAencG726.u32SampleRate;
+    channels = pstAttr->stAencG726.u32Channels;
+    sample_rate = pstAttr->stAencG726.u32SampleRate;
     break;
   default:
-    g_aenc_mtx.unlock();
     return -RK_ERR_AENC_CODEC_NOT_SUPPORT;
   }
+  std::string param;
+  PARAM_STRING_APPEND(param, KEY_NAME, "ffmpeg_aud");
+  PARAM_STRING_APPEND(param, KEY_OUTPUTDATATYPE, CodecToString(codec_type));
   PARAM_STRING_APPEND(param, KEY_INPUTDATATYPE,
                       SampleFormatToString(sample_format));
 
@@ -5632,57 +5624,64 @@ RK_S32 RK_MPI_AENC_CreateChn(AENC_CHN AencChn, const AENC_CHN_ATTR_S *pstAttr) {
                          nb_sample};
   auto &ac = enc_config.aud_cfg;
   ac.sample_info = aud_info;
-  ac.bit_rate = g_aenc_chns[AencChn].aenc_attr.attr.u32Bitrate;
+  ac.bit_rate = pstAttr->u32Bitrate;
   enc_config.type = Type::Audio;
 
-  std::string enc_param;
-  enc_param.append(
-      easymedia::to_param_string(enc_config, CodecToString(codec_type)));
+  auto enc_param = easymedia::to_param_string(enc_config, CodecToString(codec_type));
   param = easymedia::JoinFlowParam(param, 1, enc_param);
   RKMEDIA_LOGD("#AENC Flow Params:%s\n", param.c_str());
-  g_aenc_chns[AencChn].rkmedia_flow = easymedia::REFLECTOR(
-      Flow)::Create<easymedia::Flow>(flow_name.c_str(), param.c_str());
-  if (!g_aenc_chns[AencChn].rkmedia_flow) {
-    g_aenc_mtx.unlock();
+  channel.rkmedia_flow = easymedia::REFLECTOR(
+      Flow)::Create<easymedia::Flow>("audio_enc", param.c_str());
+  if (!channel.rkmedia_flow)
+    return -RK_ERR_AENC_BUSY;
+  int fds[2];
+  if (pipe2(fds, O_CLOEXEC) < 0) {
+    channel.rkmedia_flow.reset();
     return -RK_ERR_AENC_BUSY;
   }
-  RkmediaChnInitBuffer(&g_aenc_chns[AencChn]);
-  g_aenc_chns[AencChn].rkmedia_flow->SetOutputCallBack(&g_aenc_chns[AencChn],
-                                                       FlowOutputCallback);
-
-  if (pipe2(g_aenc_chns[AencChn].wake_fd, O_CLOEXEC) == -1) {
-    g_aenc_chns[AencChn].wake_fd[0] = 0;
-    g_aenc_chns[AencChn].wake_fd[1] = 0;
-    RKMEDIA_LOGW("Create pipe failed!\n");
+  // Zero denotes an unused descriptor in the shared channel queues.
+  if (!fds[0]) {
+    int replacement = fcntl(fds[0], F_DUPFD_CLOEXEC, 1);
+    close(fds[0]);
+    if (replacement < 0) {
+      close(fds[1]);
+      channel.rkmedia_flow.reset();
+      return -RK_ERR_AENC_BUSY;
+    }
+    fds[0] = replacement;
   }
+  channel.wake_fd[0] = fds[0];
+  channel.wake_fd[1] = fds[1];
+  channel.aenc_attr.attr = *pstAttr;
+  RkmediaChnInitBuffer(&channel);
+  channel.rkmedia_flow->SetOutputCallBack(&channel, FlowOutputCallback);
 
-  g_aenc_chns[AencChn].status = CHN_STATUS_OPEN;
-  g_aenc_mtx.unlock();
+  channel.status = CHN_STATUS_OPEN;
   return RK_ERR_SYS_OK;
 }
 
 RK_S32 RK_MPI_AENC_DestroyChn(AENC_CHN AencChn) {
   if ((AencChn < 0) || (AencChn >= AENC_MAX_CHN_NUM))
-    return RK_ERR_AENC_INVALID_CHNID;
+    return -RK_ERR_AENC_INVALID_CHNID;
 
-  g_aenc_mtx.lock();
-  if (g_aenc_chns[AencChn].status == CHN_STATUS_BIND) {
-    g_aenc_mtx.unlock();
+  std::lock_guard<std::mutex> guard(g_aenc_mtx);
+  auto &channel = g_aenc_chns[AencChn];
+  if (channel.status == CHN_STATUS_BIND) {
     return -RK_ERR_AENC_BUSY;
   }
 
-  g_aenc_chns[AencChn].rkmedia_flow.reset();
-  RkmediaChnClearBuffer(&g_aenc_chns[AencChn]);
-  g_aenc_chns[AencChn].status = CHN_STATUS_CLOSED;
-  if (g_aenc_chns[AencChn].wake_fd[0] > 0) {
-    close(g_aenc_chns[AencChn].wake_fd[0]);
-    g_aenc_chns[AencChn].wake_fd[0] = 0;
+  channel.rkmedia_flow.reset();
+  channel.out_cb = nullptr;
+  RkmediaChnClearBuffer(&channel);
+  channel.status = CHN_STATUS_CLOSED;
+  if (channel.wake_fd[0] > 0) {
+    close(channel.wake_fd[0]);
+    channel.wake_fd[0] = 0;
   }
-  if (g_aenc_chns[AencChn].wake_fd[1] > 0) {
-    close(g_aenc_chns[AencChn].wake_fd[1]);
-    g_aenc_chns[AencChn].wake_fd[1] = 0;
+  if (channel.wake_fd[1] > 0) {
+    close(channel.wake_fd[1]);
+    channel.wake_fd[1] = 0;
   }
-  g_aenc_mtx.unlock();
 
   return RK_ERR_SYS_OK;
 }
@@ -5691,16 +5690,11 @@ RK_S32 RK_MPI_AENC_GetFd(AENC_CHN AencChn) {
   if ((AencChn < 0) || (AencChn >= AENC_MAX_CHN_NUM))
     return -RK_ERR_AENC_INVALID_CHNID;
 
-  int rcv_fd = 0;
-  g_aenc_mtx.lock();
-  if (g_aenc_chns[AencChn].status < CHN_STATUS_OPEN) {
-    g_aenc_mtx.unlock();
+  std::lock_guard<std::mutex> guard(g_aenc_mtx);
+  auto &channel = g_aenc_chns[AencChn];
+  if (channel.status < CHN_STATUS_OPEN)
     return -RK_ERR_AENC_NOTREADY;
-  }
-  rcv_fd = g_aenc_chns[AencChn].wake_fd[0];
-  g_aenc_mtx.unlock();
-
-  return rcv_fd;
+  return channel.wake_fd[0];
 }
 
 /********************************************************************
@@ -6225,83 +6219,70 @@ RK_S32 RK_MPI_ADEC_CreateChn(ADEC_CHN AdecChn, const ADEC_CHN_ATTR_S *pstAttr) {
 
   if (!pstAttr)
     return -RK_ERR_SYS_NOT_PERM;
-  g_adec_mtx.lock();
+  std::lock_guard<std::mutex> guard(g_adec_mtx);
+  auto &channel = g_adec_chns[AdecChn];
 
-  if (g_adec_chns[AdecChn].status != CHN_STATUS_CLOSED) {
-    g_adec_mtx.unlock();
-    return -RK_ERR_AI_BUSY;
-  }
-
-  memcpy(&g_adec_chns[AdecChn].adec_attr.attr, pstAttr,
-         sizeof(ADEC_CHN_ATTR_S));
-  g_adec_chns[AdecChn].status = CHN_STATUS_READY;
+  if (channel.status != CHN_STATUS_CLOSED)
+    return -RK_ERR_ADEC_BUSY;
 
   RK_U32 channels = 0;
   RK_U32 sample_rate = 0;
-  CODEC_TYPE_E codec_type = g_adec_chns[AdecChn].adec_attr.attr.enCodecType;
+  CODEC_TYPE_E codec_type = pstAttr->enCodecType;
   switch (codec_type) {
   case RK_CODEC_TYPE_AAC:
     break;
   case RK_CODEC_TYPE_MP2:
     break;
   case RK_CODEC_TYPE_G711A:
-    channels = g_adec_chns[AdecChn].adec_attr.attr.stAdecG711A.u32Channels;
-    sample_rate = g_adec_chns[AdecChn].adec_attr.attr.stAdecG711A.u32SampleRate;
+    channels = pstAttr->stAdecG711A.u32Channels;
+    sample_rate = pstAttr->stAdecG711A.u32SampleRate;
     break;
   case RK_CODEC_TYPE_G711U:
-    channels = g_adec_chns[AdecChn].adec_attr.attr.stAdecG711U.u32Channels;
-    sample_rate = g_adec_chns[AdecChn].adec_attr.attr.stAdecG711U.u32SampleRate;
+    channels = pstAttr->stAdecG711U.u32Channels;
+    sample_rate = pstAttr->stAdecG711U.u32SampleRate;
     break;
   case RK_CODEC_TYPE_G726:
     break;
   default:
-    g_adec_mtx.unlock();
     return -RK_ERR_ADEC_CODEC_NOT_SUPPORT;
   }
 
-  std::string flow_name;
   std::string flow_param;
   std::string dec_param;
 
-  flow_name = "audio_dec";
-  flow_param = "";
   PARAM_STRING_APPEND(flow_param, KEY_NAME, "ffmpeg_aud");
 
-  dec_param = "";
   PARAM_STRING_APPEND(dec_param, KEY_INPUTDATATYPE, CodecToString(codec_type));
   PARAM_STRING_APPEND_TO(dec_param, KEY_CHANNELS, channels);
   PARAM_STRING_APPEND_TO(dec_param, KEY_SAMPLE_RATE, sample_rate);
 
   flow_param = easymedia::JoinFlowParam(flow_param, 1, dec_param);
-  g_adec_chns[AdecChn].rkmedia_flow = easymedia::REFLECTOR(
-      Flow)::Create<easymedia::Flow>(flow_name.c_str(), flow_param.c_str());
-  if (!g_adec_chns[AdecChn].rkmedia_flow) {
-    g_adec_mtx.unlock();
+  channel.rkmedia_flow = easymedia::REFLECTOR(
+      Flow)::Create<easymedia::Flow>("audio_dec", flow_param.c_str());
+  if (!channel.rkmedia_flow)
     return -RK_ERR_ADEC_BUSY;
-  }
-  RkmediaChnInitBuffer(&g_adec_chns[AdecChn]);
-  g_adec_chns[AdecChn].rkmedia_flow->SetOutputCallBack(&g_adec_chns[AdecChn],
-                                                       FlowOutputCallback);
-  g_adec_chns[AdecChn].status = CHN_STATUS_OPEN;
+  channel.adec_attr.attr = *pstAttr;
+  RkmediaChnInitBuffer(&channel);
+  channel.rkmedia_flow->SetOutputCallBack(&channel, FlowOutputCallback);
+  channel.status = CHN_STATUS_OPEN;
 
-  g_adec_mtx.unlock();
   return RK_ERR_SYS_OK;
 }
 
 RK_S32 RK_MPI_ADEC_DestroyChn(ADEC_CHN AdecChn) {
   if ((AdecChn < 0) || (AdecChn >= ADEC_MAX_CHN_NUM))
-    return RK_ERR_ADEC_INVALID_CHNID;
+    return -RK_ERR_ADEC_INVALID_CHNID;
 
-  g_adec_mtx.lock();
-  if (g_adec_chns[AdecChn].status == CHN_STATUS_BIND) {
-    g_adec_mtx.unlock();
+  std::lock_guard<std::mutex> guard(g_adec_mtx);
+  auto &channel = g_adec_chns[AdecChn];
+  if (channel.status == CHN_STATUS_BIND) {
     return -RK_ERR_ADEC_BUSY;
   }
 
-  g_adec_chns[AdecChn].rkmedia_flow.reset();
-  RkmediaChnClearBuffer(&g_adec_chns[AdecChn]);
-  g_adec_chns[AdecChn].status = CHN_STATUS_CLOSED;
-  g_adec_mtx.unlock();
+  channel.rkmedia_flow.reset();
+  channel.out_cb = nullptr;
+  RkmediaChnClearBuffer(&channel);
+  channel.status = CHN_STATUS_CLOSED;
 
   return RK_ERR_SYS_OK;
 }

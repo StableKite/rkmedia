@@ -36,6 +36,21 @@ the results, compares pixel and sample data, and verifies frame timing at
 30000/1001 fps with a 100 ms audio delay. The FFmpeg libraries for RKMedia
 are selected using pkg-config. Use a fresh build directory per SDK.
 
+The `audio_c` and `audio_flow` tests use FFmpeg with `FLOW`, `ENCODER`
+and `DECODER` enabled. They cover G.711 A-law and μ-law, timestamps,
+pollable output, failed channel creation followed by retry, buffer pools and
+short AAC input. Invalid destroy calls return a negative channel error.
+Duplicate creation returns the matching AENC or ADEC busy code. The channel
+stays available after a rejected configuration.
+
+The `ffmpeg` test also requires `FILTER`. AAC timestamps include encoder
+priming. At 48 kHz the first native AAC packet precedes the first input
+timestamp by about 21.33 ms. The decoder accepts ADTS input with or without
+padding. Direct decoder calls advance the input view when part of a buffer
+was consumed. On `-EAGAIN`, drain output and retry the same input without
+altering it. The asynchronous decoder uses its own view so other consumers
+retain the original position and length.
+
 On Linux, `logging` checks live level changes, concurrent API access and
 descriptor cleanup. `LOG_INIT` starts at most one monitor per process.
 `LOG_DEINIT` wakes and joins it. The default control file is `/tmp/loglevel`.
