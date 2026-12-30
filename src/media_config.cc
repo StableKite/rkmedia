@@ -4,8 +4,9 @@
 
 #include "media_config.h"
 
+#include <climits>
 #include <cmath>
-#include <sstream>
+#include <cstring>
 #include <strings.h>
 
 #include "encoder.h"
@@ -39,45 +40,27 @@ const char *ConvertRcMode(const std::string &s) {
   return convert2constchar(s, rc_mode_strings, ARRAY_ELEMS(rc_mode_strings));
 }
 
-static int ParseMediaConfigFps(std::map<std::string, std::string> &params,
-                               VideoConfig &vid_cfg) {
-  std::string value = params[KEY_FPS];
-  char *num = NULL;
-  char *den = NULL;
-
-  if (value.empty()) {
-    RKMEDIA_LOGE("MediaCfg: fps: KEY_FPS is null!\n");
-    return -1;
-  }
-  num = strtok((char *)value.c_str(), "/");
-  den = strtok(NULL, "/");
-  if (!num || !den || (strlen(num) > 2) || (strlen(den) > 2)) {
-    RKMEDIA_LOGE("MediaCfg: fps: KEY_FPS=%s is invalid!\n", value.c_str());
-    return -1;
-  }
-  vid_cfg.frame_rate = std::atoi(num);
-  vid_cfg.frame_rate_den = std::atoi(den);
-
-  value = params[KEY_FPS_IN];
-  if (value.empty()) {
-    RKMEDIA_LOGE("MediaCfg: fps: KEY_FPS_IN is null!\n");
-    return -1;
-  }
-  num = strtok((char *)value.c_str(), "/");
-  den = strtok(NULL, "/");
-  if (!num || !den || (strlen(num) > 2) || (strlen(den) > 2)) {
-    RKMEDIA_LOGE("MediaCfg: fps: KEY_FPS_IN(%s) is null!\n", value.c_str());
-    return -1;
-  }
-
-  vid_cfg.frame_in_rate = std::atoi(num);
-  vid_cfg.frame_in_rate_den = std::atoi(den);
-
-  return 0;
+static bool ParseRate(const std::string &text, int &num, int &den) {
+  const auto slash = text.find('/');
+  if (slash == std::string::npos || !ParseInt(text.substr(0, slash), num) ||
+      !ParseInt(text.substr(slash + 1), den) || num < 0 || den < 0)
+    return false;
+  // A zero-initialized denominator historically meant an integer rate.
+  // Leave 0/0 intact for encoders that supply their own default.
+  if (num && !den)
+    den = 1;
+  return true;
 }
 
-bool ParseMediaConfigFromMap(std::map<std::string, std::string> &params,
-                             MediaConfig &mc) {
+static bool OptionalInt(const std::string &text, int &value) {
+  if (!text.empty())
+    return ParseInt(text, value);
+  value = 0;
+  return true;
+}
+
+static bool ParseConfig(std::map<std::string, std::string> &params,
+                        MediaConfig &mc) {
   std::string value = params[KEY_OUTPUTDATATYPE];
   if (value.empty()) {
     RKMEDIA_LOGE("%s: miss %s\n", __func__, KEY_OUTPUTDATATYPE);
@@ -100,11 +83,12 @@ bool ParseMediaConfigFromMap(std::map<std::string, std::string> &params,
   if (image_in || video_in) {
     if (!ParseImageInfoFromMap(params, info))
       return false;
-    ImageConfig &img_cfg = mc.img_cfg;
-    GET_STRING_TO_INT(img_cfg.rect_info.x, params, KEY_RECT_X, 0);
-    GET_STRING_TO_INT(img_cfg.rect_info.y, params, KEY_RECT_Y, 0);
-    GET_STRING_TO_INT(img_cfg.rect_info.w, params, KEY_RECT_W, 0);
-    GET_STRING_TO_INT(img_cfg.rect_info.h, params, KEY_RECT_H, 0);
+    ImageConfig &img_cfg = video_in ? mc.vid_cfg.image_cfg : mc.img_cfg;
+    if (!OptionalInt(params[KEY_RECT_X], img_cfg.rect_info.x) ||
+        !OptionalInt(params[KEY_RECT_Y], img_cfg.rect_info.y) ||
+        !OptionalInt(params[KEY_RECT_W], img_cfg.rect_info.w) ||
+        !OptionalInt(params[KEY_RECT_H], img_cfg.rect_info.h))
+      return false;
   } else {
     // audio
     AudioConfig &aud_cfg = mc.aud_cfg;
@@ -117,7 +101,8 @@ bool ParseMediaConfigFromMap(std::map<std::string, std::string> &params,
     char *end = nullptr;
     errno = 0;
     aud_cfg.quality = std::strtof(value.c_str(), &end);
-    if (errno || !ParsedEntireValue(value, end) || !std::isfinite(aud_cfg.quality))
+    if (errno || !ParsedEntireValue(value, end) ||
+        !std::isfinite(aud_cfg.quality))
       return false;
     aud_cfg.codec_type = codec_type;
     mc.type = Type::Audio;
@@ -126,37 +111,43 @@ bool ParseMediaConfigFromMap(std::map<std::string, std::string> &params,
   if (image_in) {
     ImageConfig &img_cfg = mc.img_cfg;
     img_cfg.image_info = info;
-    GET_STRING_TO_INT(img_cfg.qfactor, params, KEY_JPEG_QFACTOR, 0)
+    if (!OptionalInt(params[KEY_JPEG_QFACTOR], img_cfg.qfactor))
+      return false;
     img_cfg.codec_type = codec_type;
     mc.type = Type::Image;
 
-    // for pass "rotation" info frome video_config
+    // The existing JPEG control path reads rotation from the video config.
     VideoConfig &vid_cfg = mc.vid_cfg;
-    GET_STRING_TO_INT(vid_cfg.rotation, params, KEY_ROTATION, 0)
+    if (!OptionalInt(params[KEY_ROTATION], vid_cfg.rotation))
+      return false;
   } else if (video_in) {
     VideoConfig &vid_cfg = mc.vid_cfg;
     ImageConfig &img_cfg = vid_cfg.image_cfg;
     img_cfg.image_info = info;
     img_cfg.codec_type = codec_type;
-    GET_STRING_TO_INT(img_cfg.qfactor, params, KEY_JPEG_QFACTOR, 0)
-    GET_STRING_TO_INT(vid_cfg.qp_init, params, KEY_COMPRESS_QP_INIT, 0)
-    GET_STRING_TO_INT(vid_cfg.qp_step, params, KEY_COMPRESS_QP_STEP, 0)
-    GET_STRING_TO_INT(vid_cfg.qp_min, params, KEY_COMPRESS_QP_MIN, 0)
-    GET_STRING_TO_INT(vid_cfg.qp_max, params, KEY_COMPRESS_QP_MAX, 0)
-    GET_STRING_TO_INT(vid_cfg.bit_rate, params, KEY_COMPRESS_BITRATE, 0)
-    GET_STRING_TO_INT(vid_cfg.bit_rate_min, params, KEY_COMPRESS_BITRATE_MIN, 0)
-    GET_STRING_TO_INT(vid_cfg.bit_rate_max, params, KEY_COMPRESS_BITRATE_MAX, 0)
-    GET_STRING_TO_INT(vid_cfg.qp_max_i, params, KEY_COMPRESS_QP_MAX_I, 0)
-    GET_STRING_TO_INT(vid_cfg.qp_min_i, params, KEY_COMPRESS_QP_MIN_I, 0)
-    GET_STRING_TO_INT(vid_cfg.trans_8x8, params, KEY_H264_TRANS_8x8, 0)
-    GET_STRING_TO_INT(vid_cfg.level, params, KEY_LEVEL, 0)
-    GET_STRING_TO_INT(vid_cfg.gop_size, params, KEY_VIDEO_GOP, 0)
-    GET_STRING_TO_INT(vid_cfg.profile, params, KEY_PROFILE, 0)
-    GET_STRING_TO_INT(vid_cfg.full_range, params, KEY_FULL_RANGE, 0)
-    GET_STRING_TO_INT(vid_cfg.ref_frm_cfg, params, KEY_REF_FRM_CFG, 0)
-    GET_STRING_TO_INT(vid_cfg.rotation, params, KEY_ROTATION, 0)
+    if (!OptionalInt(params[KEY_JPEG_QFACTOR], img_cfg.qfactor) ||
+        !OptionalInt(params[KEY_COMPRESS_QP_INIT], vid_cfg.qp_init) ||
+        !OptionalInt(params[KEY_COMPRESS_QP_STEP], vid_cfg.qp_step) ||
+        !OptionalInt(params[KEY_COMPRESS_QP_MIN], vid_cfg.qp_min) ||
+        !OptionalInt(params[KEY_COMPRESS_QP_MAX], vid_cfg.qp_max) ||
+        !OptionalInt(params[KEY_COMPRESS_BITRATE], vid_cfg.bit_rate) ||
+        !OptionalInt(params[KEY_COMPRESS_BITRATE_MIN], vid_cfg.bit_rate_min) ||
+        !OptionalInt(params[KEY_COMPRESS_BITRATE_MAX], vid_cfg.bit_rate_max) ||
+        !OptionalInt(params[KEY_COMPRESS_QP_MAX_I], vid_cfg.qp_max_i) ||
+        !OptionalInt(params[KEY_COMPRESS_QP_MIN_I], vid_cfg.qp_min_i) ||
+        !OptionalInt(params[KEY_H264_TRANS_8x8], vid_cfg.trans_8x8) ||
+        !OptionalInt(params[KEY_LEVEL], vid_cfg.level) ||
+        !OptionalInt(params[KEY_VIDEO_GOP], vid_cfg.gop_size) ||
+        !OptionalInt(params[KEY_PROFILE], vid_cfg.profile) ||
+        !OptionalInt(params[KEY_FULL_RANGE], vid_cfg.full_range) ||
+        !OptionalInt(params[KEY_REF_FRM_CFG], vid_cfg.ref_frm_cfg) ||
+        !OptionalInt(params[KEY_ROTATION], vid_cfg.rotation))
+      return false;
 
-    if (ParseMediaConfigFps(params, vid_cfg) < 0)
+    if (!ParseRate(params[KEY_FPS], vid_cfg.frame_rate,
+                   vid_cfg.frame_rate_den) ||
+        !ParseRate(params[KEY_FPS_IN], vid_cfg.frame_in_rate,
+                   vid_cfg.frame_in_rate_den))
       return false;
 
     const std::string rc_q = params[KEY_COMPRESS_RC_QUALITY];
@@ -176,68 +167,63 @@ bool ParseMediaConfigFromMap(std::map<std::string, std::string> &params,
   return true;
 }
 
-// roi_regions:(x,x,x,x,x,x,x,x,x)(x,x,x,x,x,x,x,x,x)...
-std::vector<EncROIRegion> StringToRoiRegions(const std::string &str_regions) {
-  std::vector<EncROIRegion> ret;
-  const char *start = nullptr;
-  if (str_regions.empty())
-    return ret;
+bool ParseMediaConfigFromMap(std::map<std::string, std::string> &params,
+                             MediaConfig &mc) {
+  MediaConfig parsed = {};
+  if (!ParseConfig(params, parsed))
+    return false;
+  mc = parsed;
+  return true;
+}
 
-  start = str_regions.c_str();
-  while (start) {
-    EncROIRegion region = {0, 0, 0, 0, 0, 0, 0, 0, 0};
-    start = strstr(start, "(");
-    if (!start)
-      break;
-    const char *end = strstr(start, ")");
-    if (!end) {
-      RKMEDIA_LOGE("RoiRegions string is invalid! Value:%s\n",
-                   str_regions.c_str());
-      break;
+// Each ROI has nine fields. Reject an invalid list as a whole, before
+// narrowing coordinates and signed QP values to the public field widths.
+std::vector<EncROIRegion> StringToRoiRegions(const std::string &text) {
+  std::vector<EncROIRegion> result;
+  auto pos = text.find_first_not_of(" \t\r\n");
+  while (pos != std::string::npos) {
+    if (text[pos++] != '(')
+      return {};
+    int fields[9];
+    for (int i = 0; i < 9; ++i) {
+      auto end = text.find(i == 8 ? ')' : ',', pos);
+      if (end == std::string::npos ||
+          !ParseInt(text.substr(pos, end - pos), fields[i]))
+        return {};
+      if (i == 5) {
+        if (fields[i] < INT16_MIN || fields[i] > INT16_MAX)
+          return {};
+      } else if (fields[i] < 0 ||
+                 fields[i] > (i < 7 ? UINT16_MAX : UINT8_MAX)) {
+        return {};
+      }
+      pos = end + 1;
     }
-
-    int commas_cnt = 0;
-    const char *commas_str = start;
-    while (commas_str && (commas_str < end)) {
-      commas_str = strstr(commas_str, ",");
-      if (!commas_str)
-        break;
-      else if (commas_str < end)
-        commas_cnt++;
-      commas_str++;
-    }
-
-    if (commas_cnt != 8) {
-      RKMEDIA_LOGE("RoiRegions string is invalid! Value:%s\n",
-                   str_regions.c_str());
-      break;
-    }
-    int x, y, w, h, intra, quality, qp_area_idx, area_map_en, abs_qp_en;
-    int r = sscanf(start, "(%d,%d,%d,%d,%d,%d,%d,%d,%d)", &x, &y, &w, &h,
-                   &intra, &quality, &qp_area_idx, &area_map_en, &abs_qp_en);
-    if (r != 9) {
-      RKMEDIA_LOGE("Fail to sscanf(ret=%d) : %m\n", r);
-      ret.clear();
-      return ret;
-    }
-    region.x = (uint16_t)x;
-    region.y = (uint16_t)y;
-    region.w = (uint16_t)w;
-    region.h = (uint16_t)h;
-    region.intra = (uint16_t)intra;
-    region.quality = (int16_t)quality;
-    region.qp_area_idx = (uint16_t)qp_area_idx;
-    region.area_map_en = (uint8_t)area_map_en;
-    region.abs_qp_en = (uint8_t)abs_qp_en;
-    ret.push_back(std::move(region));
-    start = end;
+    EncROIRegion region = {};
+    region.x = fields[0];
+    region.y = fields[1];
+    region.w = fields[2];
+    region.h = fields[3];
+    region.intra = fields[4];
+    region.quality = fields[5];
+    region.qp_area_idx = fields[6];
+    region.area_map_en = fields[7];
+    region.abs_qp_en = fields[8];
+    result.push_back(region);
+    pos = text.find_first_not_of(" \t\r\n,", pos);
   }
-
-  return ret;
+  return result;
 }
 
 std::string to_param_string(const ImageConfig &img_cfg) {
   std::string ret = to_param_string(img_cfg.image_info);
+  const auto &rect = img_cfg.rect_info;
+  if (rect.x || rect.y || rect.w || rect.h) {
+    PARAM_STRING_APPEND_TO(ret, KEY_RECT_X, rect.x);
+    PARAM_STRING_APPEND_TO(ret, KEY_RECT_Y, rect.y);
+    PARAM_STRING_APPEND_TO(ret, KEY_RECT_W, rect.w);
+    PARAM_STRING_APPEND_TO(ret, KEY_RECT_H, rect.h);
+  }
   PARAM_STRING_APPEND_TO(ret, KEY_JPEG_QFACTOR, img_cfg.qfactor);
   PARAM_STRING_APPEND_TO(ret, KEY_CODECTYPE, img_cfg.codec_type);
   return ret;
@@ -253,19 +239,13 @@ std::string to_param_string(const VideoConfig &vid_cfg) {
   PARAM_STRING_APPEND_TO(ret, KEY_COMPRESS_BITRATE, vid_cfg.bit_rate);
   PARAM_STRING_APPEND_TO(ret, KEY_COMPRESS_BITRATE_MAX, vid_cfg.bit_rate_max);
   PARAM_STRING_APPEND_TO(ret, KEY_COMPRESS_BITRATE_MIN, vid_cfg.bit_rate_min);
-  std::stringstream str_stream;
-  std::string fps;
-  str_stream << vid_cfg.frame_rate;
-  str_stream << "/";
-  str_stream << vid_cfg.frame_rate_den;
-  str_stream >> fps;
-  PARAM_STRING_APPEND(ret, KEY_FPS, fps);
-  str_stream.clear();
-  str_stream << vid_cfg.frame_in_rate;
-  str_stream << "/";
-  str_stream << vid_cfg.frame_in_rate_den;
-  str_stream >> fps;
-  PARAM_STRING_APPEND(ret, KEY_FPS_IN, fps);
+  const auto rate = [](int num, int den) {
+    return std::to_string(num) + "/" + std::to_string(num && !den ? 1 : den);
+  };
+  PARAM_STRING_APPEND(ret, KEY_FPS,
+                      rate(vid_cfg.frame_rate, vid_cfg.frame_rate_den));
+  PARAM_STRING_APPEND(ret, KEY_FPS_IN,
+                      rate(vid_cfg.frame_in_rate, vid_cfg.frame_in_rate_den));
   PARAM_STRING_APPEND_TO(ret, KEY_LEVEL, vid_cfg.level);
   PARAM_STRING_APPEND_TO(ret, KEY_VIDEO_GOP, vid_cfg.gop_size);
   PARAM_STRING_APPEND_TO(ret, KEY_PROFILE, vid_cfg.profile);
@@ -323,143 +303,102 @@ std::string to_param_string(const MediaConfig &mc,
 
 std::string get_video_encoder_config_string(const ImageInfo &info,
                                             const VideoEncoderCfg &cfg) {
-  if (!info.width || !info.height || (info.pix_fmt >= PIX_FMT_NB) ||
-      (info.pix_fmt <= PIX_FMT_NONE)) {
-    RKMEDIA_LOGE("%s image info is wrong!\n", __func__);
-    return NULL;
-  }
+  if (!cfg.type || !*cfg.type || info.width <= 0 || info.height <= 0 ||
+      info.vir_width < info.width || info.vir_height < info.height ||
+      !CalPixFmtSize(info) || cfg.max_bps > INT_MAX)
+    return {};
+  const auto codec = StringToCodecType(cfg.type);
+  if (codec != CODEC_TYPE_H264 && codec != CODEC_TYPE_H265 &&
+      codec != CODEC_TYPE_JPEG)
+    return {};
+  if ((cfg.rc_quality && !ConvertRcQuality(cfg.rc_quality)) ||
+      (cfg.rc_mode && !ConvertRcMode(cfg.rc_mode)))
+    return {};
 
-  if (StringToCodecType(cfg.type) < 0) {
-    RKMEDIA_LOGE("%s not support enc type:%s!\n", __func__, cfg.type);
-    return NULL;
-  }
-
-  if (cfg.rc_quality && strcmp(cfg.rc_quality, KEY_HIGHEST) &&
-      strcmp(cfg.rc_quality, KEY_HIGHER) && strcmp(cfg.rc_quality, KEY_HIGH) &&
-      strcmp(cfg.rc_quality, KEY_MEDIUM) && strcmp(cfg.rc_quality, KEY_LOW) &&
-      strcmp(cfg.rc_quality, KEY_LOWER) && strcmp(cfg.rc_quality, KEY_LOWEST)) {
-    RKMEDIA_LOGE("%s rc_quality is invalid!"
-                 "should be [KEY_LOWEST, KEY_HIGHEST]\n",
-                 __func__);
-    return NULL;
-  }
-
-  if (cfg.rc_mode && strcmp(cfg.rc_mode, KEY_VBR) &&
-      strcmp(cfg.rc_mode, KEY_CBR) && strcmp(cfg.rc_mode, KEY_AVBR) &&
-      strcmp(cfg.rc_mode, KEY_FIXQP)) {
-    RKMEDIA_LOGE("%s rc_mode(%s) is invalid!\n", __func__, cfg.rc_mode);
-    return NULL;
-  }
-
-  MediaConfig enc_config = {};
-  memset(&enc_config, 0, sizeof(enc_config));
-  VideoConfig &vid_cfg = enc_config.vid_cfg;
-  ImageConfig &img_cfg = vid_cfg.image_cfg;
-  img_cfg.image_info.pix_fmt = info.pix_fmt;
-  img_cfg.image_info.width = info.width;
-  img_cfg.image_info.height = info.height;
-  img_cfg.image_info.vir_width = info.vir_width;
-  img_cfg.image_info.vir_height = info.vir_height;
-  img_cfg.codec_type = StringToCodecType(cfg.type);
-
-  if (cfg.fps)
-    vid_cfg.frame_rate = vid_cfg.frame_in_rate = cfg.fps;
-  else {
-    vid_cfg.frame_rate = vid_cfg.frame_in_rate = 30;
-    RKMEDIA_LOGI("%s: frame rate use defalut value:30\n", __func__);
-  }
-
-  vid_cfg.gop_size = cfg.gop;
-
-  if (cfg.max_bps) {
-    vid_cfg.bit_rate_max = cfg.max_bps;
-  } else {
-    int den, num;
+  MediaConfig config = {};
+  auto &video = config.vid_cfg;
+  video.image_cfg.image_info = info;
+  video.image_cfg.codec_type = codec;
+  video.frame_rate = video.frame_in_rate = cfg.fps ? cfg.fps : 30;
+  video.frame_rate_den = video.frame_in_rate_den = 1;
+  video.gop_size = cfg.gop;
+  video.profile = cfg.profile;
+  video.level = cfg.enc_levle;
+  video.bit_rate_max = cfg.max_bps;
+  if (!cfg.max_bps) {
+    int num, den;
     GetPixFmtNumDen(info.pix_fmt, num, den);
-    int wh_product = info.width * info.height;
-    if (wh_product > 2073600)
-      vid_cfg.bit_rate_max = wh_product * vid_cfg.frame_rate * num / den / 20;
-    else if (wh_product > 921600)
-      vid_cfg.bit_rate_max = wh_product * vid_cfg.frame_rate * num / den / 17;
-    else if (wh_product > 101376)
-      vid_cfg.bit_rate_max = wh_product * vid_cfg.frame_rate * num / den / 15;
-    else
-      vid_cfg.bit_rate_max = wh_product * vid_cfg.frame_rate * num / den / 8;
-    RKMEDIA_LOGI("%s: maxbps use defalut value:%d\n", __func__,
-                 vid_cfg.bit_rate_max);
+    const int64_t pixels = int64_t{info.width} * info.height;
+    const int ratio = pixels > 2073600  ? 20
+                      : pixels > 921600 ? 17
+                      : pixels > 101376 ? 15
+                                        : 8;
+    const int64_t rate = pixels * video.frame_rate * num / den / ratio;
+    if (rate <= 0 || rate > INT_MAX)
+      return {};
+    video.bit_rate_max = static_cast<int>(rate);
   }
-
-  vid_cfg.rc_quality = cfg.rc_quality;
-  vid_cfg.rc_mode = cfg.rc_mode;
-
-  std::string enc_param = "";
-  enc_param.append(easymedia::to_param_string(enc_config, cfg.type));
-  return enc_param;
+  video.rc_quality = cfg.rc_quality;
+  video.rc_mode = cfg.rc_mode;
+  return to_param_string(config, cfg.type);
 }
+
+namespace {
+
+// The control request can outlive the caller. ParameterBuffer owns its payload
+// and frees it with free(), including when the flow rejects the request.
+int SendData(const std::shared_ptr<Flow> &flow, uint32_t change,
+             const void *data, size_t size, bool terminate = false) {
+  if (!flow || (size && !data))
+    return -EINVAL;
+  auto param = std::make_shared<ParameterBuffer>(0);
+  if (size) {
+    auto copy = static_cast<uint8_t *>(malloc(size + (terminate ? 1 : 0)));
+    if (!copy)
+      return -ENOMEM;
+    memcpy(copy, data, size);
+    if (terminate)
+      copy[size] = 0;
+    param->SetPtr(copy, size);
+  }
+  return flow->Control(change, &param);
+}
+
+int SendValue(const std::shared_ptr<Flow> &flow, uint32_t change, int value) {
+  if (!flow)
+    return -EINVAL;
+  auto param = std::make_shared<ParameterBuffer>(0);
+  param->SetValue(value);
+  return flow->Control(change, &param);
+}
+
+} // namespace
 
 int video_encoder_set_bps(std::shared_ptr<Flow> &enc_flow, unsigned int target,
                           unsigned int min, unsigned int max) {
-  if (!enc_flow)
+  if (target > INT_MAX || min > INT_MAX || max > INT_MAX)
     return -EINVAL;
-
-  auto pbuff = std::make_shared<ParameterBuffer>(0);
-  int *bps_array = (int *)malloc(3 * sizeof(int));
-  bps_array[0] = min;
-  bps_array[1] = target;
-  bps_array[2] = max;
-
-  pbuff->SetPtr(bps_array, 3 * sizeof(int));
-  enc_flow->Control(VideoEncoder::kBitRateChange, &pbuff);
-
-  return 0;
+  const int rates[] = {static_cast<int>(min), static_cast<int>(target),
+                       static_cast<int>(max)};
+  return SendData(enc_flow, VideoEncoder::kBitRateChange, rates, sizeof(rates));
 }
 
 int video_encoder_set_rc_quality(std::shared_ptr<Flow> &enc_flow,
                                  const char *rc_quality) {
-  if (!enc_flow || !rc_quality)
+  const char *quality = rc_quality ? ConvertRcQuality(rc_quality) : nullptr;
+  if (!quality)
     return -EINVAL;
-
-  if (strcmp(rc_quality, KEY_HIGHEST) && strcmp(rc_quality, KEY_HIGHER) &&
-      strcmp(rc_quality, KEY_HIGH) && strcmp(rc_quality, KEY_MEDIUM) &&
-      strcmp(rc_quality, KEY_LOW) && strcmp(rc_quality, KEY_LOWER) &&
-      strcmp(rc_quality, KEY_LOWEST)) {
-    RKMEDIA_LOGE("%s rc_quality:%s is invalid! "
-                 "should be [KEY_LOWEST, KEY_HIGHEST]\n",
-                 __func__, rc_quality);
-    return -EINVAL;
-  }
-
-  auto pbuff = std::make_shared<ParameterBuffer>(0);
-  int str_len = strlen(rc_quality);
-  char *quality = (char *)malloc(str_len + 1);
-  memcpy(quality, rc_quality, strlen(rc_quality));
-  quality[str_len] = '\0';
-  pbuff->SetPtr(quality, strlen(rc_quality));
-  enc_flow->Control(VideoEncoder::kRcQualityChange, &pbuff);
-
-  return 0;
+  return SendData(enc_flow, VideoEncoder::kRcQualityChange, quality,
+                  strlen(quality), true);
 }
 
 int video_encoder_set_rc_mode(std::shared_ptr<Flow> &enc_flow,
                               const char *rc_mode) {
-  if (!enc_flow || !rc_mode)
+  const char *mode = rc_mode ? ConvertRcMode(rc_mode) : nullptr;
+  if (!mode)
     return -EINVAL;
-
-  if (strcmp(rc_mode, KEY_VBR) && strcmp(rc_mode, KEY_CBR) &&
-      strcmp(rc_mode, KEY_AVBR) && strcmp(rc_mode, KEY_FIXQP)) {
-    RKMEDIA_LOGE("%s rc_mode(%s) is invalid!\n", __func__, rc_mode);
-    return -EINVAL;
-  }
-
-  auto pbuff = std::make_shared<ParameterBuffer>(0);
-  int str_len = strlen(rc_mode);
-  char *mode = (char *)malloc(str_len + 1);
-  memcpy(mode, rc_mode, strlen(rc_mode));
-  mode[str_len] = '\0';
-  pbuff->SetPtr(mode, strlen(rc_mode));
-  enc_flow->Control(VideoEncoder::kRcModeChange, &pbuff);
-
-  return 0;
+  return SendData(enc_flow, VideoEncoder::kRcModeChange, mode, strlen(mode),
+                  true);
 }
 
 int video_encoder_set_qp(std::shared_ptr<Flow> &enc_flow, VideoEncoderQp &qps) {
@@ -483,180 +422,105 @@ int video_encoder_set_qp(std::shared_ptr<Flow> &enc_flow, VideoEncoderQp &qps) {
     return -EINVAL;
   }
 
-  if (!qps.qp_step || (qps.qp_step > (qps.qp_max - qps.qp_min))) {
+  if (qps.qp_step <= 0 || (qps.qp_step > (qps.qp_max - qps.qp_min))) {
     RKMEDIA_LOGE("qp_step should be within (0, qp_max - qp_min]\n");
     return -EINVAL;
   }
 
-  auto pbuff = std::make_shared<ParameterBuffer>(0);
-  VideoEncoderQp *qp_struct = (VideoEncoderQp *)malloc(sizeof(VideoEncoderQp));
-  memcpy(qp_struct, &qps, sizeof(VideoEncoderQp));
-  pbuff->SetPtr(qp_struct, sizeof(VideoEncoderQp));
-  enc_flow->Control(VideoEncoder::kQPChange, &pbuff);
-
-  return 0;
+  return SendData(enc_flow, VideoEncoder::kQPChange, &qps, sizeof(qps));
 }
 
 int jpeg_encoder_set_qfactor(std::shared_ptr<Flow> &enc_flow, int qfactor) {
-  if (!enc_flow)
+  if (qfactor < 1 || qfactor > 99)
     return -EINVAL;
-
-  if ((qfactor > 99) || (qfactor < 1)) {
-    RKMEDIA_LOGE("%s: qfactor should be within [1, 99]\n", __func__);
-    return -EINVAL;
-  }
-
-  auto pbuff = std::make_shared<ParameterBuffer>(0);
-  pbuff->SetValue(qfactor);
-  enc_flow->Control(VideoEncoder::kQPChange, &pbuff);
-
-  return 0;
+  return SendValue(enc_flow, VideoEncoder::kQPChange, qfactor);
 }
 
 int video_encoder_force_idr(std::shared_ptr<Flow> &enc_flow) {
-  if (!enc_flow)
-    return -EINVAL;
-
-  auto pbuff = std::make_shared<ParameterBuffer>(0);
-  enc_flow->Control(VideoEncoder::kForceIdrFrame, &pbuff);
-
-  return 0;
+  return SendValue(enc_flow, VideoEncoder::kForceIdrFrame, 0);
 }
 
 int video_encoder_set_fps(std::shared_ptr<Flow> &enc_flow, uint8_t out_num,
                           uint8_t out_den, uint8_t in_num, uint8_t in_den) {
-  if (!enc_flow)
+  if (!out_num || out_num > 120 || !out_den || out_den > 16 || in_num > 120 ||
+      in_den > 16 || (!in_num != !in_den))
     return -EINVAL;
-
-  if (!out_den || !out_num || (out_den > 16) || (out_num > 120) ||
-      (in_den > 16) || (in_num > 120)) {
-    RKMEDIA_LOGE("fps(%d/%d) is invalid! num:[1,120], den:[1, 16].\n", out_num,
-                 out_den);
-    return -EINVAL;
-  }
-
-  auto pbuff = std::make_shared<ParameterBuffer>(0);
-  uint8_t *fps_array = (uint8_t *)malloc(4 * sizeof(uint8_t));
-  fps_array[0] = in_num;
-  fps_array[1] = in_den;
-  fps_array[2] = out_num;
-  fps_array[3] = out_den;
-
-  pbuff->SetPtr(fps_array, 4);
-  enc_flow->Control(VideoEncoder::kFrameRateChange, &pbuff);
-
-  return 0;
+  const uint8_t rates[] = {in_num, in_den, out_num, out_den};
+  return SendData(enc_flow, VideoEncoder::kFrameRateChange, rates,
+                  sizeof(rates));
 }
 
-// input palette should be yuva formate.
 int video_encoder_set_osd_plt(std::shared_ptr<Flow> &enc_flow,
                               const uint32_t *yuv_plt) {
-  if (!enc_flow)
-    return -EINVAL;
-
-  uint32_t *plt = (uint32_t *)malloc(256 * sizeof(uint32_t));
-  memcpy(plt, yuv_plt, 256 * sizeof(uint32_t));
-
-  auto pbuff = std::make_shared<ParameterBuffer>(0);
-  pbuff->SetPtr(plt, 256 * sizeof(uint32_t));
-  enc_flow->Control(VideoEncoder::kOSDPltChange, &pbuff);
-
-  return 0;
+  return SendData(enc_flow, VideoEncoder::kOSDPltChange, yuv_plt,
+                  256 * sizeof(uint32_t));
 }
 
 int video_encoder_set_gop_size(std::shared_ptr<Flow> &enc_flow, int gop) {
-  if (!enc_flow || (gop < 0))
+  if (gop < 0)
     return -EINVAL;
-
-  auto pbuff = std::make_shared<ParameterBuffer>(0);
-  pbuff->SetValue(gop);
-  enc_flow->Control(VideoEncoder::kGopChange, &pbuff);
-
-  return 0;
+  return SendValue(enc_flow, VideoEncoder::kGopChange, gop);
 }
 
 int video_encoder_set_osd_region(std::shared_ptr<Flow> &enc_flow,
                                  OsdRegionData *region_data, int plane_cnt) {
-  if (!enc_flow || !region_data)
+  if (!enc_flow || !region_data || plane_cnt < 0)
     return -EINVAL;
 
-  if (region_data->enable &&
-      ((region_data->width % 2) || (region_data->height % 2))) {
-    RKMEDIA_LOGE("osd region size must be a multiple of 2x2.");
-    return -EINVAL;
+  size_t bytes = 0;
+  if (region_data->enable) {
+    auto width = region_data->width;
+    auto height = region_data->height;
+    if (!width || !height || width % 2 || height % 2)
+      return -EINVAL;
+    // Cover regions carry color in the descriptor and have no bitmap.
+    if (region_data->region_type != REGION_TYPE_COVER_EX) {
+      if (!plane_cnt || !region_data->buffer ||
+          uint64_t{width} * height >
+              (INT_MAX - sizeof(OsdRegionData)) / plane_cnt)
+        return -EINVAL;
+      bytes = static_cast<size_t>(width) * height * plane_cnt;
+    }
   }
 
-  int buffer_size = region_data->width * region_data->height * plane_cnt;
-  OsdRegionData *rdata =
-      (OsdRegionData *)malloc(sizeof(OsdRegionData) + buffer_size);
-  memcpy((void *)rdata, (void *)region_data, sizeof(OsdRegionData));
-  if (buffer_size) {
-    rdata->buffer = (uint8_t *)rdata + sizeof(OsdRegionData);
-    memcpy(rdata->buffer, region_data->buffer, buffer_size);
+  auto param = std::make_shared<ParameterBuffer>(0);
+  auto copy =
+      static_cast<OsdRegionData *>(malloc(sizeof(OsdRegionData) + bytes));
+  if (!copy)
+    return -ENOMEM;
+  memcpy(copy, region_data, sizeof(*copy));
+  copy->buffer = nullptr;
+  if (bytes) {
+    copy->buffer = reinterpret_cast<uint8_t *>(copy + 1);
+    memcpy(copy->buffer, region_data->buffer, bytes);
   }
-
-  auto pbuff = std::make_shared<ParameterBuffer>(0);
-  pbuff->SetPtr(rdata, sizeof(OsdRegionData) + buffer_size);
-  enc_flow->Control(VideoEncoder::kOSDDataChange, &pbuff);
-
-  return 0;
+  param->SetPtr(copy, sizeof(*copy) + bytes);
+  return enc_flow->Control(VideoEncoder::kOSDDataChange, &param);
 }
 
 int video_encoder_set_move_detection(std::shared_ptr<Flow> &enc_flow,
                                      std::shared_ptr<Flow> &md_flow) {
-  int ret = 0;
-  void **rdata = (void **)malloc(sizeof(void *));
-  *rdata = md_flow.get();
-
-  auto pbuff = std::make_shared<ParameterBuffer>(0);
-  pbuff->SetPtr(rdata, sizeof(sizeof(void *)));
-  ret = enc_flow->Control(easymedia::VideoEncoder::kMoveDetectionFlow, &pbuff);
-
-  return ret;
+  auto ptr = md_flow.get();
+  return SendData(enc_flow, VideoEncoder::kMoveDetectionFlow, &ptr,
+                  sizeof(ptr));
 }
 
 int video_encoder_set_roi_regions(std::shared_ptr<Flow> &enc_flow,
                                   EncROIRegion *regions, int region_cnt) {
-  if (!enc_flow)
+  if (region_cnt < 0 ||
+      static_cast<size_t>(region_cnt) > INT_MAX / sizeof(EncROIRegion))
     return -EINVAL;
-
-  int rsize = 0;
-  void *rdata = NULL;
-  if (regions && region_cnt) {
-    rsize = sizeof(EncROIRegion) * region_cnt;
-    rdata = (void *)malloc(rsize);
-    memcpy(rdata, (void *)regions, rsize);
-  }
-  auto pbuff = std::make_shared<ParameterBuffer>(0);
-  pbuff->SetPtr(rdata, rsize);
-  enc_flow->Control(VideoEncoder::kROICfgChange, &pbuff);
-  return 0;
+  return SendData(enc_flow, VideoEncoder::kROICfgChange, regions,
+                  sizeof(EncROIRegion) * region_cnt);
 }
 
 int video_encoder_set_roi_regions(std::shared_ptr<Flow> &enc_flow,
                                   std::string roi_param) {
-  if (!enc_flow)
-    return -EINVAL;
-
   auto regions = StringToRoiRegions(roi_param);
-  int region_cnt = regions.size();
-  if (!region_cnt)
+  if (regions.empty() || regions.size() > INT_MAX)
     return -EINVAL;
-
-  EncROIRegion *rdata = NULL;
-  int rsize = sizeof(EncROIRegion) * region_cnt;
-  rdata = (EncROIRegion *)malloc(rsize);
-  if (!rdata)
-    return -EINVAL;
-
-  int i = 0;
-  for (auto iter : regions)
-    memcpy((void *)&rdata[i++], (void *)&iter, sizeof(EncROIRegion));
-
-  auto pbuff = std::make_shared<ParameterBuffer>(0);
-  pbuff->SetPtr(rdata, rsize);
-  enc_flow->Control(VideoEncoder::kROICfgChange, &pbuff);
-  return 0;
+  return video_encoder_set_roi_regions(enc_flow, regions.data(),
+                                       static_cast<int>(regions.size()));
 }
 
 int video_move_detect_set_rects(std::shared_ptr<Flow> &md_flow,
@@ -671,149 +535,69 @@ int video_move_detect_set_rects(std::shared_ptr<Flow> &md_flow,
   if (!md_flow)
     return -EINVAL;
   auto rects = StringToImageRect(rects_param);
-  if (rects.empty() || rects.size() > sizeof(MoveDetectEvent::data) /
-                                          sizeof(MoveDetecInfo))
+  if (rects.empty() ||
+      rects.size() > sizeof(MoveDetectEvent::data) / sizeof(MoveDetecInfo))
     return -EINVAL;
   return video_move_detect_set_rects(md_flow, rects.data(), rects.size());
 }
 
 int video_encoder_set_split(std::shared_ptr<Flow> &enc_flow, unsigned int mode,
                             unsigned int size) {
-  if (!enc_flow)
-    return -EINVAL;
-
-  uint32_t *param = (uint32_t *)malloc(2 * sizeof(uint32_t));
-  *param = mode;
-  *(param + 1) = size;
-  auto pbuff = std::make_shared<ParameterBuffer>(0);
-  pbuff->SetPtr(param, 2 * sizeof(uint32_t));
-  enc_flow->Control(VideoEncoder::kSplitChange, &pbuff);
-
-  return 0;
+  const uint32_t param[] = {mode, size};
+  return SendData(enc_flow, VideoEncoder::kSplitChange, param, sizeof(param));
 }
 
 int video_encoder_set_gop_mode(std::shared_ptr<Flow> &enc_flow,
                                EncGopModeParam *mode_params) {
-  if (!enc_flow || !mode_params)
-    return -EINVAL;
-
-  uint8_t *param = (uint8_t *)malloc(sizeof(EncGopModeParam));
-  if (!param)
-    return -ENOSPC;
-
-  memcpy(param, mode_params, sizeof(EncGopModeParam));
-  auto pbuff = std::make_shared<ParameterBuffer>(0);
-  pbuff->SetPtr(param, sizeof(EncGopModeParam));
-  enc_flow->Control(VideoEncoder::kGopModeChange, &pbuff);
-
-  return 0;
+  return SendData(enc_flow, VideoEncoder::kGopModeChange, mode_params,
+                  sizeof(*mode_params));
 }
 
 int video_encoder_set_avc_profile(std::shared_ptr<Flow> &enc_flow,
                                   int profile_idc, int level) {
-  if (!enc_flow)
+  if (profile_idc != 66 && profile_idc != 77 && profile_idc != 100)
     return -EINVAL;
-
-  if ((profile_idc != 66) && (profile_idc != 77) && (profile_idc != 100)) {
-    RKMEDIA_LOGE(
-        "%s profile_idc:%d is invalid!"
-        "Only supprot: 66:Baseline, 77:Main Profile, 100: High Profile\n",
-        __func__, profile_idc);
-    return -EINVAL;
-  }
-
-  int *param = (int *)malloc(2 * sizeof(int));
-  *param = profile_idc;
-  *(param + 1) = level;
-  auto pbuff = std::make_shared<ParameterBuffer>(0);
-  pbuff->SetPtr(param, 2 * sizeof(int));
-  enc_flow->Control(VideoEncoder::kProfileChange, &pbuff);
-
-  return 0;
+  const int param[] = {profile_idc, level};
+  return SendData(enc_flow, VideoEncoder::kProfileChange, param, sizeof(param));
 }
 
 int video_encoder_set_userdata(std::shared_ptr<Flow> &enc_flow, void *data,
                                int len, int all_frames) {
-  if (!enc_flow)
+  if (!enc_flow || len < 0 || (len && !data))
     return -EINVAL;
-
-  if (!data && len) {
-    RKMEDIA_LOGE("invalid userdata size!\n");
-    return -EINVAL;
-  }
-
-  // Param formate: allFrameEnableFlag(8bit) + dataPoint
-  uint8_t *param = (uint8_t *)malloc(len + 1);
-  *param = all_frames ? 1 : 0;
+  auto param = std::make_shared<ParameterBuffer>(0);
+  size_t bytes = static_cast<size_t>(len) + 1;
+  auto copy = static_cast<uint8_t *>(malloc(bytes));
+  if (!copy)
+    return -ENOMEM;
+  copy[0] = all_frames ? 1 : 0;
   if (len)
-    memcpy(param + 1, data, len);
-
-  auto pbuff = std::make_shared<ParameterBuffer>(0);
-  pbuff->SetPtr(param, len + 1);
-  enc_flow->Control(VideoEncoder::kUserDataChange, &pbuff);
-
-  return 0;
+    memcpy(copy + 1, data, len);
+  param->SetPtr(copy, bytes);
+  return enc_flow->Control(VideoEncoder::kUserDataChange, &param);
 }
 
 int video_encoder_set_resolution(std::shared_ptr<Flow> &enc_flow,
                                  VideoResolutionCfg *vid_cfg) {
-  if (!enc_flow || !vid_cfg)
-    return -EINVAL;
-
-  uint8_t *cfg = (uint8_t *)malloc(sizeof(VideoResolutionCfg));
-  if (!cfg)
-    return -ENOSPC;
-
-  memcpy(cfg, vid_cfg, sizeof(VideoResolutionCfg));
-  auto pbuff = std::make_shared<ParameterBuffer>(0);
-  pbuff->SetPtr(cfg, sizeof(VideoResolutionCfg));
-  enc_flow->Control(VideoEncoder::kResolutionChange, &pbuff);
-
-  return 0;
+  return SendData(enc_flow, VideoEncoder::kResolutionChange, vid_cfg,
+                  sizeof(*vid_cfg));
 }
 
 int video_encoder_set_rotation(std::shared_ptr<Flow> &enc_flow,
-                                 int rotation_cfg) {
-  if (!enc_flow)
-    return -EINVAL;
-
-  int *param = (int *)malloc(sizeof(int));
-  if (!param)
-    return -ENOSPC;
-
-  *param = rotation_cfg;
-  auto pbuff = std::make_shared<ParameterBuffer>(0);
-  pbuff->SetPtr(param, sizeof(int));
-  enc_flow->Control(VideoEncoder::kRotationChange, &pbuff);
-
-  return 0;
+                               int rotation_cfg) {
+  return SendData(enc_flow, VideoEncoder::kRotationChange, &rotation_cfg,
+                  sizeof(rotation_cfg));
 }
 
 int video_encoder_enable_statistics(std::shared_ptr<Flow> &enc_flow,
                                     int enable) {
-  if (!enc_flow)
-    return -EINVAL;
-
-  auto pbuff = std::make_shared<ParameterBuffer>(0);
-  pbuff->SetValue(enable);
-  enc_flow->Control(VideoEncoder::kEnableStatistics, &pbuff);
-
-  return 0;
+  return SendValue(enc_flow, VideoEncoder::kEnableStatistics, enable);
 }
 
 int video_encoder_set_super_frame(std::shared_ptr<Flow> &enc_flow,
                                   VencSuperFrmCfg *super_frm_cfg) {
-  if (!enc_flow || !super_frm_cfg)
-    return -EINVAL;
-
-  VencSuperFrmCfg *cfg = (VencSuperFrmCfg *)malloc(sizeof(VencSuperFrmCfg));
-  memcpy((void *)cfg, (void *)super_frm_cfg, sizeof(VencSuperFrmCfg));
-
-  auto pbuff = std::make_shared<ParameterBuffer>(0);
-  pbuff->SetPtr(cfg, sizeof(VencSuperFrmCfg));
-  enc_flow->Control(VideoEncoder::kSuperFrmChange, &pbuff);
-
-  return 0;
+  return SendData(enc_flow, VideoEncoder::kSuperFrmChange, super_frm_cfg,
+                  sizeof(*super_frm_cfg));
 }
 
 } // namespace easymedia

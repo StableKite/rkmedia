@@ -15,6 +15,15 @@ The core tests cover pixel formats, buffer sizes and metadata, C channel
 validation, pool exhaustion, copies held past pool shutdown, and eight concurrent
 workers sharing four buffers. Checks remain active in Release builds.
 
+With Flow enabled, `encoder_config` checks video parameters and the results
+of control requests. It uses a test flow that deliberately rejects requests
+so callers can verify that the error is propagated. A successful request
+means the flow accepted it. Hardware can still reject the setting later.
+Static builds also parse fractional rates concurrently and check the crop
+rectangle after serialization. The generic parser accepts positive rational
+frame rates, including 30000/1001. Codec and SoC limits still apply. The test
+of the default bitrate for 3840×2160 at 120 fps checks only the arithmetic.
+
 The `annexb` test covers mixed three- and four-byte prefixes, parameter sets,
 truncated units and H.264 and HEVC random-access frames. The combined getters
 return a contiguous view of the original bytes. Keep the input buffer alive.
