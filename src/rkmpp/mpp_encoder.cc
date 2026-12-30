@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 #include "mpp_encoder.h"
+#include "../motion_metadata.h"
 
 #include <assert.h>
 #include <errno.h>
@@ -195,20 +196,18 @@ int MPPEncoder::PrepareMppFrame(const std::shared_ptr<MediaBuffer> &input,
   mpp_frame_set_ver_stride(frame, hw_buffer->GetVirHeight());
 
   MppMeta meta = mpp_frame_get_meta(frame);
-  auto &related_vec = input->GetRelatedSPtrs();
-  if (!related_vec.empty()) {
-    mdinfo = std::static_pointer_cast<MediaBuffer>(related_vec[0]);
+  mdinfo = GetMotionResult(*input);
+  if (mdinfo) {
     RKMEDIA_LOGD("MPP Encoder: set mdinfo(%p, %zuBytes) to frame\n",
                  mdinfo->GetPtr(), mdinfo->GetValidSize());
 #ifdef RKMEDIA_MPP_HAS_KEY_MV_LIST
     mpp_meta_set_ptr(meta, KEY_MV_LIST, mdinfo->GetPtr());
 #else
-    static bool warned_missing_mv_list = false;
-    if (!warned_missing_mv_list) {
+    static std::once_flag missing_mv_list;
+    std::call_once(missing_mv_list, [] {
       RKMEDIA_LOGW("MPP Encoder: this MPP SDK does not expose legacy "
                    "KEY_MV_LIST; skipping smart-RC MV-list metadata hint\n");
-      warned_missing_mv_list = true;
-    }
+    });
 #endif
   }
 

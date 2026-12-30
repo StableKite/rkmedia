@@ -207,6 +207,16 @@ int MoveDetectionFlow::Control(unsigned long request, ...) {
   va_list ap;
   va_start(ap, request);
   switch (request) {
+  case S_SUB_REQUEST: {
+    auto query = va_arg(ap, SubRequest *);
+    if (!query || query->sub_request != GetMotionFlow || !query->arg ||
+        query->size != sizeof(MoveDetectionFlow *)) {
+      ret = -EINVAL;
+      break;
+    }
+    *static_cast<MoveDetectionFlow **>(query->arg) = this;
+    break;
+  }
   case S_MD_ROI_ENABLE: {
     std::lock_guard<std::mutex> guard(md_roi_mtx);
     roi_enable = va_arg(ap, int) != 0;

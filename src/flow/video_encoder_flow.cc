@@ -2,7 +2,12 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#include <assert.h>
+#include <climits>
+#include <cstring>
+#include <mutex>
+#include <sstream>
+
+#include "../parse_number.h"
 
 #include "encoder.h"
 #include "flow.h"
@@ -11,6 +16,7 @@
 #include "media_type.h"
 
 #ifdef RK_MOVE_DETECTION
+#include "../motion_metadata.h"
 #include "move_detection_flow.h"
 #endif
 
@@ -18,12 +24,6 @@
 #undef MOD_TAG
 #endif
 #define MOD_TAG RK_ID_VENC
-
-// When the resolution is 2688x1520,
-// the average encoding takes 12ms.
-//
-// TO DO: Dynamic calculate time cost.
-#define ENC_CONST_MAX_TIME 12000 // us
 
 namespace easymedia {
 
@@ -40,111 +40,80 @@ public:
   int Control(unsigned long int request, ...) override;
   void Dump(std::string &dump_info) override;
 
-  MediaConfig GetConfig() {
-    MediaConfig cfg = {};
-    memset(&cfg, 0, sizeof(cfg));
-    if (enc)
-      cfg = enc->GetConfig();
-    return cfg;
-  }
-
 private:
   std::shared_ptr<VideoEncoder> enc;
-  bool extra_output;
-  bool extra_merge;
-  std::list<std::shared_ptr<MediaBuffer>> extra_buffer_list;
+  std::mutex config_mutex;
+  bool extra_output = false;
 #ifdef RK_MOVE_DETECTION
-  MoveDetectionFlow *md_flow;
-#endif // RK_MOVE_DETECTION
+  std::mutex detector_mutex;
+  std::shared_ptr<MoveDetectionFlow> detector;
+#endif
   friend bool encode(Flow *f, MediaBufferVector &input_vector);
 };
 
+#ifdef RK_MOVE_DETECTION
+static int MotionTimeout(const MediaConfig &config) {
+  // Reserve 12 ms for encoding, as in the original SmartP path.
+  const auto &v = config.vid_cfg;
+  const int num = v.frame_rate > 0 ? v.frame_rate : 30;
+  const int den =
+      v.frame_rate > 0 && v.frame_rate_den > 0 ? v.frame_rate_den : 1;
+  const int64_t delay = 1000000LL * den / num - 12000;
+  return delay <= 0 ? 0 : delay > INT_MAX ? INT_MAX : static_cast<int>(delay);
+}
+#endif
+
 bool encode(Flow *f, MediaBufferVector &input_vector) {
-  VideoEncoderFlow *vf = (VideoEncoderFlow *)f;
-  std::shared_ptr<VideoEncoder> enc = vf->enc;
-  std::shared_ptr<MediaBuffer> &src = input_vector[0];
-  std::shared_ptr<MediaBuffer> dst, extra_dst;
-
-  if (!src)
+  if (input_vector.empty() || !input_vector.front())
     return false;
-
-  dst = std::make_shared<MediaBuffer>(); // TODO: buffer pool
-  if (!dst) {
-    LOG_NO_MEMORY();
-    return false;
-  }
-  if (vf->extra_output) {
+  auto vf = static_cast<VideoEncoderFlow *>(f);
+  auto &enc = vf->enc;
+  auto src = input_vector.front();
+  auto dst = std::make_shared<MediaBuffer>();
+  std::shared_ptr<MediaBuffer> extra_dst;
+  if (vf->extra_output)
     extra_dst = std::make_shared<MediaBuffer>();
-    if (!extra_dst) {
-      LOG_NO_MEMORY();
-      return false;
-    }
-  }
 
 #ifdef RK_MOVE_DETECTION
-  std::shared_ptr<MediaBuffer> md_info;
-  if (vf->md_flow) {
-    int smartp_enable = 0;
-    enc->QueryChange(VideoEncoder::kMoveDetectionFlow, &smartp_enable,
-                     sizeof(int));
-    if (!smartp_enable) {
-      RKMEDIA_LOGI(
-          "INFO: VEnc Flow: Wait for smartp configuration to take effect\n");
-    } else {
-      RKMEDIA_LOGD("VEnc Flow: LookForMdResult start!\n");
-
-      MediaConfig mcfg = vf->GetConfig();
-      int fps = mcfg.vid_cfg.frame_rate;
-      if (fps <= 0) {
-        RKMEDIA_LOGE("VEnc Flow: smartp must config fps correctly!");
-        fps = 30;
-      } else if (fps > 60)
-        RKMEDIA_LOGW("VEnc Flow: smartp may error in high fps:%d!", fps);
-
-      int maximum_timeout = 1000000 / fps - ENC_CONST_MAX_TIME;
-      md_info =
-          vf->md_flow->LookForMdResult(src->GetAtomicClock(), maximum_timeout);
-      if (md_info) {
-#ifndef NDEBUG
-        RKMEDIA_LOGD("VEnc Flow: get md info(cnt=%zu): %p, %zuBytes\n",
-                     md_info->GetValidSize() / sizeof(INFO_LIST), md_info.get(),
-                     md_info->GetValidSize());
-#endif
-        if (md_info->GetSize() >= sizeof(INFO_LIST)) {
-#ifndef NDEBUG
-          INFO_LIST *info = (INFO_LIST *)md_info->GetPtr();
-          while (info->flag) {
-            RKMEDIA_LOGD(
-                "VEnc Flow: mdinfo: flag:%d, upleft:<%d, %d>, downright:<%d, "
-                "%d>\n",
-                info->flag, info->up_left[0], info->up_left[1],
-                info->down_right[0], info->down_right[1]);
-            info += 1;
-          }
-#endif
-          src->SetRelatedSPtr(md_info);
-        }
-      } else
-        RKMEDIA_LOGE("VEnc Flow: fate error get null md result\n");
-
-      RKMEDIA_LOGD("VEnc Flow: LookForMdResult end!\n\n");
+  std::shared_ptr<MoveDetectionFlow> detector;
+  {
+    std::lock_guard<std::mutex> guard(vf->detector_mutex);
+    detector = vf->detector;
+  }
+  if (detector && src->GetType() == Type::Image &&
+      src->GetPixelFormat() != PIX_FMT_NONE) {
+    int enabled = 0;
+    enc->QueryChange(VideoEncoder::kMoveDetectionFlow, &enabled,
+                     sizeof(enabled));
+    if (enabled) {
+      auto result = detector->LookForMdResult(src->GetAtomicClock(),
+                                              MotionTimeout(enc->GetConfig()));
+      if (result && result->GetPtr() &&
+          result->GetValidSize() >= sizeof(INFO_LIST) &&
+          result->GetValidSize() <= result->GetSize()) {
+        // Other sinks can receive the same frame. Give MPP its own metadata
+        // while sharing the original pixels, descriptor and buffer owner.
+        src = WithMotionResult(std::static_pointer_cast<ImageBuffer>(src),
+                               result);
+      }
     }
   }
-#endif // RK_MOVE_DETECTION
+#endif
 
-  if (0 != enc->Process(src, dst, extra_dst)) {
-    RKMEDIA_LOGI("encoder failed\n");
-    return false;
+  {
+    // MPP applies queued configuration changes inside Process. Dump must
+    // take a consistent snapshot and callbacks may call Dump themselves.
+    std::lock_guard<std::mutex> guard(vf->config_mutex);
+    if (enc->Process(src, dst, extra_dst) != 0 || !dst)
+      return false;
   }
 
   bool ret = true;
-  // when output fps less len input fps, enc->Proccess() may
-  // return a empty mediabuff.
+  // Rate conversion may consume an input without producing a packet.
   if (dst->GetValidSize() > 0) {
 #ifdef RKMEDIA_TIMESTAMP_DEBUG
     // Pass TsNodeInfo to new buffer.
-    if (src && dst)
-      dst->TimeStampCopy(src);
+    dst->TimeStampCopy(src);
 #endif // RKMEDIA_TIMESTAMP_DEBUG
     ret = vf->SetOutput(dst, 0);
     if (vf->extra_output)
@@ -154,36 +123,25 @@ bool encode(Flow *f, MediaBufferVector &input_vector) {
   return ret;
 }
 
-VideoEncoderFlow::VideoEncoderFlow(const char *param)
-    : extra_output(false), extra_merge(false)
-#ifdef RK_MOVE_DETECTION
-      ,
-      md_flow(nullptr)
-#endif
-{
+VideoEncoderFlow::VideoEncoderFlow(const char *param) {
   std::list<std::string> separate_list;
   std::map<std::string, std::string> params;
-
-  RKMEDIA_LOGD("VEnc Flow: dump param:%s\n", param);
-  if (!ParseWrapFlowParams(param, params, separate_list)) {
+  if (!param || !ParseWrapFlowParams(param, params, separate_list) ||
+      separate_list.empty()) {
     SetError(-EINVAL);
     return;
   }
-  std::string &codec_name = params[KEY_NAME];
-  if (codec_name.empty()) {
-    RKMEDIA_LOGI("missing codec name\n");
+  const auto &codec_name = params[KEY_NAME];
+  int extra_merge = 0;
+  const auto &merge = params[KEY_NEED_EXTRA_MERGE];
+  if (!merge.empty() && !ParseInt(merge, extra_merge)) {
     SetError(-EINVAL);
     return;
-  }
-
-  std::string &extra_merge_value = params[KEY_NEED_EXTRA_MERGE];
-  if (!extra_merge_value.empty()) {
-    extra_merge = !!std::stoi(extra_merge_value);
   }
 
   const char *ccodec_name = codec_name.c_str();
   // check input/output type
-  std::string &&rule = gen_datatype_rule(params);
+  auto rule = gen_datatype_rule(params);
   if (rule.empty()) {
     SetError(-EINVAL);
     return;
@@ -202,16 +160,15 @@ VideoEncoderFlow::VideoEncoderFlow(const char *param)
     SetError(-EINVAL);
     return;
   }
-  // copy data type to enc params.
-  std::string::size_type idx;
-  idx = enc_param_str.find(KEY_OUTPUTDATATYPE);
-  if (idx == enc_param_str.npos)
-    PARAM_STRING_APPEND(enc_param_str, KEY_OUTPUTDATATYPE,
-                        params[KEY_OUTPUTDATATYPE]);
   if (enc_params[KEY_INPUTDATATYPE].empty())
     enc_params[KEY_INPUTDATATYPE] = params[KEY_INPUTDATATYPE];
-  if (enc_params[KEY_OUTPUTDATATYPE].empty())
+  if (enc_params[KEY_OUTPUTDATATYPE].empty()) {
     enc_params[KEY_OUTPUTDATATYPE] = params[KEY_OUTPUTDATATYPE];
+    if (!enc_param_str.empty() && enc_param_str.back() != '\n')
+      enc_param_str += '\n';
+    PARAM_STRING_APPEND(enc_param_str, KEY_OUTPUTDATATYPE,
+                        enc_params[KEY_OUTPUTDATATYPE]);
+  }
 
   MediaConfig mc = {};
   if (!ParseMediaConfigFromMap(enc_params, mc)) {
@@ -234,46 +191,23 @@ VideoEncoderFlow::VideoEncoderFlow(const char *param)
     return;
   }
 
-  std::string roi_region_str = enc_params[KEY_ROI_REGIONS];
-  if (!roi_region_str.empty()) {
-    int roi_regions_cnt = 0;
-    std::vector<EncROIRegion> roi_regions;
-    roi_regions = StringToRoiRegions(roi_region_str);
-    roi_regions_cnt = roi_regions.size();
-    if (roi_regions_cnt) {
-      EncROIRegion *regions =
-          (EncROIRegion *)malloc(roi_regions_cnt * sizeof(EncROIRegion));
-      for (int i = 0; i < roi_regions_cnt; i++) {
-        (regions + i)->x = roi_regions[i].x;
-        (regions + i)->y = roi_regions[i].y;
-        (regions + i)->w = roi_regions[i].w;
-        (regions + i)->h = roi_regions[i].h;
-        (regions + i)->intra = roi_regions[i].intra;
-        (regions + i)->quality = roi_regions[i].quality;
-        (regions + i)->qp_area_idx = roi_regions[i].qp_area_idx;
-        (regions + i)->area_map_en = roi_regions[i].area_map_en;
-        (regions + i)->abs_qp_en = roi_regions[i].abs_qp_en;
-        RKMEDIA_LOGI(
-            "VEnc Flow: Roi Regions[%d]: (%d,%d,%d,%d,%d,%d,%d,%d,%d)\n", i,
-            roi_regions[i].x, roi_regions[i].y, roi_regions[i].w,
-            roi_regions[i].h, roi_regions[i].intra, roi_regions[i].quality,
-            roi_regions[i].qp_area_idx, roi_regions[i].area_map_en,
-            roi_regions[i].abs_qp_en);
-      }
-
-      auto pbuff = std::make_shared<ParameterBuffer>(0);
-      pbuff->SetPtr(regions, roi_regions_cnt * sizeof(EncROIRegion));
-      encoder->RequestChange(VideoEncoder::kROICfgChange, pbuff);
-    }
-  }
-
-  void *extra_data = nullptr;
-  size_t extra_data_size = 0;
-  encoder->GetExtraData(&extra_data, &extra_data_size);
-  // TODO: if not h264
-  const std::string &output_dt = enc_params[KEY_OUTPUTDATATYPE];
-
   enc = encoder;
+  const auto &roi = enc_params[KEY_ROI_REGIONS];
+  if (!roi.empty()) {
+    auto regions = StringToRoiRegions(roi);
+    if (regions.empty() || regions.size() > INT_MAX / sizeof(EncROIRegion)) {
+      SetError(-EINVAL);
+      return;
+    }
+    const size_t size = regions.size() * sizeof(EncROIRegion);
+    auto buffer = std::make_shared<ParameterBuffer>(size);
+    if (!buffer->GetPtr()) {
+      SetError(-ENOMEM);
+      return;
+    }
+    memcpy(buffer->GetPtr(), regions.data(), size);
+    enc->RequestChange(VideoEncoder::kROICfgChange, std::move(buffer));
+  }
 
   SlotMap sm;
   sm.input_slots.push_back(0);
@@ -293,36 +227,34 @@ VideoEncoderFlow::VideoEncoderFlow(const char *param)
   }
   SetFlowTag("VideoEncoderFlow");
 
-  if (extra_data && extra_data_size > 0 &&
-      (output_dt == VIDEO_H264 || output_dt == VIDEO_H265)) {
-
-    if (extra_merge) {
-      std::shared_ptr<MediaBuffer> extra_buf = std::make_shared<MediaBuffer>();
-      extra_buf->SetPtr(extra_data);
-      extra_buf->SetValidSize(extra_data_size);
-      extra_buf->SetUserFlag(MediaBuffer::kExtraIntra);
-      SetOutput(extra_buf, 0);
-    } else {
-      if (output_dt == VIDEO_H264)
-        extra_buffer_list = split_h264_separate(
-            (const uint8_t *)extra_data, extra_data_size, gettimeofday());
-      else
-        extra_buffer_list = split_h265_separate(
-            (const uint8_t *)extra_data, extra_data_size, gettimeofday());
-      for (auto &extra_buffer : extra_buffer_list) {
-        assert(extra_buffer->GetUserFlag() & MediaBuffer::kExtraIntra);
-        SetOutput(extra_buffer, 0);
-      }
-    }
-
-    if (extra_output) {
-      std::shared_ptr<MediaBuffer> nullbuffer;
-      SetOutput(nullbuffer, 1);
-    }
+  const auto &type = enc_params[KEY_OUTPUTDATATYPE];
+  auto data = enc->GetExtraData();
+  if (!data || !data->GetPtr() || !data->GetValidSize() ||
+      data->GetValidSize() > data->GetSize() ||
+      (type != VIDEO_H264 && type != VIDEO_H265))
+    return;
+  if (extra_merge) {
+    // The header can remain downstream after the codec replaces its storage.
+    auto header =
+        std::make_shared<MediaBuffer>(data->GetPtr(), data->GetValidSize());
+    header->SetUserData(data);
+    header->SetValidSize(data->GetValidSize());
+    header->SetUserFlag(MediaBuffer::kExtraIntra);
+    SetOutput(header, 0);
+  } else {
+    auto split = type == VIDEO_H264 ? split_h264_separate : split_h265_separate;
+    auto headers = split(static_cast<const uint8_t *>(data->GetPtr()),
+                         data->GetValidSize(), gettimeofday());
+    for (auto &header : headers)
+      SetOutput(header, 0);
   }
+  if (extra_output)
+    SetOutput(nullptr, 1);
 }
 
 int VideoEncoderFlow::Control(unsigned long int request, ...) {
+  if (request == S_SUB_REQUEST)
+    return -ENOTSUP;
   va_list ap;
   va_start(ap, request);
   auto value_ptr = va_arg(ap, std::shared_ptr<ParameterBuffer> *);
@@ -331,108 +263,81 @@ int VideoEncoderFlow::Control(unsigned long int request, ...) {
     return -EINVAL;
   auto value = *value_ptr;
 
+  if (request == VideoEncoder::kOSDDataChange &&
+      (!value->GetPtr() || value->GetSize() < sizeof(OsdRegionData)))
+    return -EINVAL;
 #ifdef RK_MOVE_DETECTION
   if (request == VideoEncoder::kMoveDetectionFlow) {
-    if (value->GetSize() != sizeof(void **)) {
-      RKMEDIA_LOGE("VEnc Flow: move detect config falied!\n");
-      return -1;
+    if (!value->GetPtr() || value->GetSize() != sizeof(Flow *))
+      return -EINVAL;
+    Flow *flow;
+    memcpy(&flow, value->GetPtr(), sizeof(flow));
+    std::shared_ptr<MoveDetectionFlow> next;
+    if (flow) {
+      MoveDetectionFlow *md = nullptr;
+      if (flow->SubControl(MoveDetectionFlow::GetMotionFlow, &md, sizeof(md)) ||
+          md != flow)
+        return -EINVAL;
+      // The public helper retains the detector in the parameter's owner.
+      next = std::shared_ptr<MoveDetectionFlow>(value, md);
+    } else {
+      // MPP uses a null payload to switch back to default rate control.
+      value = std::make_shared<ParameterBuffer>(0);
     }
-    md_flow = *((MoveDetectionFlow **)value->GetPtr());
-    RKMEDIA_LOGD("VEnc Flow: md_flow:%p\n", md_flow);
+    std::lock_guard<std::mutex> guard(detector_mutex);
+    detector.swap(next);
+    enc->RequestChange(request, std::move(value));
+    return 0;
   }
-#endif // RK_MOVE_DETECTION
-
-  enc->RequestChange(request, value);
+#endif
+  enc->RequestChange(request, std::move(value));
   return 0;
 }
 
 void VideoEncoderFlow::Dump(std::string &dump_info) {
-  const MediaConfig mc = GetConfig();
-  char str_line[1024] = {0};
-
   DumpBase(dump_info);
-  sprintf(str_line, "#Dump Flow(%s) advanced info:\r\n", GetFlowTag());
-  dump_info.append(str_line);
-  memset(str_line, 0, sizeof(str_line));
-  sprintf(str_line, "  Name:%s\r\n", GetFlowName());
-  dump_info.append(str_line);
-
-  memset(str_line, 0, sizeof(str_line));
-  if (mc.type == Type::Image) {
-    dump_info.append("  CodecType: JPEG\r\n");
-    sprintf(str_line, "  Input: %d(%d)x%d(%d) fmt:%s\r\n",
-            mc.img_cfg.image_info.width, mc.img_cfg.image_info.vir_width,
-            mc.img_cfg.image_info.height, mc.img_cfg.image_info.vir_height,
-            PixFmtToString(mc.img_cfg.image_info.pix_fmt));
-    dump_info.append(str_line);
-    memset(str_line, 0, sizeof(str_line));
-    sprintf(str_line, "  Qfactor:%d\n", mc.img_cfg.qfactor);
-    dump_info.append(str_line);
-  } else if (mc.type == Type::Video) {
-    const VideoConfig &vcfg = mc.vid_cfg;
-    const ImageConfig &imgcfg = vcfg.image_cfg;
-
-    if (imgcfg.codec_type == CODEC_TYPE_H264)
-      dump_info.append("  CodecType: H264\r\n");
-    else if (imgcfg.codec_type == CODEC_TYPE_H265)
-      dump_info.append("  CodecType: H265\r\n");
-    else {
-      RKMEDIA_LOGE("VEnc Flow: config fatal error!\n");
-      return;
-    }
-    sprintf(str_line, "  Input: %d(%d)x%d(%d) fmt:%s\r\n",
-            imgcfg.image_info.width, imgcfg.image_info.vir_width,
-            imgcfg.image_info.height, imgcfg.image_info.vir_height,
-            PixFmtToString(imgcfg.image_info.pix_fmt));
-    dump_info.append(str_line);
-    memset(str_line, 0, sizeof(str_line));
-    sprintf(
-        str_line,
-        "  QpArray: init:%d min:%d, max:%d, step:%d, min_i:%d, max_i:%d\r\n",
-        vcfg.qp_init, vcfg.qp_min, vcfg.qp_max, vcfg.qp_step, vcfg.qp_min_i,
-        vcfg.qp_max_i);
-    dump_info.append(str_line);
-    memset(str_line, 0, sizeof(str_line));
-    sprintf(str_line, "  BitRate: target:%d, min:%d, max:%d\r\n", vcfg.bit_rate,
-            vcfg.bit_rate_min, vcfg.bit_rate_max);
-    dump_info.append(str_line);
-    memset(str_line, 0, sizeof(str_line));
-    sprintf(str_line, "  FrameRate: in:%d/%d, out:%d/%d\r\n",
-            vcfg.frame_in_rate, vcfg.frame_in_rate_den, vcfg.frame_rate,
-            vcfg.frame_rate_den);
-    dump_info.append(str_line);
-    memset(str_line, 0, sizeof(str_line));
-    sprintf(str_line, "  GopSize: %d\r\n", vcfg.gop_size);
-    dump_info.append(str_line);
-    memset(str_line, 0, sizeof(str_line));
-    sprintf(str_line, "  RcQuality: %s\r\n", vcfg.rc_quality);
-    dump_info.append(str_line);
-    memset(str_line, 0, sizeof(str_line));
-    sprintf(str_line, "  RcMode: %s\r\n", vcfg.rc_mode);
-    dump_info.append(str_line);
-    memset(str_line, 0, sizeof(str_line));
-    sprintf(str_line, "  FullRange: %s\r\n",
-            vcfg.full_range ? "Enable" : "Disable");
-    dump_info.append(str_line);
-
-    if (imgcfg.codec_type == CODEC_TYPE_H264) {
-      memset(str_line, 0, sizeof(str_line));
-      sprintf(str_line, "  Trans8x8: %s\r\n",
-              vcfg.trans_8x8 ? "Enable" : "Disable");
-      dump_info.append(str_line);
-      memset(str_line, 0, sizeof(str_line));
-      sprintf(str_line, "  H264Level: %d\r\n", vcfg.level);
-      dump_info.append(str_line);
-      memset(str_line, 0, sizeof(str_line));
-      sprintf(str_line, "  H264Profile: %d\r\n", vcfg.profile);
-      dump_info.append(str_line);
-    }
-  } else {
-    RKMEDIA_LOGE("VEnc Flow: Dump: to do...!\n");
-    return;
+  MediaConfig mc = {};
+  {
+    std::lock_guard<std::mutex> guard(config_mutex);
+    mc = enc->GetConfig();
   }
-
-  return;
+  const bool jpeg = mc.type == Type::Image;
+  const auto &v = mc.vid_cfg;
+  const auto &img = jpeg ? mc.img_cfg : v.image_cfg;
+  const auto &info = img.image_info;
+  const auto *fmt = PixFmtToString(info.pix_fmt);
+  const char *codec = jpeg                                ? "JPEG"
+                      : img.codec_type == CODEC_TYPE_H264 ? "H264"
+                      : img.codec_type == CODEC_TYPE_H265 ? "H265"
+                                                          : "MJPEG";
+  std::ostringstream out;
+  out << "#Dump Flow(" << GetFlowTag() << ") advanced info:\r\n"
+      << "  Name:" << GetFlowName() << "\r\n"
+      << "  CodecType: " << codec << "\r\n"
+      << "  Input: " << info.width << "(" << info.vir_width << ")x"
+      << info.height << "(" << info.vir_height
+      << ") fmt:" << (fmt ? fmt : "unknown") << "\r\n";
+  if (jpeg) {
+    out << "  Qfactor:" << img.qfactor << "\r\n";
+  } else {
+    out << "  QpArray: init:" << v.qp_init << " min:" << v.qp_min
+        << ", max:" << v.qp_max << ", step:" << v.qp_step
+        << ", min_i:" << v.qp_min_i << ", max_i:" << v.qp_max_i << "\r\n"
+        << "  BitRate: target:" << v.bit_rate << ", min:" << v.bit_rate_min
+        << ", max:" << v.bit_rate_max << "\r\n"
+        << "  FrameRate: in:" << v.frame_in_rate << "/" << v.frame_in_rate_den
+        << ", out:" << v.frame_rate << "/" << v.frame_rate_den << "\r\n"
+        << "  GopSize: " << v.gop_size << "\r\n"
+        << "  RcQuality: " << (v.rc_quality ? v.rc_quality : "default")
+        << "\r\n"
+        << "  RcMode: " << (v.rc_mode ? v.rc_mode : "default") << "\r\n"
+        << "  FullRange: " << (v.full_range ? "Enable" : "Disable") << "\r\n";
+    if (img.codec_type == CODEC_TYPE_H264)
+      out << "  Trans8x8: " << (v.trans_8x8 ? "Enable" : "Disable") << "\r\n"
+          << "  H264Level: " << v.level << "\r\n"
+          << "  H264Profile: " << v.profile << "\r\n";
+  }
+  dump_info.append(out.str());
 }
 
 DEFINE_FLOW_FACTORY(VideoEncoderFlow, Flow)

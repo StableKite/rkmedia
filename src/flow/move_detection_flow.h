@@ -24,6 +24,9 @@ public:
   MoveDetectionFlow(const char *param);
   ~MoveDetectionFlow() override;
   static const char *GetFlowName() { return "move_detec"; }
+  // Private capability query for builds without RTTI. A display tag can be
+  // changed by the caller and does not identify a concrete flow type.
+  static constexpr unsigned long GetMotionFlow = 10799;
   int Control(unsigned long int request, ...) override;
   std::shared_ptr<MediaBuffer> LookForMdResult(int64_t ustimestamp,
                                                int timeout_us);

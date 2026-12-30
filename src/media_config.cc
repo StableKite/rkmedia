@@ -500,9 +500,22 @@ int video_encoder_set_osd_region(std::shared_ptr<Flow> &enc_flow,
 
 int video_encoder_set_move_detection(std::shared_ptr<Flow> &enc_flow,
                                      std::shared_ptr<Flow> &md_flow) {
-  auto ptr = md_flow.get();
-  return SendData(enc_flow, VideoEncoder::kMoveDetectionFlow, &ptr,
-                  sizeof(ptr));
+  if (!enc_flow || enc_flow == md_flow)
+    return -EINVAL;
+  // Preserve the public Flow* payload, including the pointer-sized field on
+  // 32-bit builds. The asynchronous consumer can retain the same owner.
+  struct Attachment : ParameterBuffer {
+    explicit Attachment(const std::shared_ptr<Flow> &flow)
+        : ParameterBuffer(0), detector(flow) {}
+    std::shared_ptr<Flow> detector;
+  };
+  std::shared_ptr<ParameterBuffer> param = std::make_shared<Attachment>(md_flow);
+  auto data = static_cast<Flow **>(malloc(sizeof(Flow *)));
+  if (!data)
+    return -ENOMEM;
+  *data = md_flow.get();
+  param->SetPtr(data, sizeof(*data));
+  return enc_flow->Control(VideoEncoder::kMoveDetectionFlow, &param);
 }
 
 int video_encoder_set_roi_regions(std::shared_ptr<Flow> &enc_flow,

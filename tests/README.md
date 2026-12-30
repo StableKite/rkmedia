@@ -24,6 +24,18 @@ rectangle after serialization. The generic parser accepts positive rational
 frame rates, including 30000/1001. Codec and SoC limits still apply. The test
 of the default bitrate for 3840×2160 at 120 fps checks only the arithmetic.
 
+In static builds, `video_flow` uses a probe encoder to verify ROI requests,
+invalid setup, and configuration dumps during encoding. With the detection
+test headers and the vendor motion library disabled, it also exercises the
+motion adapter with a test algorithm. The public motion helper retains the
+detector until detachment and completion of outstanding requests. A null
+detector requests default rate control. Direct callers of Control that
+supply a raw pointer must keep it alive themselves. The test checks that
+the pixel address is shared and the original frame metadata is unchanged.
+The MPP adapter consumes only tagged results produced by the motion flow.
+Arbitrary related pointers, including pool leases and upstream images, are
+ignored. Use the motion helper instead of writing to slot zero directly.
+
 The `annexb` test covers mixed three- and four-byte prefixes, parameter sets,
 truncated units and H.264 and HEVC random-access frames. The combined getters
 return a contiguous view of the original bytes. Keep the input buffer alive.

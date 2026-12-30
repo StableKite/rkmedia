@@ -1520,39 +1520,12 @@ bool MPPCommonConfig::CheckConfigChange(MPPEncoder &mpp_enc, uint32_t change,
       return false;
     }
   } else if (change & VideoEncoder::kMoveDetectionFlow) {
-    RcApiBrief brief;
+    RcApiBrief brief = {};
 
     if (val->GetPtr()) {
-#if 0
-      int bps_max = vconfig.bit_rate_max;
-      int bps_min = vconfig.bit_rate_min;
-      int bps_target = vconfig.bit_rate;
-      int w = vconfig.image_cfg.image_info.vir_width;
-      int h = vconfig.image_cfg.image_info.vir_height;
-      float bps_factor = smart_enc_mode_get_bps_factor(vconfig.bit_rate_max, w, h);
-      bps_min = (int)(vconfig.bit_rate_max * bps_factor);
-
-      ret |= mpp_enc_cfg_set_s32(enc_cfg, "rc:mode", MPP_ENC_RC_MODE_VBR);
-      ret |= mpp_enc_cfg_set_s32(enc_cfg, "rc:bps_min", bps_min);
-      ret |= mpp_enc_cfg_set_s32(enc_cfg, "rc:bps_max", bps_max);
-      ret |= mpp_enc_cfg_set_s32(enc_cfg, "rc:bps_target", bps_target);
-      ret |= mpp_enc_cfg_set_s32(enc_cfg, "rc:gop", 300);
-
-      RKMEDIA_LOGI("MPP Encoder: smart enc mode: factor:%f, bps:[%d,%d,%d] gop:%d\n",
-        bps_factor, bps_max, bps_target, bps_min, 300);
-      if (mpp_enc.EncodeControl(MPP_ENC_SET_CFG, enc_cfg) != 0) {
-        RKMEDIA_LOGE("MPP Encoder: rc control for smart enc failed!\n");
-        return false;
-      }
-
-      //save to vconfig
-      vconfig.gop_size = 300;
-      vconfig.rc_mode = KEY_VBR;
-      vconfig.bit_rate_min = bps_min;
-#endif
       ret |= mpp_enc_cfg_set_s32(enc_cfg, "rc:mode", MPP_ENC_RC_MODE_VBR);
       ret |= mpp_enc_cfg_set_s32(enc_cfg, "rc:gop", 300);
-      if (mpp_enc.EncodeControl(MPP_ENC_SET_CFG, enc_cfg) != 0) {
+      if (ret || mpp_enc.EncodeControl(MPP_ENC_SET_CFG, enc_cfg) != 0) {
         RKMEDIA_LOGE("MPP Encoder: rc control for smart enc failed!\n");
         return false;
       }
@@ -1567,7 +1540,7 @@ bool MPPCommonConfig::CheckConfigChange(MPPEncoder &mpp_enc, uint32_t change,
       brief.type = code_type;
       RKMEDIA_LOGI("MPP Encoder: enable smart enc mode...\n");
     } else {
-      brief.name = "defalut";
+      brief.name = "default";
       brief.type = code_type;
       RKMEDIA_LOGI("MPP Encoder: disable smart enc mode...\n");
     }

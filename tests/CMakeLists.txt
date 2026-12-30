@@ -108,6 +108,23 @@ if(FLOW)
       TEST_DETECTION_ADAPTER TEST_MOTION TEST_OCCLUSION)
     set_tests_properties(detection_adapter PROPERTIES TIMEOUT 90)
   endif()
+  if(NOT BUILD_SHARED_LIBS)
+    if(RKMEDIA_DETECTION_TEST_INCLUDE_DIR AND NOT MOVE_DETECTION)
+      # Link only the needed objects. Compile the flow with the motion adapter
+      # here, without registering the library's non-MD video factory twice.
+      add_executable(rkmedia_test_video_flow video_flow.cc
+        ../src/flow/video_encoder_flow.cc ../src/flow/move_detection_flow.cc)
+      target_include_directories(rkmedia_test_video_flow SYSTEM PRIVATE
+        "${RKMEDIA_DETECTION_TEST_INCLUDE_DIR}")
+      target_compile_definitions(rkmedia_test_video_flow PRIVATE
+        TEST_SMART_ENCODER RK_MOVE_DETECTION)
+      target_link_libraries(rkmedia_test_video_flow easymedia)
+      add_test(NAME video_flow COMMAND rkmedia_test_video_flow)
+      set_tests_properties(video_flow PROPERTIES TIMEOUT 30)
+    else()
+      rkmedia_test(video_flow video_flow.cc)
+    endif()
+  endif()
   if(OCCLUSION_DETECTION)
     rkmedia_test(occlusion detection.cc)
     target_compile_definitions(rkmedia_test_occlusion PRIVATE TEST_OCCLUSION)
