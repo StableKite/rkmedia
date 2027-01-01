@@ -42,6 +42,7 @@ rkmedia_test(ssd_files ssd_files.c
 if(FLOW)
   rkmedia_test(flow flow.cc)
   rkmedia_test(link_flow link_flow.cc)
+  rkmedia_test(reflector reflector.cc)
   rkmedia_test(encoder_config encoder_config.cc)
   if(NOT BUILD_SHARED_LIBS)
     target_compile_definitions(rkmedia_test_encoder_config PRIVATE TEST_CONFIG_PARSER)

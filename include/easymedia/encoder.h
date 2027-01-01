@@ -5,7 +5,10 @@
 #ifndef EASYMEDIA_ENCODER_H_
 #define EASYMEDIA_ENCODER_H_
 
+#include <cstdlib>
+#include <cstring>
 #include <mutex>
+#include <utility>
 
 #ifdef __cplusplus
 
@@ -42,6 +45,35 @@ public:
         size = 0;
     }
   }
+  // Copy the owned bytes. Any pointers embedded by a caller in the payload
+  // remain that caller's responsibility. Share the owner for such requests.
+  ParameterBuffer(const ParameterBuffer &other)
+      : size(other.size), value(other.value), ptr(nullptr) {
+    if (other.ptr && size) {
+      ptr = malloc(size);
+      if (ptr)
+        memcpy(ptr, other.ptr, size);
+      else
+        size = 0;
+    }
+  }
+  ParameterBuffer(ParameterBuffer &&other) noexcept : ParameterBuffer(0) {
+    Swap(other);
+  }
+  ParameterBuffer &operator=(const ParameterBuffer &other) {
+    if (this != &other) {
+      ParameterBuffer copy(other);
+      Swap(copy);
+    }
+    return *this;
+  }
+  ParameterBuffer &operator=(ParameterBuffer &&other) noexcept {
+    if (this != &other) {
+      ParameterBuffer moved(std::move(other));
+      Swap(moved);
+    }
+    return *this;
+  }
   ~ParameterBuffer() {
     if (ptr)
       free(ptr);
@@ -58,6 +90,11 @@ public:
   }
 
 private:
+  void Swap(ParameterBuffer &other) noexcept {
+    std::swap(size, other.size);
+    std::swap(value, other.value);
+    std::swap(ptr, other.ptr);
+  }
   size_t size;
   int value;
   void *ptr;

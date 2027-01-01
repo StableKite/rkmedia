@@ -30,6 +30,12 @@ handler replacement. The model tests use synthetic metadata and require
 no NPU. The caller owns callback contexts and must keep them alive until
 all callbacks have returned. Each model result array lasts for one call.
 
+`reflector` exercises concurrent factory registration, type matching,
+reentrant lookup during construction and ownership of encoder parameters.
+Registered factories must remain alive while the registry is used.
+The byte copy of a `ParameterBuffer` preserves embedded pointer values.
+For pointer-bearing requests, pass the original shared owner to the queue.
+
 With Flow enabled, `encoder_config` checks video parameters and the results
 of control requests. It uses a test flow that deliberately rejects requests
 so callers can verify that the error is propagated. A successful request

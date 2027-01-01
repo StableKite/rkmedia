@@ -5,9 +5,12 @@
 #ifndef EASYMEDIA_REFLECTOR_H_
 #define EASYMEDIA_REFLECTOR_H_
 
+#include <algorithm>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <vector>
 
 #include "utils.h"
 
@@ -33,14 +36,13 @@
         return nullptr;                                                        \
       }                                                                        \
                                                                                \
+      if (!request)                                                            \
+        return nullptr;                                                        \
       const char *identifier = PRODUCT##Factory::Parse(request);               \
       if (!identifier)                                                         \
         return nullptr;                                                        \
                                                                                \
-      auto &factories = Factories();                                             \
-      auto it = factories.find(identifier);                                    \
-      if (it != factories.end()) {                                             \
-        const PRODUCT##Factory *f = it->second;                                \
+      if (const auto *f = LookupFactory(identifier)) {                         \
         if (!T::Compatible(f)) {                                               \
           printf("%s is not compatible with the template\n", request);         \
           return nullptr;                                                      \
@@ -61,6 +63,7 @@
     PRODUCT##Reflector(const PRODUCT##Reflector &) = delete;                   \
     PRODUCT##Reflector &operator=(const PRODUCT##Reflector &) = delete;        \
                                                                                \
+    static const PRODUCT##Factory *LookupFactory(const char *identifier);      \
     static std::map<std::string, const PRODUCT##Factory *> &Factories();       \
   };
 
@@ -71,37 +74,51 @@
     static std::map<std::string, const PRODUCT##Factory *> factories;          \
     return factories;                                                          \
   }                                                                            \
+  static std::mutex &PRODUCT##RegistryMutex() {                                \
+    static std::mutex mutex;                                                   \
+    return mutex;                                                              \
+  }                                                                            \
+  const PRODUCT##Factory *PRODUCT##Reflector::LookupFactory(                   \
+      const char *identifier) {                                                \
+    if (!identifier)                                                           \
+      return nullptr;                                                          \
+    std::lock_guard<std::mutex> guard(PRODUCT##RegistryMutex());               \
+    const auto &factories = Factories();                                       \
+    const auto it = factories.find(identifier);                                \
+    return it != factories.end() ? it->second : nullptr;                       \
+  }                                                                            \
   const char *PRODUCT##Reflector::FindFirstMatchIdentifier(                    \
       const char *rules) {                                                     \
-    auto &factories = Factories();                                             \
-    for (auto &it : factories) {                                               \
-      const PRODUCT##Factory *f = it.second;                                   \
-      if (f->AcceptRules(rules))                                               \
-        return it.first.c_str();                                               \
+    /* Entries are never erased. Invoke plugin code after unlocking. */        \
+    std::vector<std::pair<const char *, const PRODUCT##Factory *>> entries;    \
+    {                                                                          \
+      std::lock_guard<std::mutex> guard(PRODUCT##RegistryMutex());             \
+      const auto &factories = Factories();                                     \
+      entries.reserve(factories.size());                                       \
+      for (const auto &it : factories)                                         \
+        entries.emplace_back(it.first.c_str(), it.second);                     \
     }                                                                          \
+    for (const auto &entry : entries)                                          \
+      if (entry.second->AcceptRules(rules))                                    \
+        return entry.first;                                                    \
     return nullptr;                                                            \
   }                                                                            \
   bool PRODUCT##Reflector::IsMatch(const char *identifier,                     \
                                    const char *rules) {                        \
-    auto &factories = Factories();                                             \
-    auto it = factories.find(identifier);                                      \
-    if (it == factories.end()) {                                               \
-      printf("%s is not Integrated\n", identifier);                            \
-      return false;                                                            \
-    }                                                                          \
-    return it->second->AcceptRules(rules);                                     \
+    const auto *factory = LookupFactory(identifier);                           \
+    return factory && factory->AcceptRules(rules);                             \
   }                                                                            \
   void PRODUCT##Reflector::RegisterFactory(std::string identifier,             \
                                            const PRODUCT##Factory *factory) {  \
-    auto &factories = Factories();                                             \
-    auto it = factories.find(identifier);                                      \
-    if (it == factories.end())                                                 \
-      factories[identifier] = factory;                                         \
-    else                                                                       \
+    if (!factory)                                                              \
+      return;                                                                  \
+    std::lock_guard<std::mutex> guard(PRODUCT##RegistryMutex());               \
+    if (!Factories().emplace(identifier, factory).second)                      \
       printf("repeated identifier : %s\n", identifier.c_str());                \
   }                                                                            \
   void PRODUCT##Reflector::DumpFactories() {                                   \
-    auto &factories = Factories();                                             \
+    std::lock_guard<std::mutex> guard(PRODUCT##RegistryMutex());               \
+    const auto &factories = Factories();                                       \
     printf("\n%s:\n", #PRODUCT);                                               \
     for (auto &it : factories) {                                               \
       printf(" %s", it.first.c_str());                                         \
@@ -189,16 +206,26 @@ private:                                                                       \
     static std::list<const PRODUCT##Factory *> factories;                      \
     return factories;                                                          \
   }                                                                            \
+  static std::mutex &FINAL_EXPOSE_PRODUCT##CompatibilityMutex() {              \
+    static std::mutex mutex;                                                   \
+    return mutex;                                                              \
+  }                                                                            \
   bool FINAL_EXPOSE_PRODUCT::Compatible(const PRODUCT##Factory *factory) {     \
-    auto &factories = CompatibleFactories();                                   \
-    auto it = std::find(factories.begin(), factories.end(), factory);          \
-    return it != factories.end();                                              \
+    std::lock_guard<std::mutex> guard(                                         \
+        FINAL_EXPOSE_PRODUCT##CompatibilityMutex());                           \
+    const auto &factories = CompatibleFactories();                             \
+    return std::find(factories.begin(), factories.end(), factory) !=           \
+           factories.end();                                                    \
   }                                                                            \
   void FINAL_EXPOSE_PRODUCT::RegisterFactory(                                  \
       const PRODUCT##Factory *factory) {                                       \
+    if (!factory)                                                              \
+      return;                                                                  \
+    std::lock_guard<std::mutex> guard(                                         \
+        FINAL_EXPOSE_PRODUCT##CompatibilityMutex());                           \
     auto &factories = CompatibleFactories();                                   \
-    auto it = std::find(factories.begin(), factories.end(), factory);          \
-    if (it == factories.end())                                                 \
+    if (std::find(factories.begin(), factories.end(), factory) ==              \
+        factories.end())                                                       \
       factories.push_back(factory);                                            \
   }
 

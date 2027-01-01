@@ -279,14 +279,35 @@ int parse_media_param_match(
 
 bool has_intersection(const char *str, const char *expect,
                       std::list<std::string> *expect_list) {
-  std::list<std::string> request;
-  // RKMEDIA_LOGI("request: %s; expect: %s\n", str, expect);
-
-  if (!expect || (strlen(expect) == 0))
+  if (!expect || !*expect)
     return true;
-
+  if (!str)
+    return false;
+  if (!expect_list) {
+    // Factories provide immutable newline-separated format strings. Compare
+    // entire tokens directly without allocating or populating a shared list.
+    while (*str) {
+      const auto length = strcspn(str, ",");
+      for (auto type = expect; *type;) {
+        const auto size = strcspn(type, "\n");
+        if (length == size && memcmp(type, str, size) == 0)
+          return true;
+        type += size;
+        if (*type)
+          ++type;
+      }
+      str += length;
+      if (*str)
+        ++str;
+    }
+    return false;
+  }
+  // Previously compiled plugins may still share a lazily populated list.
+  std::list<std::string> request;
   if (!parse_media_param_list(str, request, ','))
     return false;
+  static std::mutex cache_mutex;
+  std::lock_guard<std::mutex> guard(cache_mutex);
   if (expect_list->empty() && !parse_media_param_list(expect, *expect_list))
     return false;
   for (auto &req : request) {

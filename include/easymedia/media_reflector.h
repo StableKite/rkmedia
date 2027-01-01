@@ -34,33 +34,15 @@
 #define DEFINE_MEDIA_CHILD_FACTORY_EXTRA(REAL_PRODUCT)                         \
   bool REAL_PRODUCT##Factory::AcceptRules(                                     \
       const std::map<std::string, std::string> &map) const {                   \
-    static std::list<std::string> expected_data_type_list;                     \
-    static std::list<std::string> out_data_type_list;                          \
-    static const char *static_keys[] = {KEY_INPUTDATATYPE, KEY_OUTPUTDATATYPE, \
-                                        NULL};                                 \
-    static decltype(ExpectedInputDataType) *const static_call[] = {            \
-        &ExpectedInputDataType, &OutPutDataType, NULL};                        \
-    static std::list<std::string> *static_list[] = {                           \
-        &expected_data_type_list, &out_data_type_list, NULL};                  \
-    const char **keys = static_keys;                                           \
-    decltype(ExpectedInputDataType) *const *call = static_call;                \
-    std::list<std::string> **list = static_list;                               \
-    while (*keys) {                                                            \
-      auto it = map.find(*keys);                                               \
-      if (it == map.end()) {                                                   \
-        if ((*call)())                                                         \
-          return false;                                                        \
-      } else {                                                                 \
-        const std::string &value = it->second;                                 \
-        if (!value.empty() &&                                                  \
-            !has_intersection(value.c_str(), (*call)(), *list))                \
-          return false;                                                        \
-      }                                                                        \
-      ++keys;                                                                  \
-      ++call;                                                                  \
-      ++list;                                                                  \
-    }                                                                          \
-    return true;                                                               \
+    auto matches = [&map](const char *key, const char *types) {                \
+      const auto it = map.find(key);                                           \
+      if (it == map.end())                                                     \
+        return types == nullptr;                                               \
+      return it->second.empty() ||                                             \
+             has_intersection(it->second.c_str(), types, nullptr);             \
+    };                                                                         \
+    return matches(KEY_INPUTDATATYPE, ExpectedInputDataType()) &&              \
+           matches(KEY_OUTPUTDATATYPE, OutPutDataType());                       \
   }
 
 #define DEFINE_MEDIA_NEW_PRODUCT_BY(REAL_PRODUCT, PRODUCT, COND)               \
