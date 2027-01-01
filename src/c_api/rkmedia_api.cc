@@ -105,6 +105,7 @@ typedef struct _RkmediaChannel {
   // rkmedia_flow_list : venc flow : file save flow.
   std::list<std::shared_ptr<easymedia::Flow>> rkmedia_flow_list;
   std::atomic<OutCbFunc> out_cb{nullptr};
+  std::string device_node;
 
   union {
     RkmediaVIAttr vi_attr;
@@ -132,7 +133,7 @@ typedef struct _RkmediaChannel {
   uint64_t buffer_epoch = 0;
   std::list<MEDIA_BUFFER> buffer_list;
   // protect by g_xxx_mtx.
-  CHN_OUT_CB_STATUS rkmedia_out_cb_status;
+  std::atomic<CHN_OUT_CB_STATUS> rkmedia_out_cb_status{CHN_OUT_CB_INIT};
   std::atomic<RK_U32> buffer_depth{2};
   std::atomic<RK_U32> outstanding{0};
   // Synchronous submissions can invoke the application before returning.
@@ -150,6 +151,7 @@ typedef struct _RkmediaChannel {
   // used for region luma.
   std::mutex luma_buf_mtx;
   std::condition_variable luma_buf_cond;
+  uint64_t luma_epoch = 0;
   bool luma_buf_quit;
   bool luma_buf_start;
   std::shared_ptr<easymedia::MediaBuffer> luma_rkmedia_buf;
@@ -935,25 +937,27 @@ FlowOutputCallback(void *handle,
     return;
   }
 
-  auto &outstanding = target_chn->outstanding;
-  RK_U32 depth = outstanding.load(std::memory_order_relaxed);
-  if (depth >= target_chn->buffer_depth.load(std::memory_order_relaxed))
-    return;
-
-  MB_TYPE_E mb_type = GetBufferType(target_chn);
-
   if (target_chn->mode_id == RK_ID_VI) {
     std::unique_lock<std::mutex> lck(target_chn->luma_buf_mtx);
-    if (!target_chn->luma_buf_quit && target_chn->luma_buf_start)
+    if (!target_chn->luma_buf_quit && target_chn->luma_buf_start &&
+        rkmedia_mb->GetType() == Type::Image)
       target_chn->luma_rkmedia_buf = rkmedia_mb;
     target_chn->luma_buf_cond.notify_all();
     // Generally, after the previous Chn is bound to the next stage,
     // FlowOutputCallback will be disabled. Because the VI needs to
     // calculate the brightness, the VI still retains the FlowOutputCallback
     // after binding the lower-level Chn.
-    if (target_chn->vi_attr.attr.enWorkMode == VI_WORK_MODE_LUMA_ONLY)
+    if (target_chn->vi_attr.attr.enWorkMode == VI_WORK_MODE_LUMA_ONLY ||
+        target_chn->rkmedia_out_cb_status == CHN_OUT_CB_LUMA)
       return;
   }
+
+  auto &outstanding = target_chn->outstanding;
+  RK_U32 depth = outstanding.load(std::memory_order_relaxed);
+  if (depth >= target_chn->buffer_depth.load(std::memory_order_relaxed))
+    return;
+
+  MB_TYPE_E mb_type = GetBufferType(target_chn);
 
   MEDIA_BUFFER_IMPLE *mb = new MEDIA_BUFFER_IMPLE;
   if (!mb) {
@@ -1016,7 +1020,9 @@ RK_S32 RK_MPI_SYS_RegisterOutCb(const MPP_CHN_S *pstChn, OutCbFunc cb) {
 
   RkmediaChannel *target_chn = nullptr;
   std::unique_lock<std::mutex> guard;
-  if (pstChn->enModId == RK_ID_VENC)
+  if (pstChn->enModId == RK_ID_VI)
+    guard = std::unique_lock<std::mutex>(g_vi_mtx);
+  else if (pstChn->enModId == RK_ID_VENC)
     guard = std::unique_lock<std::mutex>(g_venc_mtx);
   else if (pstChn->enModId == RK_ID_RGA)
     guard = std::unique_lock<std::mutex>(g_rga_mtx);
@@ -1054,7 +1060,8 @@ RK_S32 RK_MPI_SYS_RegisterOutCb(const MPP_CHN_S *pstChn, OutCbFunc cb) {
     return -RK_ERR_SYS_NOTREADY;
 
   target_chn->out_cb = cb;
-  if (cb && (pstChn->enModId == RK_ID_VENC || pstChn->enModId == RK_ID_RGA)) {
+  if (cb && (pstChn->enModId == RK_ID_VENC || pstChn->enModId == RK_ID_RGA ||
+             pstChn->enModId == RK_ID_VI)) {
     auto &flow = target_chn->rkmedia_flow_list.empty()
                      ? target_chn->rkmedia_flow
                      : target_chn->rkmedia_flow_list.back();
@@ -1258,8 +1265,14 @@ RK_S32 RK_MPI_SYS_StopGetMediaBuffer(MOD_ID_E module, RK_S32 id) {
   std::lock_guard<std::mutex> guard(*mutex);
   if (channel->status < CHN_STATUS_OPEN || !channel->rkmedia_flow)
     return -RK_ERR_SYS_NOT_PERM;
-  channel->rkmedia_out_cb_status = CHN_OUT_CB_CLOSE;
-  channel->rkmedia_flow->SetOutputCallBack(nullptr, nullptr);
+  bool keep_luma = false;
+  if (module == RK_ID_VI) {
+    std::lock_guard<std::mutex> luma(channel->luma_buf_mtx);
+    keep_luma = channel->luma_buf_start;
+  }
+  channel->rkmedia_out_cb_status = keep_luma ? CHN_OUT_CB_LUMA : CHN_OUT_CB_CLOSE;
+  if (!keep_luma)
+    channel->rkmedia_flow->SetOutputCallBack(nullptr, nullptr);
   RkmediaChnClearBuffer(channel);
   return RK_ERR_SYS_OK;
 }
@@ -1642,18 +1655,21 @@ RK_S32 RK_MPI_VI_SetChnAttr(VI_PIPE ViPipe, VI_CHN ViChn,
   if ((ViPipe < 0) || (ViChn < 0) || (ViChn >= VI_MAX_CHN_NUM))
     return -RK_ERR_VI_INVALID_CHNID;
 
-  if (!pstChnAttr || !pstChnAttr->pcVideoNode)
+  if (!pstChnAttr || !pstChnAttr->pcVideoNode || !*pstChnAttr->pcVideoNode ||
+      !pstChnAttr->u32Width || !pstChnAttr->u32Height ||
+      pstChnAttr->u32Width > INT_MAX || pstChnAttr->u32Height > INT_MAX ||
+      pstChnAttr->u32BufCnt < 2 || pstChnAttr->u32BufCnt > INT_MAX ||
+      ImageTypeToString(pstChnAttr->enPixFmt).empty())
     return -RK_ERR_VI_ILLEGAL_PARAM;
 
-  g_vi_mtx.lock();
-  if (g_vi_chns[ViChn].status != CHN_STATUS_CLOSED) {
-    g_vi_mtx.unlock();
+  std::lock_guard<std::mutex> guard(g_vi_mtx);
+  auto &ch = g_vi_chns[ViChn];
+  if (ch.status != CHN_STATUS_CLOSED)
     return -RK_ERR_VI_BUSY;
-  }
-
-  memcpy(&g_vi_chns[ViChn].vi_attr.attr, pstChnAttr, sizeof(VI_CHN_ATTR_S));
-  g_vi_chns[ViChn].status = CHN_STATUS_READY;
-  g_vi_mtx.unlock();
+  ch.device_node = pstChnAttr->pcVideoNode;
+  ch.vi_attr.attr = *pstChnAttr;
+  ch.vi_attr.attr.pcVideoNode = ch.device_node.c_str();
+  ch.status = CHN_STATUS_READY;
 
   return RK_ERR_SYS_OK;
 }
@@ -1773,17 +1789,19 @@ RK_S32 RK_MPI_VI_EnableChn(VI_PIPE ViPipe, VI_CHN ViChn) {
   g_vi_chns[ViChn].luma_buf_start = false;
   g_vi_chns[ViChn].luma_buf_mtx.unlock();
 
+  g_vi_chns[ViChn].rkmedia_out_cb_status = CHN_OUT_CB_INIT;
+  g_vi_chns[ViChn].buffer_depth = 2;
   RkmediaChnInitBuffer(&g_vi_chns[ViChn]);
   g_vi_chns[ViChn].rkmedia_flow->SetOutputCallBack(&g_vi_chns[ViChn],
                                                    FlowOutputCallback);
   g_vi_chns[ViChn].status = CHN_STATUS_OPEN;
 
-  g_vi_mtx.unlock();
   RKMEDIA_LOGI("%s: Enable VI[%d:%d]:%s, %dx%d End...\n", __func__, ViPipe,
                ViChn, g_vi_chns[ViChn].vi_attr.attr.pcVideoNode,
                g_vi_chns[ViChn].vi_attr.attr.u32Width,
                g_vi_chns[ViChn].vi_attr.attr.u32Height);
 
+  g_vi_mtx.unlock();
   return RK_ERR_SYS_OK;
 }
 
@@ -1791,36 +1809,32 @@ RK_S32 RK_MPI_VI_DisableChn(VI_PIPE ViPipe, VI_CHN ViChn) {
   if ((ViPipe < 0) || (ViChn < 0) || (ViChn >= VI_MAX_CHN_NUM))
     return -RK_ERR_SYS_ILLEGAL_PARAM;
 
-  g_vi_mtx.lock();
-  if (g_vi_chns[ViChn].status == CHN_STATUS_BIND) {
-    g_vi_mtx.unlock();
+  auto &channel = g_vi_chns[ViChn];
+  if (OutputCallbackScope::Contains(&channel))
+    return -RK_ERR_VI_BUSY;
+  std::unique_lock<std::mutex> guard(g_vi_mtx);
+  if (channel.status == CHN_STATUS_CLOSED)
+    return RK_ERR_SYS_OK;
+  if (channel.status == CHN_STATUS_BIND || channel.status == CHN_STATUS_STOPPING)
     return -RK_ERR_SYS_NOT_PERM;
+  channel.status = CHN_STATUS_STOPPING;
+  auto flow = std::move(channel.rkmedia_flow);
+  {
+    std::lock_guard<std::mutex> lock(channel.luma_buf_mtx);
+    channel.luma_rkmedia_buf.reset();
+    channel.luma_buf_quit = true;
+    channel.luma_buf_start = false;
+    ++channel.luma_epoch;
+    channel.luma_buf_cond.notify_all();
   }
-
-  RKMEDIA_LOGI("%s: Disable VI[%d:%d]:%s, %dx%d Start...\n", __func__, ViPipe,
-               ViChn, g_vi_chns[ViChn].vi_attr.attr.pcVideoNode,
-               g_vi_chns[ViChn].vi_attr.attr.u32Width,
-               g_vi_chns[ViChn].vi_attr.attr.u32Height);
-  RkmediaChnClearBuffer(&g_vi_chns[ViChn]);
-  g_vi_chns[ViChn].status = CHN_STATUS_CLOSED;
-  g_vi_chns[ViChn].luma_buf_mtx.lock();
-  g_vi_chns[ViChn].luma_rkmedia_buf.reset();
-  g_vi_chns[ViChn].luma_buf_cond.notify_all();
-  g_vi_chns[ViChn].luma_buf_quit = true;
-  g_vi_chns[ViChn].luma_buf_mtx.unlock();
-  // VI flow Should be released last
-  g_vi_chns[ViChn].rkmedia_flow.reset();
-  if (!g_vi_chns[ViChn].buffer_list.empty()) {
-    RKMEDIA_LOGI("%s: clear buffer list again...\n", __func__);
-    RkmediaChnClearBuffer(&g_vi_chns[ViChn]);
-  }
-  g_vi_mtx.unlock();
-
-  RKMEDIA_LOGI("%s: Disable VI[%d:%d]:%s, %dx%d End...\n", __func__, ViPipe,
-               ViChn, g_vi_chns[ViChn].vi_attr.attr.pcVideoNode,
-               g_vi_chns[ViChn].vi_attr.attr.u32Width,
-               g_vi_chns[ViChn].vi_attr.attr.u32Height);
-
+  guard.unlock();
+  if (flow)
+    flow->SetOutputCallBack(nullptr, nullptr);
+  RkmediaChnClearBuffer(&channel);
+  flow.reset();
+  guard.lock();
+  channel.out_cb = nullptr;
+  channel.status = CHN_STATUS_CLOSED;
   return RK_ERR_SYS_OK;
 }
 
@@ -1847,7 +1861,7 @@ rkmediaCalculateRegionLuma(std::shared_ptr<easymedia::ImageBuffer> &rkmedia_mb,
     return 0;
   }
 
-  RK_U32 line_size = imgInfo.vir_width;
+  const size_t line_size = imgInfo.vir_width;
   RK_U8 *rect_start =
       (RK_U8 *)rkmedia_mb->GetPtr() + ptrRect->s32Y * line_size + ptrRect->s32X;
   for (RK_U32 i = 0; i < ptrRect->u32Height; i++) {
@@ -1860,137 +1874,91 @@ rkmediaCalculateRegionLuma(std::shared_ptr<easymedia::ImageBuffer> &rkmedia_mb,
   return sum;
 }
 
-RK_S32 RK_MPI_VI_StartRegionLuma(VI_CHN ViChn) {
-  if ((ViChn < 0) || (ViChn >= VI_MAX_CHN_NUM))
+// Caller holds both g_vi_mtx and luma_buf_mtx, in that order.
+static void StartViLuma(RkmediaChannel &ch) {
+  ch.luma_buf_start = true;
+  if (ch.rkmedia_out_cb_status == CHN_OUT_CB_CLOSE) {
+    ch.rkmedia_out_cb_status = CHN_OUT_CB_LUMA;
+    ch.rkmedia_flow->SetOutputCallBack(&ch, FlowOutputCallback);
+  }
+}
+
+RK_S32 RK_MPI_VI_StartRegionLuma(VI_CHN id) {
+  if (id < 0 || id >= VI_MAX_CHN_NUM)
     return -RK_ERR_VI_INVALID_CHNID;
-  if (g_vi_chns[ViChn].status < CHN_STATUS_OPEN)
+  std::lock_guard<std::mutex> guard(g_vi_mtx);
+  auto &ch = g_vi_chns[id];
+  if (ch.status < CHN_STATUS_OPEN || !ch.rkmedia_flow)
     return -RK_ERR_VI_NOTREADY;
-
-  g_vi_chns[ViChn].luma_buf_mtx.lock();
-  if (g_vi_chns[ViChn].luma_buf_start) {
-    g_vi_chns[ViChn].luma_buf_mtx.unlock();
-    return RK_ERR_SYS_OK;
-  }
-  g_vi_chns[ViChn].luma_buf_start = true;
-  g_vi_chns[ViChn].luma_buf_mtx.unlock();
-
-  g_vi_mtx.lock();
-  if (g_vi_chns[ViChn].rkmedia_out_cb_status == CHN_OUT_CB_CLOSE) {
-    RKMEDIA_LOGD("%s: luma mode: enable rkmedia out callback\n", __func__);
-    g_vi_chns[ViChn].rkmedia_out_cb_status = CHN_OUT_CB_LUMA;
-    g_vi_chns[ViChn].rkmedia_flow->SetOutputCallBack(&g_vi_chns[ViChn],
-                                                     FlowOutputCallback);
-  }
-  g_vi_mtx.unlock();
-
+  std::lock_guard<std::mutex> lock(ch.luma_buf_mtx);
+  StartViLuma(ch);
   return RK_ERR_SYS_OK;
 }
 
-RK_S32 RK_MPI_VI_StopRegionLuma(VI_CHN ViChn) {
-  if ((ViChn < 0) || (ViChn >= VI_MAX_CHN_NUM))
+RK_S32 RK_MPI_VI_StopRegionLuma(VI_CHN id) {
+  if (id < 0 || id >= VI_MAX_CHN_NUM)
     return -RK_ERR_VI_INVALID_CHNID;
-  if (g_vi_chns[ViChn].status < CHN_STATUS_OPEN)
+  std::lock_guard<std::mutex> guard(g_vi_mtx);
+  auto &ch = g_vi_chns[id];
+  if (ch.status < CHN_STATUS_OPEN || !ch.rkmedia_flow)
     return -RK_ERR_VI_NOTREADY;
-
-  g_vi_chns[ViChn].luma_buf_mtx.lock();
-  g_vi_chns[ViChn].luma_buf_start = false;
-  g_vi_chns[ViChn].luma_rkmedia_buf.reset();
-  g_vi_chns[ViChn].luma_buf_mtx.unlock();
-
-  g_vi_mtx.lock();
-  if (g_vi_chns[ViChn].rkmedia_out_cb_status == CHN_OUT_CB_LUMA) {
-    RKMEDIA_LOGD("%s: luma mode: disable rkmedia out callback\n", __func__);
-    g_vi_chns[ViChn].rkmedia_out_cb_status = CHN_OUT_CB_CLOSE;
-    g_vi_chns[ViChn].rkmedia_flow->SetOutputCallBack(&g_vi_chns[ViChn],
-                                                     FlowOutputCallback);
+  std::lock_guard<std::mutex> lock(ch.luma_buf_mtx);
+  ch.luma_buf_start = false;
+  ch.luma_rkmedia_buf.reset();
+  ++ch.luma_epoch;
+  ch.luma_buf_cond.notify_all();
+  if (ch.rkmedia_out_cb_status == CHN_OUT_CB_LUMA) {
+    ch.rkmedia_out_cb_status = CHN_OUT_CB_CLOSE;
+    ch.rkmedia_flow->SetOutputCallBack(nullptr, nullptr);
   }
-  g_vi_mtx.unlock();
-
   return RK_ERR_SYS_OK;
 }
 
-RK_S32 RK_MPI_VI_GetChnRegionLuma(VI_PIPE ViPipe, VI_CHN ViChn,
-                                  const VIDEO_REGION_INFO_S *pstRegionInfo,
-                                  RK_U64 *pu64LumaData, RK_S32 s32MilliSec) {
-  RK_U32 u32ImgWidth = 0;
-  RK_U32 u32ImgHeight = 0;
-  int64_t x_end = 0;
-  int64_t y_end = 0;
-  RK_S32 s32Ret = 0;
-
-  if ((ViPipe < 0) || (ViChn < 0) || (ViChn >= VI_MAX_CHN_NUM))
+RK_S32 RK_MPI_VI_GetChnRegionLuma(VI_PIPE pipe, VI_CHN id,
+                                  const VIDEO_REGION_INFO_S *regions,
+                                  RK_U64 *sums, RK_S32 ms) {
+  if (pipe < 0 || id < 0 || id >= VI_MAX_CHN_NUM)
     return -RK_ERR_VI_INVALID_CHNID;
-
-  if (!pstRegionInfo || !pstRegionInfo->pstRegion ||
-      !pstRegionInfo->u32RegionNum || !pu64LumaData)
+  if (!regions || !regions->pstRegion || !regions->u32RegionNum || !sums)
     return -RK_ERR_VI_ILLEGAL_PARAM;
 
-  std::shared_ptr<easymedia::ImageBuffer> rkmedia_mb;
-  RkmediaChannel *target_chn = &g_vi_chns[ViChn];
-
-  if (target_chn->status < CHN_STATUS_OPEN)
+  auto &ch = g_vi_chns[id];
+  std::unique_lock<std::mutex> guard(g_vi_mtx);
+  if (ch.status < CHN_STATUS_OPEN || !ch.rkmedia_flow)
     return -RK_ERR_VI_NOTREADY;
-
-  // input rgn check.
-  u32ImgWidth = g_vi_chns[ViChn].vi_attr.attr.u32Width;
-  u32ImgHeight = g_vi_chns[ViChn].vi_attr.attr.u32Height;
-  for (RK_U32 i = 0; i < pstRegionInfo->u32RegionNum; i++) {
-    x_end =
-        static_cast<int64_t>(pstRegionInfo->pstRegion[i].s32X) +
-        pstRegionInfo->pstRegion[i].u32Width;
-    y_end = static_cast<int64_t>(pstRegionInfo->pstRegion[i].s32Y) +
-                 pstRegionInfo->pstRegion[i].u32Height;
-    if (pstRegionInfo->pstRegion[i].s32X < 0 || pstRegionInfo->pstRegion[i].s32Y < 0 ||
-        x_end > u32ImgWidth || y_end > u32ImgHeight) {
-      RKMEDIA_LOGE("[%s]: LumaRgn[%d]:<%d, %d, %d, %d> is invalid for "
-                   "VI[%d]:%dx%d\n",
-                   __func__, i, pstRegionInfo->pstRegion[i].s32X,
-                   pstRegionInfo->pstRegion[i].s32Y,
-                   pstRegionInfo->pstRegion[i].u32Width,
-                   pstRegionInfo->pstRegion[i].u32Height, ViChn, u32ImgWidth,
-                   u32ImgHeight);
+  const auto &attr = ch.vi_attr.attr;
+  for (RK_U32 i = 0; i < regions->u32RegionNum; ++i) {
+    const auto &r = regions->pstRegion[i];
+    if (r.s32X < 0 || r.s32Y < 0 || !r.u32Width || !r.u32Height ||
+        uint64_t(r.s32X) + r.u32Width > attr.u32Width ||
+        uint64_t(r.s32Y) + r.u32Height > attr.u32Height)
       return -RK_ERR_VI_ILLEGAL_PARAM;
-    }
   }
 
-  s32Ret = RK_MPI_VI_StartRegionLuma(ViChn);
-  if (s32Ret)
-    return s32Ret;
-
-  {
-    // The {} here is to limit the scope of locking. The lock is only
-    // used to find the buffer, and the accumulation of the buffer is
-    // outside the lock range. This is good for frame rate.
-    std::unique_lock<std::mutex> lck(target_chn->luma_buf_mtx);
-    // target_chn->luma_buf_start = true;
-    if (!target_chn->luma_rkmedia_buf) {
-      if (s32MilliSec < 0 && !target_chn->luma_buf_quit) {
-        target_chn->luma_buf_cond.wait(lck);
-      } else if (s32MilliSec > 0) {
-        if (target_chn->luma_buf_cond.wait_for(
-                lck, std::chrono::milliseconds(s32MilliSec)) ==
-            std::cv_status::timeout)
-          return -RK_ERR_VI_TIMEOUT;
-      } else {
-        return -RK_ERR_VI_BUF_EMPTY;
-      }
-    }
-    if (target_chn->luma_rkmedia_buf)
-      rkmedia_mb = std::static_pointer_cast<easymedia::ImageBuffer>(
-          target_chn->luma_rkmedia_buf);
-
-    target_chn->luma_rkmedia_buf.reset();
-  }
-
-  if (!rkmedia_mb || !rkmedia_mb->GetPtr())
+  std::unique_lock<std::mutex> lock(ch.luma_buf_mtx);
+  StartViLuma(ch);
+  const uint64_t epoch = ch.luma_epoch;
+  guard.unlock();
+  auto done = [&] { return epoch != ch.luma_epoch || ch.luma_rkmedia_buf; };
+  if (ms < 0)
+    ch.luma_buf_cond.wait(lock, done);
+  else if (ms > 0 && !ch.luma_buf_cond.wait_for(lock, std::chrono::milliseconds(ms), done))
+    return -RK_ERR_VI_TIMEOUT;
+  if (epoch != ch.luma_epoch || !ch.luma_rkmedia_buf)
     return -RK_ERR_VI_BUF_EMPTY;
-  rkmedia_mb->BeginCPUAccess(true);
-
-  for (RK_U32 i = 0; i < pstRegionInfo->u32RegionNum; i++)
-    *(pu64LumaData + i) =
-        rkmediaCalculateRegionLuma(rkmedia_mb, (pstRegionInfo->pstRegion + i));
-  rkmedia_mb->EndCPUAccess(true);
-
+  auto image = std::static_pointer_cast<ImageBuffer>(ch.luma_rkmedia_buf);
+  ch.luma_rkmedia_buf.reset();
+  lock.unlock();
+  const auto &info = image->GetImageInfo();
+  if (!image->GetPtr() || info.width <= 0 || info.height <= 0 ||
+      info.vir_width < info.width || info.vir_height < info.height ||
+      size_t(info.vir_width) > image->GetSize() / info.height ||
+      size_t(info.vir_width) > image->GetValidSize() / info.height)
+    return -RK_ERR_VI_BUF_EMPTY;
+  image->BeginCPUAccess(true);
+  for (RK_U32 i = 0; i < regions->u32RegionNum; ++i)
+    sums[i] = rkmediaCalculateRegionLuma(image, &regions->pstRegion[i]);
+  image->EndCPUAccess(true);
   return RK_ERR_SYS_OK;
 }
 
@@ -2019,7 +1987,9 @@ RK_S32 RK_MPI_VI_SetUserPic(VI_CHN ViChn, VI_USERPIC_ATTR_S *pstUsrPicAttr) {
   if ((ViChn < 0) || (ViChn >= VI_MAX_CHN_NUM))
     return -RK_ERR_VI_INVALID_CHNID;
 
-  if (!pstUsrPicAttr || !pstUsrPicAttr->pvPicPtr)
+  if (!pstUsrPicAttr || !pstUsrPicAttr->pvPicPtr ||
+      !pstUsrPicAttr->u32Width || !pstUsrPicAttr->u32Height ||
+      pstUsrPicAttr->u32Width > INT_MAX || pstUsrPicAttr->u32Height > INT_MAX)
     return -RK_ERR_VI_ILLEGAL_PARAM;
 
   g_vi_mtx.lock();
@@ -2042,6 +2012,7 @@ RK_S32 RK_MPI_VI_SetUserPic(VI_CHN ViChn, VI_USERPIC_ATTR_S *pstUsrPicAttr) {
       CalPixFmtSize(trg_pixfmt, g_vi_chns[ViChn].vi_attr.attr.u32Width,
                     g_vi_chns[ViChn].vi_attr.attr.u32Height);
   if (src_pixfmt == PIX_FMT_NONE || trg_pixfmt == PIX_FMT_NONE ||
+      !CalPixFmtSize(src_pixfmt, pstUsrPicAttr->u32Width, pstUsrPicAttr->u32Height) ||
       u32PicSize == 0) {
     g_vi_mtx.unlock();
     return -RK_ERR_VI_ILLEGAL_PARAM;
@@ -2054,40 +2025,40 @@ RK_S32 RK_MPI_VI_SetUserPic(VI_CHN ViChn, VI_USERPIC_ATTR_S *pstUsrPicAttr) {
     g_vi_mtx.unlock();
     return -RK_ERR_SYS_NOMEM;
   }
+  const auto &target = g_vi_chns[ViChn].vi_attr.attr;
+  if (src_pixfmt == trg_pixfmt && pstUsrPicAttr->u32Width == target.u32Width &&
+      pstUsrPicAttr->u32Height == target.u32Height) {
+    memcpy(pvPicPtr, pstUsrPicAttr->pvPicPtr, u32PicSize);
+  } else {
 #ifdef RKMEDIA_RKRGA_ENABLED
-  const int src_rga_format = get_rga_format(src_pixfmt);
-  const int dst_rga_format = get_rga_format(trg_pixfmt);
-  if (src_rga_format < 0 || dst_rga_format < 0) {
-    free(pvPicPtr);
-    g_vi_mtx.unlock();
-    return -RK_ERR_SYS_NOT_SUPPORT;
-  }
+    const int src_rga_format = get_rga_format(src_pixfmt);
+    const int dst_rga_format = get_rga_format(trg_pixfmt);
+    if (src_rga_format < 0 || dst_rga_format < 0) {
+      free(pvPicPtr);
+      g_vi_mtx.unlock();
+      return -RK_ERR_SYS_NOT_SUPPORT;
+    }
 
-  rga_buffer_t src_info = wrapbuffer_virtualaddr(
-      pstUsrPicAttr->pvPicPtr, pstUsrPicAttr->u32Width,
-      pstUsrPicAttr->u32Height, src_rga_format);
-  rga_buffer_t dst_info = wrapbuffer_virtualaddr(
-      pvPicPtr, g_vi_chns[ViChn].vi_attr.attr.u32Width,
-      g_vi_chns[ViChn].vi_attr.attr.u32Height, dst_rga_format);
-  const IM_STATUS resize_status = imresize(src_info, dst_info);
-  if (resize_status != IM_STATUS_SUCCESS) {
-    RKMEDIA_LOGE("VI user picture RGA resize failed: status=%d (%s)\n",
-                 resize_status, imStrError(resize_status));
-    free(pvPicPtr);
-    g_vi_mtx.unlock();
-    return -RK_ERR_SYS_NOT_SUPPORT;
-  }
+    rga_buffer_t src_info = wrapbuffer_virtualaddr(
+        pstUsrPicAttr->pvPicPtr, pstUsrPicAttr->u32Width,
+        pstUsrPicAttr->u32Height, src_rga_format);
+    rga_buffer_t dst_info = wrapbuffer_virtualaddr(
+        pvPicPtr, g_vi_chns[ViChn].vi_attr.attr.u32Width,
+        g_vi_chns[ViChn].vi_attr.attr.u32Height, dst_rga_format);
+    const IM_STATUS resize_status = imresize(src_info, dst_info);
+    if (resize_status != IM_STATUS_SUCCESS) {
+      RKMEDIA_LOGE("VI user picture RGA resize failed: status=%d (%s)\n",
+                   resize_status, imStrError(resize_status));
+      free(pvPicPtr);
+      g_vi_mtx.unlock();
+      return -RK_ERR_SYS_NOT_SUPPORT;
+    }
 #else
-  const RK_U32 target_width = g_vi_chns[ViChn].vi_attr.attr.u32Width;
-  const RK_U32 target_height = g_vi_chns[ViChn].vi_attr.attr.u32Height;
-  if (src_pixfmt != trg_pixfmt || pstUsrPicAttr->u32Width != target_width ||
-      pstUsrPicAttr->u32Height != target_height) {
     free(pvPicPtr);
     g_vi_mtx.unlock();
     return -RK_ERR_SYS_NOT_SUPPORT;
-  }
-  memcpy(pvPicPtr, pstUsrPicAttr->pvPicPtr, u32PicSize);
 #endif
+  }
 
   UserPicArg rkmedia_user_pic_arg = {};
   rkmedia_user_pic_arg.size = u32PicSize;
@@ -2144,93 +2115,71 @@ RK_S32 RK_MPI_VI_DisableUserPic(VI_CHN ViChn) {
   return ret ? -RK_ERR_VI_ILLEGAL_PARAM : RK_ERR_SYS_OK;
 }
 
-RK_S32 RK_MPI_VI_RGN_SetCover(VI_PIPE ViPipe, VI_CHN ViChn,
-                              const OSD_REGION_INFO_S *pstRgnInfo,
-                              const COVER_INFO_S *pstCoverInfo) {
-  if ((ViPipe < 0) || (ViChn < 0) || (ViChn >= VI_MAX_CHN_NUM))
-    return -RK_ERR_VI_INVALID_CHNID;
-
-  if (!pstRgnInfo) {
-    return -RK_ERR_VI_ILLEGAL_PARAM;
-  }
-
-  g_vi_mtx.lock();
-  if (g_vi_chns[ViChn].status < CHN_STATUS_OPEN) {
-    g_vi_mtx.unlock();
-    return -RK_ERR_VI_BUSY;
-  }
-
-  if (!g_vi_chns[ViChn].rkmedia_flow) {
-    g_vi_mtx.unlock();
-    return -RK_ERR_VI_NOTREADY;
-  }
-
-  ImageBorder line;
-  memset(&line, 0, sizeof(ImageBorder));
-  line.id = pstRgnInfo->enRegionId;
-  line.enable = pstRgnInfo->u8Enable;
-  line.x = pstRgnInfo->u32PosX;
-  line.y = pstRgnInfo->u32PosY;
-  line.w = pstRgnInfo->u32Width;
-  line.h = pstRgnInfo->u32Height;
-  if (pstCoverInfo)
-    line.color = pstCoverInfo->u32Color;
-  int ret =
-      g_vi_chns[ViChn].rkmedia_flow->Control(easymedia::S_RGA_LINE_INFO, &line);
-
-  g_vi_mtx.unlock();
-
-  return ret ? -RK_ERR_VI_ILLEGAL_PARAM : RK_ERR_SYS_OK;
+static bool ValidViRegion(const VI_CHN_ATTR_S &attr, const OSD_REGION_INFO_S &r) {
+  return static_cast<unsigned>(r.enRegionId) < OSD_REGIONS_CNT &&
+         (!r.u8Enable || (r.u32Width && r.u32Height &&
+          uint64_t(r.u32PosX) + r.u32Width <= attr.u32Width &&
+          uint64_t(r.u32PosY) + r.u32Height <= attr.u32Height));
 }
 
-static PixelFormat get_osd_pix_format(OSD_PIXEL_FORMAT_E f) {
-  static std::map<OSD_PIXEL_FORMAT_E, PixelFormat> format_map = {
-      {PIXEL_FORMAT_ARGB_8888, PIX_FMT_ARGB8888}};
-  auto it = format_map.find(f);
-  if (it != format_map.end())
-    return it->second;
-  return PIX_FMT_NONE;
+RK_S32 RK_MPI_VI_RGN_SetCover(VI_PIPE pipe, VI_CHN id,
+                              const OSD_REGION_INFO_S *region,
+                              const COVER_INFO_S *cover) {
+  if (pipe < 0 || id < 0 || id >= VI_MAX_CHN_NUM)
+    return -RK_ERR_VI_INVALID_CHNID;
+  if (!region)
+    return -RK_ERR_VI_ILLEGAL_PARAM;
+  std::lock_guard<std::mutex> guard(g_vi_mtx);
+  auto &ch = g_vi_chns[id];
+  if (ch.status < CHN_STATUS_OPEN || !ch.rkmedia_flow)
+    return -RK_ERR_VI_BUSY;
+  if (!ValidViRegion(ch.vi_attr.attr, *region))
+    return -RK_ERR_VI_ILLEGAL_PARAM;
+  ImageBorder line = {};
+  line.id = region->enRegionId;
+  line.enable = region->u8Enable;
+  if (line.enable) {
+    if (!cover || cover->enPixelFormat != PIXEL_FORMAT_ARGB_8888)
+      return -RK_ERR_VI_ILLEGAL_PARAM;
+    line.x = region->u32PosX;
+    line.y = region->u32PosY;
+    line.w = region->u32Width;
+    line.h = region->u32Height;
+    line.color = cover->u32Color;
+  }
+  return ch.rkmedia_flow->Control(S_RGA_LINE_INFO, &line)
+             ? -RK_ERR_VI_ILLEGAL_PARAM : RK_ERR_SYS_OK;
 }
 
-RK_S32 RK_MPI_VI_RGN_SetBitMap(VI_PIPE ViPipe, VI_CHN ViChn,
-                               const OSD_REGION_INFO_S *pstRgnInfo,
-                               const BITMAP_S *pstBitmap) {
-  if ((ViPipe < 0) || (ViChn < 0) || (ViChn >= VI_MAX_CHN_NUM))
+RK_S32 RK_MPI_VI_RGN_SetBitMap(VI_PIPE pipe, VI_CHN id,
+                               const OSD_REGION_INFO_S *region,
+                               const BITMAP_S *bitmap) {
+  if (pipe < 0 || id < 0 || id >= VI_MAX_CHN_NUM)
     return -RK_ERR_VI_INVALID_CHNID;
-
-  if (!pstRgnInfo) {
+  if (!region)
     return -RK_ERR_VI_ILLEGAL_PARAM;
-  }
-
-  g_vi_mtx.lock();
-  if (g_vi_chns[ViChn].status < CHN_STATUS_OPEN) {
-    g_vi_mtx.unlock();
+  std::lock_guard<std::mutex> guard(g_vi_mtx);
+  auto &ch = g_vi_chns[id];
+  if (ch.status < CHN_STATUS_OPEN || !ch.rkmedia_flow)
     return -RK_ERR_VI_BUSY;
+  if (!ValidViRegion(ch.vi_attr.attr, *region))
+    return -RK_ERR_VI_ILLEGAL_PARAM;
+  ImageOsd osd = {};
+  osd.id = region->enRegionId;
+  osd.enable = region->u8Enable;
+  if (osd.enable) {
+    if (!bitmap || !bitmap->pData || bitmap->enPixelFormat != PIXEL_FORMAT_ARGB_8888 ||
+        bitmap->u32Width != region->u32Width || bitmap->u32Height != region->u32Height)
+      return -RK_ERR_VI_ILLEGAL_PARAM;
+    osd.x = region->u32PosX;
+    osd.y = region->u32PosY;
+    osd.w = region->u32Width;
+    osd.h = region->u32Height;
+    osd.data = bitmap->pData;
+    osd.pix_fmt = PIX_FMT_ARGB8888;
   }
-
-  if (!g_vi_chns[ViChn].rkmedia_flow) {
-    g_vi_mtx.unlock();
-    return -RK_ERR_VI_NOTREADY;
-  }
-
-  ImageOsd osd;
-
-  memset(&osd, 0, sizeof(osd));
-  osd.id = pstRgnInfo->enRegionId;
-  osd.enable = pstRgnInfo->u8Enable;
-  osd.x = pstRgnInfo->u32PosX;
-  osd.y = pstRgnInfo->u32PosY;
-  osd.w = pstRgnInfo->u32Width;
-  osd.h = pstRgnInfo->u32Height;
-  osd.data = pstBitmap->pData;
-  osd.pix_fmt = get_osd_pix_format(pstBitmap->enPixelFormat);
-
-  int ret =
-      g_vi_chns[ViChn].rkmedia_flow->Control(easymedia::S_RGA_OSD_INFO, &osd);
-
-  g_vi_mtx.unlock();
-
-  return ret ? -RK_ERR_VI_ILLEGAL_PARAM : RK_ERR_SYS_OK;
+  return ch.rkmedia_flow->Control(S_RGA_OSD_INFO, &osd)
+             ? -RK_ERR_VI_ILLEGAL_PARAM : RK_ERR_SYS_OK;
 }
 
 /********************************************************************
@@ -5128,6 +5077,15 @@ RK_S32 RK_MPI_ADEC_DestroyChn(ADEC_CHN AdecChn) {
 /********************************************************************
  * VO api
  ********************************************************************/
+static bool ValidVoRect(const RECT_S &r) {
+  if (!r.u32Width && !r.u32Height)
+    return !r.s32X && !r.s32Y;
+  return r.u32Width && r.u32Height &&
+         r.u32Width <= INT_MAX && r.u32Height <= INT_MAX &&
+         int64_t(r.s32X) + r.u32Width <= INT_MAX &&
+         int64_t(r.s32Y) + r.u32Height <= INT_MAX;
+}
+
 RK_S32 RK_MPI_VO_CreateChn(VO_CHN VoChn, const VO_CHN_ATTR_S *pstAttr) {
   int ret = RK_ERR_SYS_OK;
   const RK_CHAR *pcPlaneType = NULL;
@@ -5135,7 +5093,8 @@ RK_S32 RK_MPI_VO_CreateChn(VO_CHN VoChn, const VO_CHN_ATTR_S *pstAttr) {
   if ((VoChn < 0) || (VoChn >= VO_MAX_CHN_NUM))
     return -RK_ERR_VO_INVALID_CHNID;
 
-  if (!pstAttr)
+  if (!pstAttr || !ValidVoRect(pstAttr->stImgRect) ||
+      !ValidVoRect(pstAttr->stDispRect))
     return -RK_ERR_VO_ILLEGAL_PARAM;
 
   switch (pstAttr->emPlaneType) {
@@ -5223,15 +5182,29 @@ RK_S32 RK_MPI_VO_CreateChn(VO_CHN VoChn, const VO_CHN_ATTR_S *pstAttr) {
     }
   }
 
-  memcpy(&g_vo_chns[VoChn].vo_attr, pstAttr, sizeof(VO_CHN_ATTR_S));
+  auto &channel = g_vo_chns[VoChn];
+  channel.vo_attr = *pstAttr;
+  if (pstAttr->pcDevNode) {
+    channel.device_node = pstAttr->pcDevNode;
+    channel.vo_attr.pcDevNode = channel.device_node.c_str();
+  }
   ImageInfo ImageInfoFinal = {};
   memset(&ImageInfoFinal, 0, sizeof(ImageInfoFinal));
-  g_vo_chns[VoChn].rkmedia_flow->Control(G_PLANE_IMAGE_INFO, &ImageInfoFinal);
+  if (channel.rkmedia_flow->Control(G_PLANE_IMAGE_INFO, &ImageInfoFinal) ||
+      ImageInfoFinal.width <= 0 || ImageInfoFinal.height <= 0) {
+    channel.rkmedia_flow.reset();
+    g_vo_mtx.unlock();
+    return -RK_ERR_VO_ILLEGAL_PARAM;
+  }
   g_vo_chns[VoChn].vo_attr.u32Width = ImageInfoFinal.width;
   g_vo_chns[VoChn].vo_attr.u32Height = ImageInfoFinal.height;
   ImageRect ImageRectTotal[2];
   memset(&ImageRectTotal, 0, 2 * sizeof(ImageRect));
-  g_vo_chns[VoChn].rkmedia_flow->Control(G_SRC_DST_RECT, &ImageRectTotal);
+  if (channel.rkmedia_flow->Control(G_SRC_DST_RECT, ImageRectTotal)) {
+    channel.rkmedia_flow.reset();
+    g_vo_mtx.unlock();
+    return -RK_ERR_VO_ILLEGAL_PARAM;
+  }
   g_vo_chns[VoChn].vo_attr.stImgRect.s32X = ImageRectTotal[0].x;
   g_vo_chns[VoChn].vo_attr.stImgRect.s32Y = ImageRectTotal[0].y;
   g_vo_chns[VoChn].vo_attr.stImgRect.u32Width = (RK_U32)ImageRectTotal[0].w;
@@ -5252,7 +5225,8 @@ RK_S32 RK_MPI_VO_SetChnAttr(VO_CHN VoChn, const VO_CHN_ATTR_S *pstAttr) {
   if ((VoChn < 0) || (VoChn >= VO_MAX_CHN_NUM))
     return -RK_ERR_VO_INVALID_CHNID;
 
-  if (!pstAttr)
+  if (!pstAttr || !ValidVoRect(pstAttr->stImgRect) ||
+      !ValidVoRect(pstAttr->stDispRect))
     return -RK_ERR_VO_ILLEGAL_PARAM;
 
   g_vo_mtx.lock();
@@ -5275,7 +5249,7 @@ RK_S32 RK_MPI_VO_SetChnAttr(VO_CHN VoChn, const VO_CHN_ATTR_S *pstAttr) {
   ImageRectTotal[1].w = (int)pstAttr->stDispRect.u32Width;
   ImageRectTotal[1].h = (int)pstAttr->stDispRect.u32Height;
   int ret =
-      g_vo_chns[VoChn].rkmedia_flow->Control(S_SRC_DST_RECT, &ImageRectTotal);
+      g_vo_chns[VoChn].rkmedia_flow->Control(S_SRC_DST_RECT, ImageRectTotal);
   if (ret) {
     g_vo_mtx.unlock();
     return -RK_ERR_VO_ILLEGAL_PARAM;
@@ -6296,18 +6270,21 @@ RK_S32 RK_MPI_VP_SetChnAttr(VP_PIPE VpPipe, VP_CHN VpChn,
   if ((VpPipe < 0) || (VpChn < 0) || (VpChn >= VP_MAX_CHN_NUM))
     return -RK_ERR_VP_INVALID_CHNID;
 
-  if (!pstChnAttr || !pstChnAttr->pcVideoNode)
+  if (!pstChnAttr || !pstChnAttr->pcVideoNode || !*pstChnAttr->pcVideoNode ||
+      !pstChnAttr->u32Width || !pstChnAttr->u32Height ||
+      pstChnAttr->u32Width > INT_MAX || pstChnAttr->u32Height > INT_MAX ||
+      pstChnAttr->u32BufCnt < 2 || pstChnAttr->u32BufCnt > INT_MAX ||
+      ImageTypeToString(pstChnAttr->enPixFmt).empty())
     return -RK_ERR_VP_ILLEGAL_PARAM;
 
-  g_vp_mtx.lock();
-  if (g_vp_chns[VpChn].status != CHN_STATUS_CLOSED) {
-    g_vp_mtx.unlock();
+  std::lock_guard<std::mutex> guard(g_vp_mtx);
+  auto &ch = g_vp_chns[VpChn];
+  if (ch.status != CHN_STATUS_CLOSED)
     return -RK_ERR_VP_BUSY;
-  }
-
-  memcpy(&g_vp_chns[VpChn].vp_attr.attr, pstChnAttr, sizeof(VP_CHN_ATTR_S));
-  g_vp_chns[VpChn].status = CHN_STATUS_READY;
-  g_vp_mtx.unlock();
+  ch.device_node = pstChnAttr->pcVideoNode;
+  ch.vp_attr.attr = *pstChnAttr;
+  ch.vp_attr.attr.pcVideoNode = ch.device_node.c_str();
+  ch.status = CHN_STATUS_READY;
 
   return RK_ERR_SYS_OK;
 }
@@ -6386,12 +6363,12 @@ RK_S32 RK_MPI_VP_EnableChn(VP_PIPE VpPipe, VP_CHN VpChn) {
 
   g_vp_chns[VpChn].status = CHN_STATUS_OPEN;
 
-  g_vp_mtx.unlock();
   RKMEDIA_LOGI("%s: Enable VP[%d:%d]:%s, %dx%d End...\n", __func__, VpPipe,
                VpChn, g_vp_chns[VpChn].vp_attr.attr.pcVideoNode,
                g_vp_chns[VpChn].vp_attr.attr.u32Width,
                g_vp_chns[VpChn].vp_attr.attr.u32Height);
 
+  g_vp_mtx.unlock();
   return RK_ERR_SYS_OK;
 }
 
@@ -6399,25 +6376,23 @@ RK_S32 RK_MPI_VP_DisableChn(VP_PIPE VpPipe, VP_CHN VpChn) {
   if ((VpPipe < 0) || (VpChn < 0) || (VpChn >= VP_MAX_CHN_NUM))
     return -RK_ERR_SYS_ILLEGAL_PARAM;
 
-  g_vp_mtx.lock();
-  if (g_vp_chns[VpChn].status == CHN_STATUS_BIND) {
-    g_vp_mtx.unlock();
+  auto &channel = g_vp_chns[VpChn];
+  if (OutputCallbackScope::Contains(&channel))
+    return -RK_ERR_VP_BUSY;
+  std::unique_lock<std::mutex> guard(g_vp_mtx);
+  if (channel.status == CHN_STATUS_CLOSED)
+    return RK_ERR_SYS_OK;
+  if (channel.status == CHN_STATUS_BIND || channel.status == CHN_STATUS_STOPPING)
     return -RK_ERR_SYS_NOT_PERM;
-  }
-
-  RKMEDIA_LOGI("%s: Disable VP[%d:%d]:%s, %dx%d Start...\n", __func__, VpPipe,
-               VpChn, g_vp_chns[VpChn].vp_attr.attr.pcVideoNode,
-               g_vp_chns[VpChn].vp_attr.attr.u32Width,
-               g_vp_chns[VpChn].vp_attr.attr.u32Height);
-  g_vp_chns[VpChn].status = CHN_STATUS_CLOSED;
-  // VP flow Should be released last
-  g_vp_chns[VpChn].rkmedia_flow.reset();
-  g_vp_mtx.unlock();
-
-  RKMEDIA_LOGI("%s: Disable VP[%d:%d]:%s, %dx%d End...\n", __func__, VpPipe,
-               VpChn, g_vp_chns[VpChn].vp_attr.attr.pcVideoNode,
-               g_vp_chns[VpChn].vp_attr.attr.u32Width,
-               g_vp_chns[VpChn].vp_attr.attr.u32Height);
-
+  channel.status = CHN_STATUS_STOPPING;
+  auto flow = std::move(channel.rkmedia_flow);
+  guard.unlock();
+  if (flow)
+    flow->SetOutputCallBack(nullptr, nullptr);
+  RkmediaChnClearBuffer(&channel);
+  flow.reset();
+  guard.lock();
+  channel.out_cb = nullptr;
+  channel.status = CHN_STATUS_CLOSED;
   return RK_ERR_SYS_OK;
 }

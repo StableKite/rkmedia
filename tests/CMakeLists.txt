@@ -63,6 +63,10 @@ if(FLOW)
   endif()
 endif()
 rkmedia_test(c_api c_api.c)
+if(STREAM AND FLOW AND NOT V4L2_CAPTURE AND NOT V4L2_OUTPUT AND NOT DRM_DISPLAY)
+  # Register test streams only when their production counterparts are absent.
+  rkmedia_test(video_devices video_devices.cc)
+endif()
 if(STREAM AND (ALSA_CAPTURE OR ALSA_PLAYBACK))
   set(RKMEDIA_RKAP_TEST_INCLUDE_DIR "" CACHE PATH
     "RKAP headers for isolated VQE adapter tests with test doubles")

@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 #include <sys/prctl.h>
+#include <system_error>
 
 #include "buffer.h"
 #include "flow.h"
@@ -25,7 +26,9 @@ public:
       return -1;
     va_list vl;
     va_start(vl, request);
-    void *arg = va_arg(vl, void *);
+    const bool no_arg = request == S_ENABLE_USER_PICTURE ||
+                        request == S_DISABLE_USER_PICTURE;
+    void *arg = no_arg ? nullptr : va_arg(vl, void *);
     va_end(vl);
     return stream->IoCtrl(request, arg);
   }
@@ -63,10 +66,11 @@ SourceStreamFlow::SourceStreamFlow(const char *param)
   }
   SetFlowTag(tag);
   loop = true;
-  read_thread = new std::thread(&SourceStreamFlow::ReadThreadRun, this);
-  if (!read_thread) {
+  try {
+    read_thread = new std::thread(&SourceStreamFlow::ReadThreadRun, this);
+  } catch (const std::system_error &error) {
     loop = false;
-    SetError(-EINVAL);
+    SetError(-error.code().value());
     return;
   }
 }
