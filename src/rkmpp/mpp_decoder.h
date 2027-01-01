@@ -17,6 +17,7 @@ public:
   MPPDecoder(const char *param);
   virtual ~MPPDecoder() = default;
   static const char *GetCodecName() { return "rkmpp"; }
+  uint32_t Backend() const { return backend_id; }
 
   virtual bool Init() override;
   virtual int Process(const std::shared_ptr<MediaBuffer> &input,
@@ -35,6 +36,7 @@ private:
   bool support_sync;
   bool support_async;
   bool host_jpeg = false;
+  uint32_t backend_id = 0;
   std::mutex jpeg_mutex;
   static const RK_S32 kFRAMEGROUP_MAX_FRAMES = 16;
 };

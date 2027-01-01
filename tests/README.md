@@ -408,3 +408,15 @@ The test compares every NV12 byte, checks 64-bit PTS, EOS in the C++ path,
 rejects a missing EOI marker and verifies decoding resumes on the next JPEG.
 The C channel queues input asynchronously. Acceptance of a packet by
 `RK_MPI_SYS_SendMediaBuffer` does not guarantee a decoded image.
+
+For one synchronous call, include `easymedia/decoder.h`. Use
+`easymedia::DecodeJpegToNv12(jpeg, length, pts, dst, capacity, result)` with
+an `easymedia::JpegDecodeResult`. Pass the exact JPEG byte count through EOI.
+The call reports negative errno on failure. A null destination with zero
+capacity decodes the frame and returns `-ENOSPC` with the required byte count.
+The function writes only visible rows, with no DMA padding. The first UV byte
+is at offset `result.y_stride * result.height`. The two strides are in bytes.
+Backend zero means that the SDK did not report a selection. Hardware is 1
+and FULL VPU is 2. A build without the MPP decoder returns `-ENOSYS`.
+On a Rockchip board use `rkmedia_test_mpp_jpeg fixture/first.jpg
+fixture/first.nv12 --device` with the uniform FFmpeg fixture above.

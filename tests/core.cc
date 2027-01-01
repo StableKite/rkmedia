@@ -1,6 +1,8 @@
 #include "buffer.h"
 #include "check.h"
+#include "decoder.h"
 
+#include <cerrno>
 #include <climits>
 #include <thread>
 
@@ -111,6 +113,15 @@ static void TestAudioFormats() {
 }
 
 int main() {
+  JpegDecodeResult result = {};
+  result.bytes = 19;
+  const int status = DecodeJpegToNv12(nullptr, 0, 0, nullptr, 0, result);
+#ifdef TEST_MPP_DECODER
+  CHECK(status == -EINVAL);
+#else
+  CHECK(status == -ENOSYS);
+#endif
+  CHECK(result.error == status && !result.backend && !result.bytes);
   TestAudioFormats();
   TestFormats();
   TestClone();

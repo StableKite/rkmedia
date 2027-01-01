@@ -405,17 +405,68 @@ static int DrawRegion(const std::shared_ptr<ImageBuffer> &dst,
 }
 #endif
 
-int RgaFilter::IoCtrl(unsigned long int request, ...) {
-  int ret = 0;
-  va_list vl;
-  va_start(vl, request);
-  void *arg = request == S_RGA_STOP_LUMA ? nullptr : va_arg(vl, void *);
-  va_end(vl);
+int RgaFilter::SetConfig(const RgaConfig &config) {
+  auto copy = config;
+  return Control(S_RGA_CFG, &copy);
+}
+int RgaFilter::GetConfig(RgaConfig &config) {
+  return Control(G_RGA_CFG, &config);
+}
+int RgaFilter::SetLine(const ImageBorder &line) {
+  auto copy = line;
+  return Control(S_RGA_LINE_INFO, &copy);
+}
+int RgaFilter::GetLine(ImageBorder &line) {
+  return Control(G_RGA_LINE_INFO, &line);
+}
+int RgaFilter::Show() { return Control(S_RGA_SHOW, nullptr); }
+int RgaFilter::Hide() { return Control(S_RGA_HIDE, nullptr); }
+int RgaFilter::GetRegionLuma(ImageRegionLuma &region) {
+  return Control(G_RGA_REGION_LUMA, &region);
+}
+int RgaFilter::StopLuma() { return Control(S_RGA_STOP_LUMA, nullptr); }
+int RgaFilter::SetOsd(const ImageOsd &osd, size_t bytes) {
+  auto copy = osd;
+  return Control(S_RGA_OSD_INFO, &copy, bytes);
+}
+int RgaFilter::GetOsd(ImageOsd &osd, size_t capacity, size_t &required) {
+  required = 0;
+  if (!osd.data && capacity)
+    return -EINVAL;
+  return Control(G_RGA_OSD_INFO, &osd, capacity, &required);
+}
 
-  if (!arg && request != S_RGA_STOP_LUMA) {
-    RKMEDIA_LOGE("Invalid IoCtrl args(request:%ld, args:NULL)\n", request);
+int RgaFilter::IoCtrl(unsigned long int request, ...) {
+  switch (request) {
+  case S_RGA_SHOW:
+  case S_RGA_HIDE:
+  case S_RGA_STOP_LUMA:
+  case kMixerCancelLuma:
+    return Control(request, nullptr);
+  case S_RGA_CFG:
+  case G_RGA_CFG:
+  case S_RGA_LINE_INFO:
+  case G_RGA_LINE_INFO:
+  case S_RGA_OSD_INFO:
+  case G_RGA_OSD_INFO:
+  case G_RGA_REGION_LUMA:
+  case kMixerReadLuma:
+    break;
+  default:
     return -1;
   }
+  va_list vl;
+  va_start(vl, request);
+  void *arg = va_arg(vl, void *);
+  va_end(vl);
+  return arg ? Control(request, arg) : -1;
+}
+
+int RgaFilter::Control(unsigned long request, void *arg, size_t capacity,
+                       size_t *required) {
+  int ret = 0;
+  if (GetError() < 0)
+    return -1;
 
   switch (request) {
   case S_RGA_CFG: {
@@ -522,6 +573,8 @@ int RgaFilter::IoCtrl(unsigned long int request, ...) {
     const int size = CalPixFmtSize(osd.pix_fmt, osd.w, osd.h);
     if (size <= 0)
       return -EINVAL;
+    if (static_cast<size_t>(size) > capacity)
+      return -ENOSPC;
     std::shared_ptr<void> pixels(malloc(size), free);
     if (!pixels)
       return -ENOMEM;
@@ -538,10 +591,18 @@ int RgaFilter::IoCtrl(unsigned long int request, ...) {
     if (it == osds.end())
       return -ENOENT;
     const auto &info = it->second.info;
+    const int size = CalPixFmtSize(info.fmt, info.w, info.h);
+    if (size <= 0)
+      return -EINVAL;
+    if (required)
+      *required = static_cast<size_t>(size);
     if (osd.data) {
-      if (osd.w != info.w || osd.h != info.h || osd.pix_fmt != info.fmt)
+      if (!required && (osd.w != info.w || osd.h != info.h ||
+                        osd.pix_fmt != info.fmt))
         return -EINVAL;
-      memcpy(osd.data, info.data, CalPixFmtSize(info.fmt, info.w, info.h));
+      if (static_cast<size_t>(size) > capacity)
+        return -ENOSPC;
+      memcpy(osd.data, info.data, size);
     }
     osd.x = info.x;
     osd.y = info.y;

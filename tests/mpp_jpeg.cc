@@ -20,6 +20,36 @@ Bytes Read(const char *path) {
   return Bytes(std::istreambuf_iterator<char>(input), {});
 }
 
+void Public(const Bytes &jpeg, const Bytes &ref, bool device) {
+  const auto original = jpeg;
+  Bytes guard(bytes + 2, 0x5a);
+  JpegDecodeResult result = {};
+  auto call = [&](size_t length, size_t capacity) {
+    int status = DecodeJpegToNv12(jpeg.data(), length, pts, guard.data() + 1,
+                                  capacity, result);
+    CHECK(result.error == status);
+    CHECK(jpeg == original);
+    return status;
+  };
+  CHECK(DecodeJpegToNv12(nullptr, 0, pts, nullptr, 0, result) == -EINVAL);
+  CHECK(DecodeJpegToNv12(jpeg.data(), jpeg.size(), pts, nullptr, 0, result)
+        == -ENOSPC);
+  CHECK(result.bytes == bytes && result.pts == pts);
+  CHECK(call(jpeg.size(), bytes - 1) == -ENOSPC);
+  CHECK(result.bytes == bytes && result.pts == pts);
+  CHECK(call(jpeg.size() - 2, bytes) == -EINVAL);
+  CHECK(!result.bytes);
+  CHECK(guard == Bytes(bytes + 2, 0x5a));
+  CHECK(!call(jpeg.size(), bytes));
+  CHECK(result.width == 128 && result.height == 96 && result.bytes == bytes);
+  CHECK(result.y_stride == 128 && result.uv_stride == 128 && result.pts == pts);
+  CHECK(device ? result.backend <= 1 : result.backend == 2);
+  CHECK(guard.front() == 0x5a && guard.back() == 0x5a);
+  CHECK(!memcmp(guard.data() + 1, ref.data(), bytes));
+  printf("Public JPEG backend=%u, %zu bytes, pts=%lld\n", result.backend,
+         result.bytes, static_cast<long long>(result.pts));
+}
+
 void Direct(Bytes &jpeg, const Bytes &ref) {
   const char *args = KEY_INPUTDATATYPE "=" IMAGE_JPEG "\n"
                      KEY_OUTPUTDATATYPE "=" IMAGE_NV12 "\n"
@@ -93,11 +123,17 @@ void Channel(const Bytes &jpeg, const Bytes &ref) {
 } // namespace
 
 int main(int argc, char **argv) {
-  CHECK(argc == 3);
+  const bool device = argc == 4 && !strcmp(argv[3], "--device");
+  CHECK(argc == 3 || device);
   auto jpeg = Read(argv[1]);
   auto ref = Read(argv[2]);
   CHECK(jpeg.size() > 2 && ref.size() == bytes);
   CHECK(jpeg[jpeg.size() - 2] == 0xff && jpeg.back() == 0xd9);
+  Public(jpeg, ref, device);
+  if (device) {
+    puts("PASS public JPEG device decode");
+    return 0;
+  }
   Direct(jpeg, ref);
   Channel(jpeg, ref);
   puts("PASS direct and VDEC, 18432 NV12 bytes, PTS, EOS, truncated JPEG and recovery");

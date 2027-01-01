@@ -8,6 +8,7 @@
 #include "buffer.h"
 #include "filter.h"
 #include "image.h"
+#include "media_config.h"
 
 // Public types and the static member declaration need only an incomplete
 // type. Keep the vendor header available to existing SDK-based clients.
@@ -42,7 +43,7 @@ class ImageBuffer;
 
 typedef enum { FLIP_NULL, FLIP_H, FLIP_V, FLIP_HV } FlipEnum;
 
-class RgaFilter : public Filter {
+class _API RgaFilter : public Filter {
 public:
   RgaFilter(const char *param);
   virtual ~RgaFilter();
@@ -54,7 +55,26 @@ public:
   static RockchipRga gRkRga;
   virtual int IoCtrl(unsigned long int request _UNUSED, ...) override;
 
+  // Direct controls on this filter. FilterFlow still uses the input index.
+  int SetConfig(const RgaConfig &config);
+  int GetConfig(RgaConfig &config);
+  int SetLine(const ImageBorder &line);
+  int GetLine(ImageBorder &line);
+  int Show();
+  int Hide();
+  int GetRegionLuma(ImageRegionLuma &region);
+  int StopLuma();
+
+  // SetOsd copies enabled pixels before returning. Disable by id with
+  // enable=0. GetOsd uses id and data from osd. Pass null data and zero
+  // capacity for metadata only. On -ENOSPC, required is the current byte
+  // count and no pixels have been copied. Retry if the overlay changed.
+  int SetOsd(const ImageOsd &osd, size_t bytes);
+  int GetOsd(ImageOsd &osd, size_t capacity, size_t &required);
+
 private:
+  _LOCAL int Control(unsigned long request, void *arg,
+                     size_t capacity = SIZE_MAX, size_t *required = nullptr);
   // After initialization, these parameters cannot be changed.
   // Rect must be within the maximum range.
   unsigned int src_max_width;

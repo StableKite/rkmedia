@@ -7,8 +7,27 @@
 
 #include "codec.h"
 #include "media_reflector.h"
+#include <stddef.h>
+#include <stdint.h>
 
 namespace easymedia {
+
+struct JpegDecodeResult {
+  uint32_t width, height;
+  uint32_t y_stride, uv_stride;
+  size_t bytes;
+  int64_t pts;
+  uint32_t backend; // MPP query: 0 unavailable, 1 hardware, 2 FULL VPU
+  int error;
+};
+
+// Decode one complete JPEG ending in EOI via MPP. Neither pointer is
+// retained. The output contains packed Y rows followed by interleaved UV
+// rows. Return zero or a negative errno, also stored in result.error.
+// On -ENOSPC, result.bytes is the required capacity. No output bytes are
+// changed on error. A null output with zero capacity is a size query.
+_API int DecodeJpegToNv12(const void *jpeg, size_t length, int64_t pts,
+                         void *output, size_t capacity, JpegDecodeResult &result);
 
 DECLARE_FACTORY(Decoder)
 

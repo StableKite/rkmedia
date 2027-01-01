@@ -3,8 +3,18 @@
 // found in the LICENSE file.
 
 #include "decoder.h"
+#include <cerrno>
 
 namespace easymedia {
+
+#ifndef RKMEDIA_MPP_DECODER_ENABLED
+int DecodeJpegToNv12(const void *, size_t, int64_t, void *, size_t,
+                     JpegDecodeResult &result) {
+  result = {};
+  result.error = -ENOSYS;
+  return result.error;
+}
+#endif
 
 DEFINE_REFLECTOR(Decoder)
 

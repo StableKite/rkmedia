@@ -3,6 +3,7 @@
 #include "flow.h"
 #include "image.h"
 #include "media_config.h"
+#include "rga_filter.h"
 #include "rkmedia_api.h"
 
 #include <cerrno>
@@ -12,6 +13,77 @@
 #include <future>
 
 using namespace easymedia;
+
+static void TestDirectControls() {
+  RgaFilter filter("rect=(0,0,128,64)->(0,0,64,96)\n");
+  RgaConfig config = {};
+  CHECK(!filter.GetConfig(config));
+  CHECK(config.src_rect.w == 128 && config.dst_rect.h == 96);
+  config.rotation = 90;
+  config.src_rect = {8, 0, 120, 64};
+  CHECK(!filter.SetConfig(config));
+  config.rotation = 91;
+  CHECK(filter.SetConfig(config) == -1);
+  CHECK(!filter.GetConfig(config) && config.rotation == 90);
+  CHECK(config.src_rect.x == 8);
+  CHECK(!filter.Hide() && !filter.Show());
+  CHECK(!filter.IoCtrl(S_RGA_HIDE) && !filter.IoCtrl(S_RGA_SHOW));
+  CHECK(filter.IoCtrl(ULONG_MAX) == -1);
+  CHECK(filter.IoCtrl(G_RGA_CFG, static_cast<void *>(nullptr)) == -1);
+  ImageBorder line = {};
+  line.id = 4;
+  CHECK(filter.GetLine(line) == -ENOENT);
+  line.enable = 1;
+  line.w = line.h = 16;
+  CHECK(!filter.SetLine(line));
+  line.h = 0;
+  CHECK(!filter.GetLine(line) && line.h == 16);
+
+  ImageOsd osd = {};
+  osd.id = 3;
+  osd.pix_fmt = PIX_FMT_ARGB8888;
+  osd.enable = 1;
+  osd.w = osd.h = 16;
+  uint8_t pixels[16 * 16 * 4];
+  memset(pixels, 83, sizeof(pixels));
+  osd.data = pixels;
+  CHECK(filter.SetOsd(osd, sizeof(pixels) - 1) == -ENOSPC);
+  CHECK(!filter.SetOsd(osd, sizeof(pixels)));
+  memset(pixels, 0, sizeof(pixels));
+  ImageOsd dest = {};
+  dest.id = 3;
+  size_t required = 0;
+  CHECK(!filter.GetOsd(dest, 0, required));
+  CHECK(required == sizeof(pixels) && !dest.data && dest.w == 16);
+  dest.data = pixels;
+  CHECK(filter.GetOsd(dest, sizeof(pixels) - 1, required) == -ENOSPC);
+  CHECK(required == sizeof(pixels));
+  for (auto byte : pixels)
+    CHECK(!byte);
+  CHECK(!filter.GetOsd(dest, sizeof(pixels), required));
+  for (auto byte : pixels)
+    CHECK(byte == 83);
+  osd.enable = 0;
+  osd.data = nullptr;
+  CHECK(!filter.SetOsd(osd, 0));
+  CHECK(filter.GetOsd(dest, sizeof(pixels), required) == -ENOENT && !required);
+
+  ImageRegionLuma query = {};
+  CHECK(filter.GetRegionLuma(query) == -EINVAL);
+  query.region_num = 1;
+  query.region[0] = {0, 0, 16, 16};
+  query.ms = 3;
+  CHECK(filter.GetRegionLuma(query) == -ETIMEDOUT);
+  query.ms = -1;
+  auto reader = std::async(std::launch::async, [&] {
+    return filter.GetRegionLuma(query);
+  });
+  CHECK(reader.wait_for(std::chrono::milliseconds(30)) == std::future_status::timeout);
+  CHECK(!filter.StopLuma());
+  CHECK(reader.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+  CHECK(reader.get() == -ECANCELED);
+  CHECK(filter.GetRegionLuma(query) == -ECANCELED);
+}
 
 static void TestMixerControls() {
   CHECK(!RK_MPI_SYS_Init());
@@ -77,6 +149,7 @@ static void TestMixerControls() {
 }
 
 int main() {
+  TestDirectControls();
   TestMixerControls();
   const std::string args = "rect=(0,0,128,64)->(0,0,64,96)\n";
   for (auto bad : {"rotate=oops", "rotate=45", "flip=4", "flip=1.5",

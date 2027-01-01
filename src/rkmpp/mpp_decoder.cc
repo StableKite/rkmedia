@@ -120,10 +120,12 @@ bool MPPDecoder::Init() {
   // Ask the initialized context. Codec support and SoC capabilities cannot
   // tell us whether this particular decoder selected a software backend.
   host_jpeg = false;
+  backend_id = 0;
   if (coding_type == MPP_VIDEO_CodingMJPEG) {
     RK_U32 backend = 0;
     if (mpi->control(ctx, MPP_DEC_GET_BACKEND, &backend) == MPP_OK) {
       RKMEDIA_LOGI("MPP_DEC_GET_BACKEND=%u\n", backend);
+      backend_id = backend;
       host_jpeg = backend == MPP_DEC_BACKEND_FULLVPU;
       if (host_jpeg && output_format == PIX_FMT_NONE)
         output_format = PIX_FMT_NV12;
@@ -717,6 +719,83 @@ RETRY_GET_FRAME:
 out:
   mpp_frame_deinit(&mppframe);
   return nullptr;
+}
+
+static int DecodeJpeg(const void *jpeg, size_t length, int64_t pts,
+                      void *output, size_t capacity, JpegDecodeResult &result) {
+  if (!jpeg || length < 4 || length > INT_MAX || (!output && capacity))
+    return -EINVAL;
+  const auto *data = static_cast<const uint8_t *>(jpeg);
+  int width, height;
+  bool full_chroma;
+  if (data[length - 2] != 0xff || data[length - 1] != 0xd9 ||
+      !JpegGeometry(data, length, width, height, full_chroma))
+    return -EINVAL;
+
+  MPPDecoder decoder(KEY_INPUTDATATYPE "=" IMAGE_JPEG "\n"
+                     KEY_OUTPUTDATATYPE "=" IMAGE_NV12 "\n"
+                     KEY_MPP_SPLIT_MODE "=0\n");
+  if (!decoder.Init())
+    return -EIO;
+  result.backend = decoder.Backend();
+  // MPP packet buffers are mutable. Keep the caller's bytes read-only.
+  auto packet = MediaBuffer::Alloc(length);
+  if (!packet || !packet->GetPtr())
+    return -ENOMEM;
+  memcpy(packet->GetPtr(), data, length);
+  packet->SetValidSize(length);
+  packet->SetUSTimeStamp(pts);
+  std::shared_ptr<MediaBuffer> frame = std::make_shared<ImageBuffer>();
+  const int status = decoder.Process(packet, frame, nullptr);
+  if (status)
+    return status;
+  auto &image = static_cast<ImageBuffer &>(*frame);
+  const auto &info = image.GetImageInfo();
+  const int chroma_width = (width + 1) & ~1;
+  const int chroma_height = (height + 1) / 2;
+  if (info.pix_fmt != PIX_FMT_NV12 || info.width != width ||
+      info.height != height || info.vir_width < chroma_width ||
+      info.vir_height < height || !image.GetPtr())
+    return -EIO;
+  const size_t stride = info.vir_width;
+  const uint64_t end = uint64_t(stride) *
+                       (uint64_t(info.vir_height) + chroma_height - 1) +
+                       chroma_width;
+  if (end > image.GetValidSize() || end > image.GetSize())
+    return -EIO;
+  result.width = result.y_stride = width;
+  result.height = height;
+  result.uv_stride = chroma_width;
+  result.bytes = size_t(width) * height + size_t(chroma_width) * chroma_height;
+  result.pts = image.GetUSTimeStamp();
+  if (capacity < result.bytes)
+    return -ENOSPC;
+
+  image.BeginCPUAccess(true);
+  const auto *src = static_cast<const uint8_t *>(image.GetPtr());
+  auto *dst = static_cast<uint8_t *>(output);
+  for (int y = 0; y < height; ++y) {
+    memcpy(dst, src + y * stride, width);
+    dst += width;
+  }
+  src += stride * info.vir_height;
+  for (int y = 0; y < chroma_height; ++y) {
+    memcpy(dst, src + y * stride, chroma_width);
+    dst += chroma_width;
+  }
+  image.EndCPUAccess(true);
+  return 0;
+}
+
+int DecodeJpegToNv12(const void *jpeg, size_t length, int64_t pts,
+                     void *output, size_t capacity, JpegDecodeResult &result) {
+  result = {};
+  try {
+    result.error = DecodeJpeg(jpeg, length, pts, output, capacity, result);
+  } catch (const std::bad_alloc &) {
+    result.error = -ENOMEM;
+  }
+  return result.error;
 }
 
 DEFINE_VIDEO_DECODER_FACTORY(MPPDecoder)
