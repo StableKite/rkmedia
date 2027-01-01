@@ -9,7 +9,17 @@
 extern "C" {
 #endif
 
+#if defined(_WIN32)
+#if defined(EASYMEDIA_BUILD_DLL)
+#define _CAPI __declspec(dllexport)
+#elif defined(EASYMEDIA_USE_DLL)
+#define _CAPI __declspec(dllimport)
+#else
+#define _CAPI
+#endif
+#else
 #define _CAPI __attribute__((visibility("default")))
+#endif
 
 /*
  * Modern rockchip_mpp also defines the legacy RK_* scalar types and RK_BOOL.

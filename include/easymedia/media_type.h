@@ -5,6 +5,8 @@
 #ifndef EASYMEDIA_MEDIA_TYPE_H_
 #define EASYMEDIA_MEDIA_TYPE_H_
 
+#include "easymedia_export.h"
+
 enum class Type { None = -1, Audio = 0, Image, Video, Text };
 
 // My fixed convention:
@@ -114,9 +116,9 @@ typedef enum {
   CODEC_TYPE_NB
 } CodecType;
 
-__attribute__((visibility("default"))) const char *
+_API const char *
 CodecTypeToString(CodecType fmt);
-__attribute__((visibility("default"))) CodecType
+_API CodecType
 StringToCodecType(const char *fmt_str);
 
 #include <string>

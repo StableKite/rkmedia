@@ -15,6 +15,7 @@ function(rkmedia_test name source)
 endfunction()
 
 rkmedia_test(core core.cc)
+rkmedia_test(portable portable.cc)
 rkmedia_test(buffer_extra buffer_extra.cc)
 if(OGG AND OGGVORBIS_DEMUXER AND OGGVORBIS_MUXER AND VORBIS_ENCODER AND OGG_MUXER)
   rkmedia_test(ogg ogg.cc)

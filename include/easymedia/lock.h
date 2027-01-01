@@ -6,7 +6,10 @@
 #define EASYMEDIA_LOCK_H_
 
 #include <assert.h>
+#include "easymedia_export.h"
+#ifndef _WIN32
 #include <pthread.h>
+#endif
 
 #include <atomic>
 #include <chrono>
@@ -17,7 +20,7 @@ namespace easymedia {
 
 // Inline Flow methods can be devirtualized by a client compiler. The lock
 // entry points must therefore be available from the shared library.
-class __attribute__((visibility("default"))) LockMutex {
+class _API LockMutex {
 public:
   LockMutex();
   virtual ~LockMutex();
@@ -40,7 +43,7 @@ public:
   virtual void unlock() {}
 };
 
-class __attribute__((visibility("default"))) ConditionLockMutex : public LockMutex {
+class _API ConditionLockMutex : public LockMutex {
 public:
   virtual ~ConditionLockMutex() = default;
   virtual void lock() override;
@@ -57,7 +60,7 @@ private:
   std::condition_variable_any cond;
 };
 
-class __attribute__((visibility("default"))) ReadWriteLockMutex : public LockMutex {
+class _API ReadWriteLockMutex : public LockMutex {
 public:
   ReadWriteLockMutex();
   virtual ~ReadWriteLockMutex();
@@ -68,11 +71,19 @@ public:
   bool valid;
 
 private:
-  // if c++17, std::shared_mutex
+#ifdef _WIN32
+  // The public unlock() serves both read and write acquisitions.
+  std::mutex mutex;
+  std::condition_variable changed;
+  unsigned readers = 0;
+  unsigned writers_waiting = 0;
+  bool writing = false;
+#else
   pthread_rwlock_t rwlock;
+#endif
 };
 
-class __attribute__((visibility("default"))) SpinLockMutex : public LockMutex {
+class _API SpinLockMutex : public LockMutex {
 public:
   SpinLockMutex();
   virtual ~SpinLockMutex() = default;

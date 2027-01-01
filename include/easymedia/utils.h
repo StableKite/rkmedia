@@ -5,6 +5,11 @@
 #ifndef EASYMEDIA_UTILS_H_
 #define EASYMEDIA_UTILS_H_
 
+#include "easymedia_export.h"
+#include <cerrno>
+#include <chrono>
+#include <cstdio>
+#include <cstdint>
 #include <stdarg.h>
 #include <string.h>
 #ifdef RKMEDIA_SUPPORT_MINILOG
@@ -26,9 +31,16 @@ extern short g_level_list[RK_ID_BUTT];
 extern int rkmedia_log_method;
 extern const char *mod_tag_list[RK_ID_BUTT];
 
+#if defined(_MSC_VER) && !defined(__clang__)
+#include <intrin.h>
+#define RKMEDIA_LOG_LEVEL(p) _InterlockedCompareExchange16((p), 0, 0)
+#else
+#define RKMEDIA_LOG_LEVEL(p) __atomic_load_n((p), __ATOMIC_RELAXED)
+#endif
+
 #define LOG_LEVEL_JUDGE(FILTER_LEVEL)                                          \
   {                                                                            \
-    if (__atomic_load_n(&g_level_list[MOD_TAG], __ATOMIC_RELAXED) <            \
+    if (RKMEDIA_LOG_LEVEL(&g_level_list[MOD_TAG]) <                             \
         FILTER_LEVEL)                                                          \
       break;                                                                   \
   }
@@ -93,11 +105,8 @@ extern const char *mod_tag_list[RK_ID_BUTT];
   } while (0)
 #endif // RKMEDIA_SUPPORT_MINILOG
 
-#define _UNUSED __attribute__((unused))
 #define UNUSED(x) (void)x
 
-#define _LOCAL __attribute__((visibility("hidden")))
-#define _API __attribute__((visibility("default")))
 
 _API void LOG_INIT();
 _API void LOG_DEINIT();

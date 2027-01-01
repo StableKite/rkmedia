@@ -8,8 +8,15 @@
 #include <inttypes.h>
 #include <stdint.h>
 #include <string.h>
+#ifdef _WIN32
+#ifndef _TIMEVAL_DEFINED
+#include <winsock2.h>
+#endif
+#else
 #include <sys/time.h>
+#endif
 
+#include <limits>
 #include <list>
 #include <memory>
 #include <string>
@@ -154,12 +161,7 @@ public:
   void SetUserFlag(uint32_t flag) { user_flag = flag; }
   // microsecond
   int64_t GetUSTimeStamp() const { return ustimestamp; }
-  struct timeval GetTimeVal() const {
-    struct timeval ret;
-    ret.tv_sec = ustimestamp / 1000000LL;
-    ret.tv_usec = ustimestamp % 1000000LL;
-    return ret;
-  }
+  struct timeval GetTimeVal() const { return ToTimeVal(ustimestamp); }
   void SetUSTimeStamp(int64_t us) { ustimestamp = us; }
   void SetTimeVal(const struct timeval &val) {
     AssignTime(val, ustimestamp);
@@ -180,12 +182,7 @@ public:
     }
   }
   int64_t GetAtomicClock() const { return atomic_clock; }
-  struct timeval GetAtomicTimeVal() const {
-    struct timeval ret;
-    ret.tv_sec = atomic_clock / 1000000LL;
-    ret.tv_usec = atomic_clock % 1000000LL;
-    return ret;
-  }
+  struct timeval GetAtomicTimeVal() const { return ToTimeVal(atomic_clock); }
   void SetAtomicClock(int64_t us) { atomic_clock = us; }
   void SetAtomicTimeVal(const struct timeval &val) {
     AssignTime(val, atomic_clock);
@@ -241,9 +238,25 @@ public:
 #endif // RKMEDIA_TIMESTAMP_DEBUG
 
 private:
+  // Windows timeval and some 32-bit Unix targets use 32-bit seconds.
+  static struct timeval ToTimeVal(int64_t timestamp) {
+    struct timeval result = {};
+    using Seconds = decltype(result.tv_sec);
+    const int64_t seconds = timestamp / 1000000;
+    if (seconds < (std::numeric_limits<Seconds>::min)() ||
+        seconds > (std::numeric_limits<Seconds>::max)()) {
+      errno = EOVERFLOW;
+      return result;
+    }
+    result.tv_sec = static_cast<Seconds>(seconds);
+    result.tv_usec = static_cast<decltype(result.tv_usec)>(timestamp % 1000000);
+    return result;
+  }
+
   // Keep the last timestamp if a driver returns an unrepresentable timeval.
   static void AssignTime(const struct timeval &val, int64_t &timestamp) {
-    if (val.tv_sec < INT64_MIN / 1000000 || val.tv_sec > INT64_MAX / 1000000)
+    const int64_t sec = val.tv_sec;
+    if (sec < INT64_MIN / 1000000 || sec > INT64_MAX / 1000000)
       return;
     const int64_t seconds = val.tv_sec * 1000000LL;
     if ((val.tv_usec > 0 && seconds > INT64_MAX - val.tv_usec) ||

@@ -42,6 +42,39 @@ void ConditionLockMutex::unlock() {
 void ConditionLockMutex::wait() { cond.wait(mtx); }
 void ConditionLockMutex::notify() { cond.notify_all(); }
 
+#ifdef _WIN32
+ReadWriteLockMutex::ReadWriteLockMutex() : valid(true) {}
+ReadWriteLockMutex::~ReadWriteLockMutex() = default;
+
+void ReadWriteLockMutex::lock() {
+  std::unique_lock<std::mutex> guard(mutex);
+  ++writers_waiting;
+  changed.wait(guard, [this] { return !writing && !readers; });
+  --writers_waiting;
+  writing = true;
+  locktimeinc();
+}
+
+void ReadWriteLockMutex::read_lock() {
+  std::unique_lock<std::mutex> guard(mutex);
+  changed.wait(guard, [this] { return !writing && !writers_waiting; });
+  ++readers;
+  locktimeinc();
+}
+
+void ReadWriteLockMutex::unlock() {
+  std::lock_guard<std::mutex> guard(mutex);
+  locktimedec();
+  if (writing)
+    writing = false;
+  else {
+    assert(readers);
+    --readers;
+  }
+  if (!readers)
+    changed.notify_all();
+}
+#else
 ReadWriteLockMutex::ReadWriteLockMutex() : valid(true) {
   int ret = pthread_rwlock_init(&rwlock, NULL);
   if (ret) {
@@ -69,6 +102,8 @@ void ReadWriteLockMutex::read_lock() {
     pthread_rwlock_rdlock(&rwlock);
   locktimeinc();
 }
+
+#endif
 
 SpinLockMutex::SpinLockMutex() { flag.clear(std::memory_order_relaxed); }
 void SpinLockMutex::lock() {

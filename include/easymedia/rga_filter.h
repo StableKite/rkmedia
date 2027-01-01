@@ -9,6 +9,8 @@
 #include "filter.h"
 #include "image.h"
 
+// Public types and the static member declaration need only an incomplete
+// type. Keep the vendor header available to existing SDK-based clients.
 #if defined(__GNUC__)
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wpedantic"
@@ -17,13 +19,15 @@
 #pragma clang diagnostic ignored "-Wgnu-anonymous-struct"
 #pragma clang diagnostic ignored "-Wnested-anon-types"
 #endif
-#if defined(__has_include)
+#if defined(_WIN32) && !defined(RKMEDIA_RKRGA_ENABLED)
+class RockchipRga;
+#elif defined(__has_include)
 #if __has_include(<rga/RockchipRga.h>)
 #include <rga/RockchipRga.h>
 #elif __has_include(<RockchipRga.h>)
 #include <RockchipRga.h>
 #else
-#error "librga RockchipRga.h was not found"
+class RockchipRga;
 #endif
 #else
 #include <rga/RockchipRga.h>

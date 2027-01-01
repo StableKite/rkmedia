@@ -11,7 +11,6 @@
 #include <memory>
 #include <new>
 #include <string.h>
-#include <sys/time.h>
 #include <thread>
 #include <vector>
 
