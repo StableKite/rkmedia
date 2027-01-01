@@ -4,6 +4,7 @@
 #include "key_string.h"
 
 #include <chrono>
+#include <climits>
 #include <condition_variable>
 #include <mutex>
 #include <thread>
@@ -185,6 +186,123 @@ private:
   bool started = false;
 };
 
+class Routes : public Flow {
+public:
+  using Flow::SetOutput;
+  ~Routes() override { StopAllThread(); }
+  bool Install(SlotMap &map) { return InstallSlotMap(map, "route", 0); }
+  void AddRoute(int slot, Model model = Model::SYNC) {
+    SlotMap map;
+    map.thread_model = model;
+    map.input_slots = map.output_slots = {slot};
+    map.process = [](Flow *flow, MediaBufferVector &in) {
+      auto *routes = static_cast<Routes *>(flow);
+      CHECK(in.size() == 1);
+      if (in[0])
+        return routes->SetOutput(in[0], in[0]->GetUSTimeStamp());
+      std::lock_guard<std::mutex> guard(routes->mutex);
+      ++routes->ticks;
+      routes->cond.notify_one();
+      return true;
+    };
+    map.interval = 1;
+    CHECK(Install(map));
+  }
+  void WaitTicks(int n) {
+    std::unique_lock<std::mutex> lock(mutex);
+    CHECK(cond.wait_for(lock, std::chrono::seconds(5), [&] { return ticks >= n; }));
+  }
+  void CheckSettings() {
+    CHECK(v_input.at(3).max_cache_num == 2 && !v_input.at(3).fetch_block);
+    CHECK(v_input.at(0).max_cache_num == 5 && v_input.at(0).fetch_block);
+    CHECK(downflowmap.at(4).hold_input == HoldInputMode::HOLD_INPUT);
+    CHECK(downflowmap.at(1).hold_input == HoldInputMode::NONE);
+  }
+  int ticks = 0;
+  std::mutex mutex;
+  std::condition_variable cond;
+};
+
+static void TestSlotGrowth() {
+  Routes routes;
+  routes.AddRoute(1);
+  auto sink = std::make_shared<Queue>(InputMode::BLOCKING);
+  sink->Resume();
+  CHECK(routes.AddDownFlow(sink, 1, 0));
+  routes.AddRoute(7, Model::ASYNCATOMIC);
+  routes.WaitTicks(1);
+  for (int i = 8; i <= 256; i *= 2)
+    routes.AddRoute(i);
+  routes.WaitTicks(3);
+  CHECK(routes.AddDownFlow(sink, 256, 0));
+  for (int slot : {1, 256}) {
+    auto packet = std::make_shared<MediaBuffer>();
+    packet->SetUSTimeStamp(slot);
+    routes.SendInput(packet, slot);
+  }
+  sink->CheckLast(256);
+}
+
+static void TestSlotOrder() {
+  Routes routes;
+  SlotMap map;
+  map.thread_model = Model::ASYNCCOMMON;
+  map.input_slots = {3, 0};
+  map.input_maxcachenum = {2, 5};
+  map.fetch_block = {false, true};
+  map.output_slots = {4, 1};
+  map.hold_input = {HoldInputMode::HOLD_INPUT, HoldInputMode::NONE};
+  map.process = [](Flow *flow, MediaBufferVector &in) {
+    auto *sender = static_cast<Routes *>(flow);
+    CHECK(in.size() == 2);
+    for (size_t i = 0; i < in.size(); ++i)
+      if (in[i]) {
+        CHECK(in[i]->GetUSTimeStamp() == (i ? 2 : 1));
+        CHECK(sender->SetOutput(in[i], 1));
+      }
+    return true;
+  };
+  SlotMap original = map;
+  CHECK(routes.Install(map));
+  CHECK(map.input_slots == original.input_slots);
+  CHECK(map.output_slots == original.output_slots);
+  CHECK(!routes.Install(map));
+  map.input_slots = {8, 6, 8};
+  map.input_maxcachenum.resize(3);
+  map.output_slots = {9};
+  CHECK(!routes.Install(map));
+  CHECK(map.input_slots == std::vector<int>({8, 6, 8}));
+  map.input_slots = {8};
+  map.output_slots = {9, 6, 9};
+  CHECK(!routes.Install(map));
+  CHECK(map.output_slots == std::vector<int>({9, 6, 9}));
+  map.output_slots = {6};
+  for (int slot : {-1, INT_MAX}) {
+    map.input_slots = {slot};
+    CHECK(!routes.Install(map));
+  }
+  map.input_slots.clear();
+  CHECK(!routes.Install(map));
+  routes.AddRoute(31);
+  routes.CheckSettings();
+  auto sink = std::make_shared<Queue>(InputMode::BLOCKING);
+  sink->Resume();
+  CHECK(routes.AddDownFlow(sink, 1, 0));
+  auto first = std::make_shared<MediaBuffer>();
+  auto second = std::make_shared<MediaBuffer>();
+  first->SetUSTimeStamp(1);
+  second->SetUSTimeStamp(2);
+  routes.SendInput(first, 3);
+  sink->WaitFor(1);
+  routes.SendInput(second, 0);
+  sink->CheckLast(2);
+  Routes large;
+  original.input_maxcachenum = {INT_MAX, INT_MAX};
+  CHECK(large.Install(original));
+  unsigned total, used;
+  CHECK(!large.GetCachedBufferNum(total, used) && !used && total == UINT_MAX);
+}
+
 static void TestSlotParameters() {
   SlotMap slots;
   int limit = 3;
@@ -205,6 +323,8 @@ static void TestSlotParameters() {
 }
 
 int main() {
+  TestSlotOrder();
+  TestSlotGrowth();
   TestSlotParameters();
   TestFullQueue(InputMode::BLOCKING);
   TestFullQueue(InputMode::DROPFRONT);

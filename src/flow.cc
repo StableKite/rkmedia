@@ -27,6 +27,10 @@ public:
   bool Start();
   void RunOnce();
   bool IsProcessing();
+  void PauseTimer(std::vector<std::unique_lock<std::mutex>> &locks) {
+    if (model == Model::ASYNCATOMIC)
+      locks.emplace_back(timer_mutex);
+  }
 
 private:
   void WhileRun();
@@ -54,6 +58,7 @@ private:
   std::thread *th;
   FunctionProcess th_run;
   std::atomic<bool> is_processing;
+  std::mutex timer_mutex;
 
   MediaBufferVector in_vector;
   decltype(&FlowCoroutine::SyncFetchInput) fetch_input_func;
@@ -112,9 +117,10 @@ bool FlowCoroutine::Start() {
   }
   in_vector.resize(in_slots.size());
   if (need_thread) {
-    th = new std::thread(func, this);
-    if (!th) {
-      errno = ENOMEM;
+    try {
+      th = new std::thread(func, this);
+    } catch (const std::system_error &error) {
+      errno = error.code().value();
       return false;
     }
   }
@@ -194,7 +200,10 @@ void FlowCoroutine::WhileRunSleep() {
   RKMEDIA_LOGD("flow-name %s\n", this->name.c_str());
 
   while (flow->enable) {
-    RunOnce();
+    {
+      std::lock_guard<std::mutex> guard(timer_mutex);
+      RunOnce();
+    }
     next += period;
     AutoLockMutex guard(flow->cond_mtx);
     flow->cond_mtx.wait_until(next, [this] { return !flow->enable; });
@@ -476,24 +485,26 @@ bool Flow::IsAllBuffEmpty() {
 
 int Flow::GetCachedBufferNum(unsigned int &total, unsigned int &used) {
   AutoLockMutex guard(cond_mtx);
-  total = used = 0;
+  uint64_t capacity = 0, occupied = 0;
   for (auto &input : v_input) {
     if (!input.valid)
       continue;
     if (input.thread_model == Model::ASYNCCOMMON) {
-      used += input.cached_buffers.size();
-      total += input.max_cache_num > 0 ? input.max_cache_num
-                                       : input.cached_buffers.size();
+      occupied += input.cached_buffers.size();
+      capacity += input.max_cache_num > 0 ? input.max_cache_num
+                                          : input.cached_buffers.size();
     } else if (input.thread_model == Model::ASYNCATOMIC) {
       AutoLockMutex lock(input.spin_mtx);
-      used += input.cached_buffer ? 1 : 0;
-      ++total;
+      occupied += input.cached_buffer ? 1 : 0;
+      ++capacity;
     }
-    ++total;
+    ++capacity;
   }
   for (auto &worker : coroutines)
     if (worker->IsProcessing())
-      ++used;
+      ++occupied;
+  total = std::min<uint64_t>(UINT_MAX, std::max(capacity, occupied));
+  used = std::min<uint64_t>(UINT_MAX, occupied);
   return 0;
 }
 
@@ -575,20 +586,16 @@ void Flow::DumpBase(std::string &dump_info) {
   dump_info = dump.str();
 }
 
-static bool check_slots(std::vector<int> &slots, const char *debugstr) {
+// Slot order also indexes the cache limits, fetch flags and hold modes.
+static bool check_slots(std::vector<int> slots, const char *debugstr) {
   if (slots.empty())
     return true;
   std::sort(slots.begin(), slots.end());
   if (slots.front() < 0 || slots.back() == INT_MAX)
     return false;
-  auto iend = std::unique(slots.begin(), slots.end());
-  if (iend != slots.end()) {
-    RKMEDIA_LOGI("%s slot duplicate :", debugstr);
-    while (iend != slots.end()) {
-      RKMEDIA_LOGI(" %d", *iend);
-      iend++;
-    }
-    RKMEDIA_LOGI("\n");
+  auto duplicate = std::adjacent_find(slots.begin(), slots.end());
+  if (duplicate != slots.end()) {
+    RKMEDIA_LOGI("%s slot duplicate: %d\n", debugstr, *duplicate);
     return false;
   }
   return true;
@@ -596,8 +603,13 @@ static bool check_slots(std::vector<int> &slots, const char *debugstr) {
 
 Flow::FlowMap::FlowMap(FlowMap &&fm) : FlowMap() {
   if (fm.valid) {
-    RKMEDIA_LOGI("Flow::FlowMap is not copyable and moveable after inited\n");
-    assert(0);
+    valid = true;
+    hold_input = fm.hold_input;
+    set_output_behavior = fm.set_output_behavior;
+    flows.swap(fm.flows);
+    cached_buffers.swap(fm.cached_buffers);
+    cached_buffer.swap(fm.cached_buffer);
+    fm.valid = false;
   }
 }
 
@@ -623,8 +635,11 @@ void Flow::FlowMap::SetOutputToQueueBehavior(
 
 Flow::Input::Input(Input &&in) : Input() {
   if (in.valid) {
-    RKMEDIA_LOGI("Flow::Input is not copyable and moveable after inited\n");
-    assert(0);
+    Init(in.flow, in.thread_model, in.max_cache_num, in.mode_when_full,
+         in.fetch_block, std::move(in.coroutine));
+    cached_buffers.swap(in.cached_buffers);
+    cached_buffer.swap(in.cached_buffer);
+    in.valid = false;
   }
 }
 
@@ -691,6 +706,7 @@ bool Flow::InstallSlotMap(SlotMap &map, const std::string &mark,
   // parameters validity check
   auto &in_slots = map.input_slots;
   if (!map.process || map.thread_model <= Model::NONE ||
+      (in_slots.empty() && map.thread_model != Model::ASYNCATOMIC) ||
       map.thread_model > Model::SYNC || map.mode_when_full < InputMode::NONE ||
       map.mode_when_full > InputMode::DROPCURRENT ||
       (map.thread_model == Model::ASYNCATOMIC &&
@@ -739,9 +755,19 @@ bool Flow::InstallSlotMap(SlotMap &map, const std::string &mark,
     return false;
   }
   c->Bind(in_slots, out_slots);
-  coroutines.push_back(c);
+  c->SetMarkName(mark);
+  c->SetExpectProcessTime(exp_process_time);
+  // Installations are serialized during construction. A timer may already
+  // be using the slot arrays. Pause it before acquiring the queue lock
+  // needed by its callback and by workers waiting for their first input.
+  std::vector<std::unique_lock<std::mutex>> timers;
+  for (auto &worker : coroutines)
+    worker->PauseTimer(timers);
+  AutoLockMutex guard(cond_mtx);
+  if (!enable || quit)
+    return false;
   if (!in_slots.empty()) {
-    int max_idx = in_slots[in_slots.size() - 1];
+    int max_idx = *std::max_element(in_slots.begin(), in_slots.end());
     if ((int)v_input.size() <= max_idx)
       v_input.resize(max_idx + 1);
     for (size_t i = 0; i < in_slots.size(); i++) {
@@ -758,7 +784,7 @@ bool Flow::InstallSlotMap(SlotMap &map, const std::string &mark,
     }
   }
   if (!out_slots.empty()) {
-    int max_idx = out_slots[out_slots.size() - 1];
+    int max_idx = *std::max_element(out_slots.begin(), out_slots.end());
     if ((int)downflowmap.size() <= max_idx)
       downflowmap.resize(max_idx + 1);
     for (size_t i = 0; i < out_slots.size(); i++) {
@@ -769,9 +795,20 @@ bool Flow::InstallSlotMap(SlotMap &map, const std::string &mark,
     }
   }
 
-  c->SetMarkName(mark);
-  c->SetExpectProcessTime(exp_process_time);
-  return c->Start();
+  coroutines.push_back(c);
+  if (c->Start())
+    return true;
+  coroutines.pop_back();
+  for (int i : in_slots) {
+    v_input[i].valid = false;
+    v_input[i].coroutine.reset();
+    --input_slot_num;
+  }
+  for (int i : out_slots) {
+    downflowmap[i].valid = false;
+    --out_slot_num;
+  }
+  return false;
 }
 
 void Flow::FlowMap::AddFlow(std::shared_ptr<Flow> flow, int index) {

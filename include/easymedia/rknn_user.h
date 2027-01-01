@@ -5,6 +5,7 @@
 #ifndef EASYMEDIA_RKNN_USER_H_
 #define EASYMEDIA_RKNN_USER_H_
 
+#include <stdint.h>
 #include <type_traits>
 
 #ifdef USE_ROCKFACE

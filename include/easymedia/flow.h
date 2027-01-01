@@ -15,6 +15,7 @@
 #include <deque>
 #include <thread>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 #include "control.h"
@@ -122,42 +123,65 @@ public:
   MessagePtr GetEventMessage();
   EventParamPtr GetEventParam(MessagePtr msg);
 
-  // Add Link hander For app Link
-  void SetVideoHandler(LinkVideoHandler hander) {
-    link_video_handler_ = hander;
+  // A callback already in progress may finish after replacement. Keep
+  // its context alive until any in-flight calls have returned.
+  void SetVideoHandler(LinkVideoHandler handler) {
+    AutoLockMutex guard(cond_mtx);
+    link_video_handler_ = handler;
   }
-  LinkVideoHandler GetVideoHandler() { return link_video_handler_; }
-  void SetAudioHandler(LinkAudioHandler hander) {
-    link_audio_handler_ = hander;
+  LinkVideoHandler GetVideoHandler() {
+    AutoLockMutex guard(cond_mtx);
+    return link_video_handler_;
   }
-  LinkAudioHandler GetAudioHandler() { return link_audio_handler_; }
-  void SetCaptureHandler(LinkCaptureHandler hander) {
-    link_capture_handler_ = hander;
+  void SetAudioHandler(LinkAudioHandler handler) {
+    AutoLockMutex guard(cond_mtx);
+    link_audio_handler_ = handler;
   }
-  LinkCaptureHandler GetCaptureHandler() { return link_capture_handler_; }
-
-  // Add hander For rtsp flow
+  LinkAudioHandler GetAudioHandler() {
+    AutoLockMutex guard(cond_mtx);
+    return link_audio_handler_;
+  }
+  void SetCaptureHandler(LinkCaptureHandler handler) {
+    AutoLockMutex guard(cond_mtx);
+    link_capture_handler_ = handler;
+  }
+  LinkCaptureHandler GetCaptureHandler() {
+    AutoLockMutex guard(cond_mtx);
+    return link_capture_handler_;
+  }
   void SetPlayVideoHandler(PlayVideoHandler handler) {
+    AutoLockMutex guard(cond_mtx);
     play_video_handler_ = handler;
   }
-  PlayVideoHandler GetPlayVideoHandler() { return play_video_handler_; }
+  PlayVideoHandler GetPlayVideoHandler() {
+    AutoLockMutex guard(cond_mtx);
+    return play_video_handler_;
+  }
   void SetPlayAudioHandler(PlayAudioHandler handler) {
+    AutoLockMutex guard(cond_mtx);
     play_audio_handler_ = handler;
   }
-  PlayAudioHandler GetPlayAudioHandler() { return play_audio_handler_; }
+  PlayAudioHandler GetPlayAudioHandler() {
+    AutoLockMutex guard(cond_mtx);
+    return play_audio_handler_;
+  }
 
-  // Add common hander for user
   void SetUserCallBack(CallBackHandler handler, UserCallBack callback) {
+    AutoLockMutex guard(cond_mtx);
     user_handler_ = handler;
     user_callback_ = callback;
+  }
+  std::pair<CallBackHandler, UserCallBack> GetUserCallBackPair() {
+    AutoLockMutex guard(cond_mtx);
+    return {user_handler_, user_callback_};
   }
   void SetOutputCallBack(CallBackHandler handler, OutputCallBack callback);
   void SetEventCallBack(CallBackHandler handler, EventCallBack callback);
   void SetOwnedEventCallBack(std::shared_ptr<void> owner, EventCallBack callback);
   // A positive size also sends a private copy to the asynchronous hook.
   void DispatchEvent(void *data, int id = 0, size_t size = 0);
-  CallBackHandler GetUserHandler() { return user_handler_; }
-  UserCallBack GetUserCallBack() { return user_callback_; }
+  CallBackHandler GetUserHandler() { return GetUserCallBackPair().first; }
+  UserCallBack GetUserCallBack() { return GetUserCallBackPair().second; }
 
   int SetInputFpsControl(int in, int out);
 
@@ -253,6 +277,9 @@ protected:
   // source flow
   bool SetAsSource(const std::vector<int> &output_slots, FunctionProcess f,
                    const std::string &mark);
+  // Install maps serially during initialization, before accepting input.
+  // Timer callbacks may start immediately and must not install more maps.
+  // The process callback receives inputs in input_slots declaration order.
   bool InstallSlotMap(SlotMap &map, const std::string &mark,
                       int exp_process_time);
   bool SetOutput(const std::shared_ptr<MediaBuffer> &output,

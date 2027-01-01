@@ -5,6 +5,10 @@
 #ifndef EASYMEDIA_LINK_CONFIG_H_
 #define EASYMEDIA_LINK_CONFIG_H_
 
+#include <time.h>
+
+#include "rknn_user.h"
+
 namespace easymedia {
 
 enum LinkType { LINK_NONE, LINK_VIDEO, LINK_AUDIO, LINK_PICTURE, LINK_NNDATA };
@@ -29,6 +33,7 @@ typedef struct linkpicture {
   const char *id;
 } linkpicture_s;
 
+// The model name and result array are valid for the duration of the callback.
 typedef struct linknndata {
   int size;
   time_t timestamp;
@@ -47,4 +52,4 @@ typedef struct linkcommon {
 
 } // namespace easymedia
 
-#endif // #ifndef EASYMEDIA_FLOW_H_
+#endif // EASYMEDIA_LINK_CONFIG_H_

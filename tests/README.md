@@ -22,6 +22,14 @@ its own size and timestamp. Release every handle exactly once. Closing a
 pool wakes blocked getters and preserves storage for existing views.
 Build with `-DTIMESTAMP_DEBUG=ON` to exercise the timestamp recorder.
 
+`flow` covers input order, per-slot cache and hold settings, duplicate
+rejection, and adding sparse routes during initialization with a running
+timer. Install maps serially before sending frames. `link_flow` exercises
+video, audio, image and model-result callbacks, including simultaneous
+handler replacement. The model tests use synthetic metadata and require
+no NPU. The caller owns callback contexts and must keep them alive until
+all callbacks have returned. Each model result array lasts for one call.
+
 With Flow enabled, `encoder_config` checks video parameters and the results
 of control requests. It uses a test flow that deliberately rejects requests
 so callers can verify that the error is propagated. A successful request

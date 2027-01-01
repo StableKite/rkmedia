@@ -4,9 +4,16 @@
 
 #include "buffer.h"
 #include "flow.h"
+#include "key_string.h"
 #include "link_config.h"
-#include "stream.h"
+#include "media_reflector.h"
+#include "media_type.h"
 #include "utils.h"
+
+#include <algorithm>
+#include <climits>
+#include <cstring>
+#include <new>
 
 namespace easymedia {
 
@@ -33,98 +40,84 @@ LinkFlow::LinkFlow(const char *param) {
     return;
   }
 
-  SetVideoHandler(nullptr);
-  SetAudioHandler(nullptr);
-  SetCaptureHandler(nullptr);
-  SetUserCallBack(nullptr, nullptr);
-
-  SlotMap sm;
-  sm.input_slots.push_back(0);
-  if (sm.thread_model == Model::NONE)
-    sm.thread_model =
-        !params[KEY_FPS].empty() ? Model::ASYNCATOMIC : Model::ASYNCCOMMON;
-  if (sm.mode_when_full == InputMode::NONE)
-    sm.mode_when_full = InputMode::DROPCURRENT;
-
-  sm.input_maxcachenum.push_back(0);
-  sm.process = process_buffer;
-
-  if (!InstallSlotMap(sm, "LinkFLow", 0)) {
-    RKMEDIA_LOGI("Fail to InstallSlotMap for LinkFLow\n");
+  const auto &type = params[KEY_INPUTDATATYPE];
+  auto matches = [&type](const char *prefix) {
+    const size_t n = strlen(prefix);
+    return type.size() > n && type.compare(0, n, prefix) == 0;
+  };
+  if (matches(VIDEO_PREFIX)) {
+    link_type_ = LINK_VIDEO;
+  } else if (matches(AUDIO_PREFIX)) {
+    link_type_ = LINK_AUDIO;
+  } else if (matches(IMAGE_PREFIX) || type == IMAGE_GRAY8 || type == IMAGE_GRAY16) {
+    link_type_ = LINK_PICTURE;
+  } else if (matches(NN_MODEL_PREFIX)) {
+    link_type_ = LINK_NNDATA;
+    extra_data = type.substr(strlen(NN_MODEL_PREFIX));
+  } else {
+    SetError(-EINVAL);
     return;
   }
+
   SetFlowTag("LinkFLow");
-  std::string &type = params[KEY_INPUTDATATYPE];
-  link_type_ = LINK_NONE;
-  if (type.find(VIDEO_PREFIX) != std::string::npos) {
-    link_type_ = LINK_VIDEO;
-  } else if (type.find(AUDIO_PREFIX) != std::string::npos) {
-    link_type_ = LINK_AUDIO;
-  } else if (type.find(IMAGE_PREFIX) != std::string::npos) {
-    link_type_ = LINK_PICTURE;
-  } else if (type.find(NN_MODEL_PREFIX) != std::string::npos) {
-    link_type_ = LINK_NNDATA;
-    int position = type.find(":", 0);
-    extra_data = type.substr(position + 1, type.length());
-  }
+  SlotMap sm;
+  sm.input_slots.push_back(0);
+  sm.process = process_buffer;
+  if (!InstallSlotMap(sm, "LinkFLow", 0))
+    SetError(-EINVAL);
 }
 
 LinkFlow::~LinkFlow() { StopAllThread(); }
 
 bool process_buffer(Flow *f, MediaBufferVector &input_vector) {
-  LinkFlow *flow = static_cast<LinkFlow *>(f);
-  auto &buffer = input_vector[0];
-  if (!buffer || !flow)
+  if (!f || input_vector.empty() || !input_vector[0])
+    return false;
+  auto *flow = static_cast<LinkFlow *>(f);
+  const auto &buffer = input_vector[0];
+
+  if (flow->link_type_ == LINK_NNDATA) {
+    const auto callback = flow->GetUserCallBackPair();
+    if (!callback.second)
+      return true;
+    if (buffer->GetType() != Type::Image ||
+        buffer->GetPixelFormat() == PIX_FMT_NONE)
+      return false;
+    const auto &results =
+        std::static_pointer_cast<ImageBuffer>(buffer)->GetRknnResult();
+    const auto count = results.size();
+    if (count > INT_MAX || count > SIZE_MAX / sizeof(RknnResult))
+      return false;
+    std::unique_ptr<RknnResult[]> copy;
+    if (count) {
+      copy.reset(new (std::nothrow) RknnResult[count]);
+      if (!copy)
+        return false;
+      std::copy(results.begin(), results.end(), copy.get());
+    }
+    linknndata_s data{static_cast<int>(count),
+                      static_cast<time_t>(easymedia::gettimeofday() / 1000),
+                      flow->extra_data.c_str(), copy.get()};
+    callback.second(callback.first, LINK_NNDATA, &data, 1);
+    return true;
+  }
+
+  auto *ptr = static_cast<unsigned char *>(buffer->GetPtr());
+  const size_t size = buffer->GetValidSize();
+  if (size > buffer->GetSize() || size > UINT_MAX || (size && !ptr))
     return false;
 
   if (flow->link_type_ == LINK_VIDEO) {
-    auto link_handler = flow->GetVideoHandler();
-    auto nal_type = (buffer->GetUserFlag() & MediaBuffer::kIntra) ? 1 : 0;
-    if (link_handler)
-      link_handler((unsigned char *)buffer->GetPtr(), buffer->GetValidSize(),
-                   buffer->GetUSTimeStamp(), nal_type);
+    if (auto handler = flow->GetVideoHandler())
+      handler(ptr, size, buffer->GetUSTimeStamp(),
+              (buffer->GetUserFlag() & MediaBuffer::kIntra) ? 1 : 0);
   } else if (flow->link_type_ == LINK_AUDIO) {
-    auto link_audio_handler = flow->GetAudioHandler();
-    if (link_audio_handler)
-      link_audio_handler((unsigned char *)buffer->GetPtr(),
-                         buffer->GetValidSize(), buffer->GetUSTimeStamp());
+    if (auto handler = flow->GetAudioHandler())
+      handler(ptr, size, buffer->GetUSTimeStamp());
   } else if (flow->link_type_ == LINK_PICTURE) {
-    auto link_handler = flow->GetCaptureHandler();
-    if (link_handler)
-      link_handler((unsigned char *)buffer->GetPtr(), buffer->GetValidSize(), 0,
-                   NULL);
-  } else if (flow->link_type_ == LINK_NNDATA) {
-    auto user_callback = flow->GetUserCallBack();
-    auto timestamp = easymedia::gettimeofday() / 1000;
-    if (user_callback) {
-      if (buffer) {
-        auto input_buffer =
-            std::static_pointer_cast<easymedia::ImageBuffer>(buffer);
-        static linknndata_s link_nn_data;
-        auto &rknn_result = input_buffer->GetRknnResult();
-        int size = rknn_result.size();
-        RknnResult *infos = (RknnResult *)malloc(size * sizeof(RknnResult));
-        if (infos) {
-          int i = 0;
-          for (auto &iter : rknn_result) {
-            memcpy(&infos[i], &iter, sizeof(RknnResult));
-            i++;
-          }
-        }
-        link_nn_data.rknn_result = infos;
-        link_nn_data.size = size;
-        link_nn_data.nn_model_name = (flow->extra_data).c_str();
-        link_nn_data.timestamp = timestamp;
-        user_callback(nullptr, LINK_NNDATA, &link_nn_data, 1);
-        if (infos)
-          free(infos);
-      } else {
-        return true;
-      }
-    }
+    if (auto handler = flow->GetCaptureHandler())
+      handler(ptr, size, 0, nullptr);
   }
-
-  return false;
+  return true;
 }
 
 DEFINE_FLOW_FACTORY(LinkFlow, Flow)

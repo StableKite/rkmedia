@@ -41,6 +41,7 @@ rkmedia_test(ssd_files ssd_files.c
   "${CMAKE_CURRENT_SOURCE_DIR}/../examples/rknn_model/box_priors.txt")
 if(FLOW)
   rkmedia_test(flow flow.cc)
+  rkmedia_test(link_flow link_flow.cc)
   rkmedia_test(encoder_config encoder_config.cc)
   if(NOT BUILD_SHARED_LIBS)
     target_compile_definitions(rkmedia_test_encoder_config PRIVATE TEST_CONFIG_PARSER)
