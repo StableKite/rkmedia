@@ -100,6 +100,9 @@ std::atomic<bool> VideoInputProbe::paused{false};
 class VideoOutputProbe : public DeviceProbe {
 public:
   using DeviceProbe::DeviceProbe;
+  int IoCtrl(unsigned long request, ...) override {
+    return request == S_STREAM_OFF ? 0 : -EINVAL;
+  }
   static const char *GetStreamName() { return "v4l2_output_stream"; }
 };
 

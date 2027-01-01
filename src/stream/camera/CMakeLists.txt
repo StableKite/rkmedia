@@ -25,12 +25,14 @@ if(V4L2_OUTPUT OR V4L2_CAPTURE)
     endif()
   endif()
 
-  set(EASY_MEDIA_STREAM_V4L2_SOURCE_FILES stream/camera/v4l2_utils.cc
+  set(EASY_MEDIA_STREAM_V4L2_SOURCE_FILES stream/camera/v4l2_io.cc
+                                          stream/camera/v4l2_utils.cc
                                           stream/camera/v4l2_stream.cc)
 
   # include aiq && v4l2 capture
   if(COMPILES_MINIMEDIA)
-    set(MINI_MEDIA_STREAM_V4L2_SOURCE_FILES stream/camera/v4l2_utils.cc
+    set(MINI_MEDIA_STREAM_V4L2_SOURCE_FILES stream/camera/v4l2_io.cc
+                                            stream/camera/v4l2_utils.cc
                                             stream/camera/v4l2_stream.cc)
   endif()
 

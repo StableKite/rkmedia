@@ -14,6 +14,8 @@ public:
   OutPutStreamFlow(const char *param);
   virtual ~OutPutStreamFlow() {
     AutoPrintLine apl(__func__);
+    if (v4l2 && out_stream)
+      out_stream->IoCtrl(S_STREAM_OFF);
     StopAllThread();
   };
   static const char *GetFlowName() { return "output_stream"; }
@@ -29,6 +31,7 @@ public:
 
 private:
   std::shared_ptr<Stream> out_stream;
+  bool v4l2 = false;
   friend bool send_buffer(Flow *f, MediaBufferVector &input_vector);
 };
 
@@ -63,6 +66,7 @@ OutPutStreamFlow::OutPutStreamFlow(const char *param) {
   std::string tag = "OutputStreamFlow:";
   tag.append(stream_name);
   out_stream = std::move(stream);
+  v4l2 = name == "v4l2_output_stream";
   SetFlowTag(tag);
   if (!InstallSlotMap(sm, tag, -1)) {
     RKMEDIA_LOGI("Fail to InstallSlotMap for %s\n", tag.c_str());

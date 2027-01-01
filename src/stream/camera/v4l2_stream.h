@@ -7,8 +7,7 @@
 
 #include "stream.h"
 
-#include <assert.h>
-
+#include <atomic>
 #include <mutex>
 
 #include "buffer.h"
@@ -25,12 +24,15 @@ namespace easymedia {
 class V4L2Context {
 public:
   V4L2Context(enum v4l2_buf_type cap_type, v4l2_io io_func,
-              const std::string device);
+              const std::string &device);
   ~V4L2Context();
   int GetDeviceFd() { return fd; }
   void SetCapType(enum v4l2_buf_type type) { capture_type = type; }
-  // val: if true, VIDIOC_STREAMON, else VIDIOC_STREAMOFF
-  bool SetStarted(bool val);
+  bool Start();
+  bool Stop();
+  bool Stopped() const { return stopped.load(); }
+  int Queue(v4l2_buffer &buffer);
+  int Dequeue(v4l2_buffer &buffer);
   int IoCtrl(unsigned long int request, void *arg);
 
 private:
@@ -38,8 +40,8 @@ private:
   enum v4l2_buf_type capture_type;
   v4l2_io vio;
   std::mutex mtx;
-  volatile bool started;
-  std::string path;
+  bool started;
+  std::atomic<bool> stopped{false};
 };
 
 class V4L2MediaCtl {
@@ -56,7 +58,7 @@ public:
 
 class V4L2Stream : public Stream {
 public:
-  V4L2Stream(const char *param);
+  V4L2Stream(const char *param, bool output);
   virtual ~V4L2Stream() { V4L2Stream::Close(); }
   virtual size_t Read(void *ptr _UNUSED, size_t size _UNUSED,
                       size_t nmemb _UNUSED) final {
@@ -83,25 +85,36 @@ public:
 protected:
   virtual int Open() override;
   virtual int Close() override;
+  bool Eof() override { return !v4l2_ctx || v4l2_ctx->Stopped(); }
+  bool MapBuffer(unsigned index, MediaBuffer &buffer);
+  void InitBuffer(v4l2_buffer &buf, v4l2_plane *planes, unsigned index = 0) const;
 
-  bool use_libv4l2;
-  v4l2_io vio;
+  const bool output;
+  bool configured = false, multi = false, use_libv4l2 = false;
+  v4l2_io vio = {};
   std::string devname;
   std::string device;
   std::string sub_device;
-  int camera_id;
-  int fd; // just for convenience
-  // static sub_device_controller;
-  enum v4l2_buf_type capture_type;
-  enum v4l2_buf_type output_type;
-  int plane_cnt;
+  int camera_id = 0;
+  int fd = -1;
+  enum v4l2_buf_type buffer_type;
+  enum v4l2_memory memory_type;
+  unsigned plane_cnt = 1, count = 0;
+  int width = 0, height = 0, stride = 0;
+  int colorspace = 0, quantization;
+  unsigned fourcc = 0, size_image = 0, payload = 0;
+  PixelFormat pix_fmt = PIX_FMT_NONE;
   std::shared_ptr<V4L2Context> v4l2_ctx;
   std::shared_ptr<V4L2MediaCtl> v4l2_medctl;
   std::shared_ptr<MediaBuffer> user_picture;
-  int enable_user_picture;
+  bool enable_user_picture = false;
   ConditionLockMutex param_mtx;
   std::vector<ImageBorder> lines;
-  std::map<int, OsdInfo> osds;
+  struct Overlay {
+    OsdInfo info;
+    std::shared_ptr<void> pixels;
+  };
+  std::map<int, Overlay> osds;
 };
 
 } // namespace easymedia

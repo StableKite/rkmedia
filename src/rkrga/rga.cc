@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 #include "rga_filter.h"
+#include "regions.h"
 #include "../flow/mixer_luma.h"
 #include "../parse_number.h"
 
@@ -332,8 +333,19 @@ static int rga_blit_im2d(const std::shared_ptr<ImageBuffer> &src,
   return -EINVAL;
 }
 
+constexpr int kRga3TileWidth = 80;
+
+static bool PreferPaddedTile(const ImageBuffer &dst, int width) {
+  // Narrow DMA fills and blends can fail on RGA3 even with valid rectangles.
+  const auto fmt = dst.GetPixelFormat();
+  return dst.GetFD() >= 0 && width < kRga3TileWidth &&
+         dst.GetWidth() >= kRga3TileWidth &&
+         (fmt == PIX_FMT_RGB888 || fmt == PIX_FMT_BGR888);
+}
+
 static int DrawRegion(const std::shared_ptr<ImageBuffer> &dst,
-                      const ImageRect &rect, int color, const OsdInfo *overlay) {
+                      const ImageRect &rect, int color, const OsdInfo *overlay,
+                      bool tile_first = false) {
   const int format = get_rga_format(dst->GetPixelFormat());
   if (format < 0 || !dst->GetSize() || dst->GetSize() > INT_MAX)
     return -EINVAL;
@@ -347,7 +359,7 @@ static int DrawRegion(const std::shared_ptr<ImageBuffer> &dst,
                                         format, dst->GetVirWidth(), dst->GetVirHeight());
   im_rect area = {rect.x, rect.y, rect.w, rect.h};
   IM_STATUS status = IM_STATUS_FAILED;
-  if (!overlay) {
+  if (!overlay && !tile_first) {
     status = imfill(output, area, color);
   }
   // Some RK3588 DMA buffers are only accessible to RGA3, which rejects
@@ -359,7 +371,9 @@ static int DrawRegion(const std::shared_ptr<ImageBuffer> &dst,
                               dst->GetPixelFormat() == PIX_FMT_ABGR8888;
     const bool can_pad = overlay ? fmt == PIX_FMT_ARGB8888 || fmt == PIX_FMT_ABGR8888
                                  : !alpha_output || (uint32_t(color) >> 24) == 255;
-    const int width = can_pad && rect.w < 80 && dst->GetWidth() >= 80 ? 80 : rect.w;
+    const int width = can_pad && rect.w < kRga3TileWidth &&
+                              dst->GetWidth() >= kRga3TileWidth
+                          ? kRga3TileWidth : rect.w;
     const bool padded = width != rect.w;
     area.width = width;
     area.x = std::min(rect.x, dst->GetWidth() - width);
@@ -404,6 +418,25 @@ static int DrawRegion(const std::shared_ptr<ImageBuffer> &dst,
   return 0;
 }
 #endif
+
+int CopyOverlay(const ImageOsd &osd, size_t capacity, OsdInfo &info,
+                std::shared_ptr<void> &pixels) {
+  if (!osd.data || osd.x < 0 || osd.y < 0 || osd.w <= 0 || osd.h <= 0 ||
+      osd.x > INT_MAX - osd.w || osd.y > INT_MAX - osd.h ||
+      get_rga_format(osd.pix_fmt) < 0)
+    return -EINVAL;
+  const int size = CalPixFmtSize(osd.pix_fmt, osd.w, osd.h);
+  if (size <= 0)
+    return -EINVAL;
+  if (static_cast<size_t>(size) > capacity)
+    return -ENOSPC;
+  pixels = std::shared_ptr<void>(malloc(size), free);
+  if (!pixels)
+    return -ENOMEM;
+  memcpy(pixels.get(), osd.data, size);
+  info = {osd.x, osd.y, osd.w, osd.h, pixels.get(), osd.pix_fmt, osd.enable};
+  return 0;
+}
 
 int RgaFilter::SetConfig(const RgaConfig &config) {
   auto copy = config;
@@ -566,20 +599,11 @@ int RgaFilter::Control(unsigned long request, void *arg, size_t capacity,
       osds.erase(osd.id);
       break;
     }
-    if (!osd.data || osd.x < 0 || osd.y < 0 || osd.w <= 0 || osd.h <= 0 ||
-        osd.x > INT_MAX - osd.w || osd.y > INT_MAX - osd.h ||
-        get_rga_format(osd.pix_fmt) < 0)
-      return -EINVAL;
-    const int size = CalPixFmtSize(osd.pix_fmt, osd.w, osd.h);
-    if (size <= 0)
-      return -EINVAL;
-    if (static_cast<size_t>(size) > capacity)
-      return -ENOSPC;
-    std::shared_ptr<void> pixels(malloc(size), free);
-    if (!pixels)
-      return -ENOMEM;
-    memcpy(pixels.get(), osd.data, size);
-    OsdInfo info = {osd.x, osd.y, osd.w, osd.h, pixels.get(), osd.pix_fmt, osd.enable};
+    OsdInfo info;
+    std::shared_ptr<void> pixels;
+    int status = CopyOverlay(osd, capacity, info, pixels);
+    if (status)
+      return status;
     AutoLockMutex lock(param_mtx);
     osds[osd.id] = {info, std::move(pixels)};
     break;
@@ -698,6 +722,85 @@ static bool ValidImage(const std::shared_ptr<ImageBuffer> &buffer) {
   return bytes > 0 && size_t(bytes) <= buffer->GetSize();
 }
 
+int DrawRegions(const std::shared_ptr<ImageBuffer> &dst,
+                const std::vector<ImageBorder> &lines,
+                const std::map<int, OsdInfo> &osds, const ImageRect *dst_rect) {
+  if (lines.empty() && osds.empty())
+    return 0;
+  if (!ValidImage(dst))
+    return -EINVAL;
+  rga_info_t src_info, dst_info = {}, pat_info;
+  dst_info.fd = dst->GetFD();
+  if (dst_info.fd < 0)
+    dst_info.virAddr = dst->GetPtr();
+  dst_info.mmuFlag = 1;
+  for (auto &line : lines) {
+    if (!line.enable)
+      continue;
+    const int dx = dst_rect && line.offset ? dst_rect->x : 0;
+    const int dy = dst_rect && line.offset ? dst_rect->y : 0;
+    if (line.x < 0 || line.y < 0 || line.w <= 0 || line.h <= 0 ||
+        int64_t(dx) + line.x + line.w > dst->GetWidth() ||
+        int64_t(dy) + line.y + line.h > dst->GetHeight())
+      return -EINVAL;
+    int x = dx + line.x, y = dy + line.y, w = line.w, h = line.h;
+#ifdef RKMEDIA_RGA_HAS_IM2D
+    if (PreferPaddedTile(*dst, w) &&
+        !DrawRegion(dst, {x, y, w, h}, line.color, nullptr, true))
+      continue;
+#endif
+    dst_info.color = line.color;
+    rga_set_rect(&dst_info.rect, x, y, w, h, dst->GetVirWidth(),
+                 dst->GetVirHeight(), get_rga_format(dst->GetPixelFormat()));
+    if (RgaFilter::gRkRga.RkRgaCollorFill(&dst_info)) {
+#ifdef RKMEDIA_RGA_HAS_IM2D
+      if (!DrawRegion(dst, {x,y,w,h}, line.color, nullptr))
+        continue;
+#endif
+      RKMEDIA_LOGE("RGA failed to fill region %d\n", line.id);
+      return -EIO;
+    }
+  }
+
+  for (auto &osd : osds) {
+    if (!osd.second.enable)
+      continue;
+    const auto &info = osd.second;
+    ImageRect area = {info.x, info.y, info.w, info.h};
+    if (!info.data || !area.w || !area.h || get_rga_format(info.fmt) < 0 ||
+        rga_rect_check(&area, dst->GetWidth(), dst->GetHeight()))
+      return -EINVAL;
+
+#ifdef RKMEDIA_RGA_HAS_IM2D
+    const bool tried_tile = PreferPaddedTile(*dst, area.w) &&
+                            (info.fmt == PIX_FMT_ARGB8888 ||
+                             info.fmt == PIX_FMT_ABGR8888);
+    if (tried_tile && !DrawRegion(dst, area, 0, &info))
+      continue;
+#endif
+    memcpy(&src_info, &dst_info, sizeof(rga_info_t));
+    src_info.blend = 0xff0501;
+    rga_set_rect(&src_info.rect, osd.second.x, osd.second.y, osd.second.w,
+                 osd.second.h, dst->GetVirWidth(), dst->GetVirHeight(),
+                 get_rga_format(dst->GetPixelFormat()));
+    memset(&pat_info, 0, sizeof(rga_info_t));
+    pat_info.virAddr = osd.second.data;
+    pat_info.mmuFlag = 1;
+    rga_set_rect(&pat_info.rect, 0, 0, osd.second.w, osd.second.h, osd.second.w,
+                 osd.second.h, get_rga_format(osd.second.fmt));
+    if (RgaFilter::gRkRga.RkRgaBlit(&src_info, &src_info, &pat_info)) {
+#ifdef RKMEDIA_RGA_HAS_IM2D
+      if (!tried_tile && !DrawRegion(dst, area, 0, &info))
+        continue;
+#endif
+      RKMEDIA_LOGE("RGA failed to blend region %d\n", osd.first);
+      return -EIO;
+    }
+  }
+
+  return 0;
+}
+
 int rga_blit(std::shared_ptr<ImageBuffer> src, std::shared_ptr<ImageBuffer> dst,
              std::vector<ImageBorder> &lines, std::map<int, OsdInfo> osds,
              ImageRegionLuma *region_luma, ImageRect *src_rect,
@@ -708,7 +811,7 @@ int rga_blit(std::shared_ptr<ImageBuffer> src, std::shared_ptr<ImageBuffer> dst,
       (dst_rect && rga_rect_check(dst_rect, dst->GetVirWidth(), dst->GetVirHeight())) ||
       (region_luma && region_luma->region_num > REGION_LUMA_MAX))
     return -EINVAL;
-  rga_info_t src_info, dst_info, pat_info;
+  rga_info_t src_info, dst_info;
   memset(&src_info, 0, sizeof(src_info));
   src_info.fd = src->GetFD();
   if (src_info.fd < 0)
@@ -800,57 +903,9 @@ int rga_blit(std::shared_ptr<ImageBuffer> src, std::shared_ptr<ImageBuffer> dst,
     dst->SetAtomicClock(src->GetAtomicClock());
   }
 
-  for (auto &line : lines) {
-    if (!line.enable)
-      continue;
-    const int dx = dst_rect && line.offset ? dst_rect->x : 0;
-    const int dy = dst_rect && line.offset ? dst_rect->y : 0;
-    if (line.x < 0 || line.y < 0 || line.w <= 0 || line.h <= 0 ||
-        int64_t(dx) + line.x + line.w > dst->GetWidth() ||
-        int64_t(dy) + line.y + line.h > dst->GetHeight())
-      return -EINVAL;
-    int x = dx + line.x, y = dy + line.y, w = line.w, h = line.h;
-    dst_info.color = line.color;
-    rga_set_rect(&dst_info.rect, x, y, w, h, dst->GetVirWidth(),
-                 dst->GetVirHeight(), get_rga_format(dst->GetPixelFormat()));
-    if (RgaFilter::gRkRga.RkRgaCollorFill(&dst_info)) {
-#ifdef RKMEDIA_RGA_HAS_IM2D
-      if (!DrawRegion(dst, {x,y,w,h}, line.color, nullptr))
-        continue;
-#endif
-      RKMEDIA_LOGE("RGA failed to fill region %d\n", line.id);
-      return -EIO;
-    }
-  }
-
-  for (auto &osd : osds) {
-    if (!osd.second.enable)
-      continue;
-    const auto &info = osd.second;
-    ImageRect area = {info.x, info.y, info.w, info.h};
-    if (!info.data || !area.w || !area.h || get_rga_format(info.fmt) < 0 ||
-        rga_rect_check(&area, dst->GetWidth(), dst->GetHeight()))
-      return -EINVAL;
-
-    memcpy(&src_info, &dst_info, sizeof(rga_info_t));
-    src_info.blend = 0xff0501;
-    rga_set_rect(&src_info.rect, osd.second.x, osd.second.y, osd.second.w,
-                 osd.second.h, dst->GetVirWidth(), dst->GetVirHeight(),
-                 get_rga_format(dst->GetPixelFormat()));
-    memset(&pat_info, 0, sizeof(rga_info_t));
-    pat_info.virAddr = osd.second.data;
-    pat_info.mmuFlag = 1;
-    rga_set_rect(&pat_info.rect, 0, 0, osd.second.w, osd.second.h, osd.second.w,
-                 osd.second.h, get_rga_format(osd.second.fmt));
-    if (RgaFilter::gRkRga.RkRgaBlit(&src_info, &src_info, &pat_info)) {
-#ifdef RKMEDIA_RGA_HAS_IM2D
-      if (!DrawRegion(dst, area, 0, &info))
-        continue;
-#endif
-      RKMEDIA_LOGE("RGA failed to blend region %d\n", osd.first);
-      return -EIO;
-    }
-  }
+  ret = DrawRegions(dst, lines, osds, dst_rect);
+  if (ret)
+    return ret;
 
   if (region_luma && region_luma->region_num > 0) {
     int x, y, w, h;

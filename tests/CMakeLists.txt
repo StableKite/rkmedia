@@ -85,6 +85,25 @@ if(STREAM AND FLOW AND NOT V4L2_CAPTURE AND NOT V4L2_OUTPUT AND NOT DRM_DISPLAY)
   # Register test streams only when their production counterparts are absent.
   rkmedia_test(video_devices video_devices.cc)
 endif()
+if(STREAM AND FLOW AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
+    (NOT BUILD_SHARED_LIBS OR (NOT V4L2_CAPTURE AND NOT V4L2_OUTPUT)))
+  # Register the real stream implementations with an in-process I/O table.
+  # Avoid whole-archive linkage so the native I/O table stays out of the test.
+  add_executable(rkmedia_test_v4l2 v4l2.cc
+    ../src/stream/camera/v4l2_utils.cc ../src/stream/camera/v4l2_stream.cc
+    ../src/stream/camera/v4l2_capture_stream.cc
+    ../src/stream/camera/v4l2_output_stream.cc)
+  target_link_libraries(rkmedia_test_v4l2 easymedia)
+  if(NOT BUILD_SHARED_LIBS)
+    target_sources(rkmedia_test_v4l2 PRIVATE ../src/flow/source_stream_flow.cc)
+    if(RKRGA AND FILTER)
+      target_compile_definitions(rkmedia_test_v4l2 PRIVATE RKMEDIA_RKRGA_ENABLED)
+    endif()
+  endif()
+  add_test(NAME v4l2 COMMAND rkmedia_test_v4l2)
+  set_tests_properties(v4l2 PROPERTIES TIMEOUT 30
+    ENVIRONMENT "RKMEDIA_LOG_FILE=${CMAKE_CURRENT_BINARY_DIR}/v4l2.loglevel")
+endif()
 if(STREAM AND (ALSA_CAPTURE OR ALSA_PLAYBACK))
   set(RKMEDIA_RKAP_TEST_INCLUDE_DIR "" CACHE PATH
     "RKAP headers for isolated VQE adapter tests with test doubles")
@@ -176,6 +195,10 @@ if(RKMEDIA_HARDWARE_TESTS AND FILTER AND ANR)
   set_tests_properties(anr PROPERTIES LABELS hardware)
 endif()
 if(RKMEDIA_HARDWARE_TESTS AND RKRGA AND LIBDRM_FOUND AND FILTER)
+  if(TARGET rkmedia_test_v4l2 AND NOT BUILD_SHARED_LIBS)
+    add_test(NAME v4l2_rga COMMAND rkmedia_test_v4l2 --device)
+    set_tests_properties(v4l2_rga PROPERTIES LABELS hardware TIMEOUT 30)
+  endif()
   rkmedia_test(rga rga.c)
   set_tests_properties(rga PROPERTIES LABELS hardware)
   if(FLOW)

@@ -3,15 +3,7 @@
 // found in the LICENSE file.
 
 #include "v4l2_utils.h"
-
-#include <assert.h>
-#include <fcntl.h>
-#include <sys/ioctl.h>
-#include <sys/mman.h>
-
-#ifdef HAVE_LIBV4L2
-#include <libv4l2.h>
-#endif
+#include <cerrno>
 
 namespace easymedia {
 
@@ -89,45 +81,28 @@ __u32 GetV4L2ColorSpaceByString(const char *type) {
   return 0;
 }
 
-class _V4L2_SUPPORT_TYPES : public SupportMediaTypes {
-public:
-  _V4L2_SUPPORT_TYPES() {
-    for (size_t i = 0; i < ARRAY_ELEMS(v4l2_fmt_string_map) - 1; i++) {
-      types.append(v4l2_fmt_string_map[i].type_str);
+const std::string &GetStringOfV4L2Fmts() {
+  static const std::string types = [] {
+    std::string result;
+    for (const auto &fmt : v4l2_fmt_string_map) {
+      result += fmt.type_str;
+      result += '\n';
     }
-  }
-};
-static _V4L2_SUPPORT_TYPES priv_types;
-const std::string &GetStringOfV4L2Fmts() { return priv_types.types; }
-
-bool SetV4L2IoFunction(v4l2_io *vio, bool use_libv4l2) {
-#define SET_WRAPPERS(prefix)                                                   \
-  do {                                                                         \
-    vio->open_f = prefix##open;                                                \
-    vio->close_f = prefix##close;                                              \
-    vio->dup_f = prefix##dup;                                                  \
-    vio->ioctl_f = prefix##ioctl;                                              \
-    vio->read_f = prefix##read;                                                \
-    vio->mmap_f = prefix##mmap;                                                \
-    vio->munmap_f = prefix##munmap;                                            \
-  } while (0)
-
-  if (use_libv4l2) {
-#ifdef HAVE_LIBV4L2
-    SET_WRAPPERS(v4l2_);
-#else
-    RKMEDIA_LOGI("libv4l2 is not configured.\n");
-    return false;
-#endif
-  } else {
-    SET_WRAPPERS();
-  }
-  return true;
+    return result;
+  }();
+  return types;
 }
 
 int V4L2IoCtl(v4l2_io *vio, int fd, unsigned long int request, void *arg) {
-  assert(vio->ioctl_f);
-  return xioctl(vio->ioctl_f, fd, request, arg);
+  if (!vio || !vio->ioctl_f) {
+    errno = EINVAL;
+    return -1;
+  }
+  int ret;
+  do {
+    ret = vio->ioctl_f(fd, request, arg);
+  } while (ret < 0 && errno == EINTR);
+  return ret;
 }
 
 } // namespace easymedia

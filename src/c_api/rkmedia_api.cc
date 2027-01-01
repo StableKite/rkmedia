@@ -870,6 +870,10 @@ static MB_TYPE_E GetBufferType(RkmediaChannel *target_chn) {
 
   switch (target_chn->mode_id) {
   case RK_ID_VI:
+    type = target_chn->vi_attr.attr.enPixFmt == IMAGE_TYPE_JPEG
+               ? MB_TYPE_JPEG
+               : MB_TYPE_IMAGE;
+    break;
   case RK_ID_VP:
   case RK_ID_RGA:
   case RK_ID_VDEC:
@@ -958,6 +962,8 @@ FlowOutputCallback(void *handle,
     return;
 
   MB_TYPE_E mb_type = GetBufferType(target_chn);
+  if (mb_type == MB_TYPE_IMAGE && rkmedia_mb->GetType() != Type::Image)
+    return;
 
   MEDIA_BUFFER_IMPLE *mb = new MEDIA_BUFFER_IMPLE;
   if (!mb) {
@@ -1744,7 +1750,9 @@ RK_S32 RK_MPI_VI_EnableChn(VI_PIPE ViPipe, VI_CHN ViChn) {
     PARAM_STRING_APPEND(stream_param, KEY_V4L2_MEM_TYPE,
                         KEY_V4L2_M_TYPE(MEMORY_MMAP));
   } else {
+#ifdef HAVE_LIBV4L2
     PARAM_STRING_APPEND_TO(stream_param, KEY_USE_LIBV4L2, 1);
+#endif
     if (g_vi_chns[ViChn].vi_attr.attr.enBufType == VI_CHN_BUF_TYPE_MMAP) {
       PARAM_STRING_APPEND(stream_param, KEY_V4L2_MEM_TYPE,
                           KEY_V4L2_M_TYPE(MEMORY_MMAP));
@@ -6321,7 +6329,9 @@ RK_S32 RK_MPI_VP_EnableChn(VP_PIPE VpPipe, VP_CHN VpChn) {
     PARAM_STRING_APPEND(stream_param, KEY_V4L2_MEM_TYPE,
                         KEY_V4L2_M_TYPE(MEMORY_DMABUF));
   } else {
+#ifdef HAVE_LIBV4L2
     PARAM_STRING_APPEND_TO(stream_param, KEY_USE_LIBV4L2, 1);
+#endif
     if (g_vp_chns[VpChn].vp_attr.attr.enBufType == VP_CHN_BUF_TYPE_MMAP) {
       PARAM_STRING_APPEND(stream_param, KEY_V4L2_MEM_TYPE,
                           KEY_V4L2_M_TYPE(MEMORY_MMAP));
