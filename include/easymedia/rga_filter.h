@@ -63,12 +63,20 @@ private:
   FlipEnum flip;
   std::vector<ImageBorder> lines;
   int hide;
-  std::map<int, OsdInfo> osds;
+  struct Overlay {
+    OsdInfo info;
+    std::shared_ptr<void> pixels;
+  };
+  std::map<int, Overlay> osds;
+  static_assert(sizeof(osds) == sizeof(std::map<int, OsdInfo>),
+                "preserve filter layout");
   std::mutex luma_mutex;
   std::condition_variable luma_cond;
   // Preserve the ABI of the former inline request, including array stride.
   alignas(ImageRegionLuma) std::shared_ptr<ImageRegionLuma> pending_luma;
-  unsigned char abi_reserved[sizeof(ImageRegionLuma) - sizeof(pending_luma)] _UNUSED;
+  bool luma_stopped = false;
+  unsigned char abi_reserved[sizeof(ImageRegionLuma) - sizeof(pending_luma) -
+                             sizeof(luma_stopped)] _UNUSED;
 };
 
 int rga_blit(std::shared_ptr<ImageBuffer> src, std::shared_ptr<ImageBuffer> dst,

@@ -1,5 +1,6 @@
 #include "buffer.h"
 #include "check.h"
+#include "filter.h"
 #include "flow.h"
 #include "key_string.h"
 
@@ -322,7 +323,65 @@ static void TestSlotParameters() {
   }
 }
 
+namespace easymedia {
+class QueueFilter : public Filter {
+public:
+  explicit QueueFilter(const char *) {}
+  static const char *GetFilterName() { return "test-queue"; }
+  int SendInput(std::shared_ptr<MediaBuffer> input) override {
+    if (!input)
+      return 0;
+    if (input->GetUSTimeStamp() == 5)
+      return -EAGAIN; // No progress possible.
+    if (!retry) {
+      retry = true;
+      auto prev = MediaBuffer::Alloc(1);
+      CHECK(prev);
+      prev->SetUSTimeStamp(input->GetUSTimeStamp() - 1);
+      ready.push_back(prev);
+      return -EAGAIN;
+    }
+    retry = false;
+    ready.push_back(input);
+    ready.push_back(input);
+    return 0;
+  }
+  std::shared_ptr<MediaBuffer> FetchOutput() override {
+    if (ready.empty())
+      return nullptr;
+    auto next = ready.front();
+    ready.pop_front();
+    return next;
+  }
+
+private:
+  bool retry = false;
+  std::list<std::shared_ptr<MediaBuffer>> ready;
+};
+DEFINE_COMMON_FILTER_FACTORY(QueueFilter)
+const char *FACTORY(QueueFilter)::ExpectedInputDataType() { return ""; }
+const char *FACTORY(QueueFilter)::OutPutDataType() { return ""; }
+} // namespace easymedia
+
+static void TestFilterRetry() {
+  auto args = JoinFlowParam("name=test-queue\n", 1, std::string("test=1\n"));
+  auto flow = FlowReflector::Create<Flow>("filter", args.c_str());
+  CHECK(flow);
+  std::vector<int64_t> output;
+  flow->SetOutputCallBack(&output, [](void *ctx, std::shared_ptr<MediaBuffer> mb) {
+    static_cast<std::vector<int64_t> *>(ctx)->push_back(mb->GetUSTimeStamp());
+  });
+  for (int id : {2, 5, 7}) {
+    auto frame = MediaBuffer::Alloc(1);
+    CHECK(frame);
+    frame->SetUSTimeStamp(id);
+    flow->SendInput(frame, 0);
+  }
+  CHECK(output == std::vector<int64_t>({1, 2, 2, 6, 7, 7}));
+}
+
 int main() {
+  TestFilterRetry();
   TestSlotOrder();
   TestSlotGrowth();
   TestSlotParameters();

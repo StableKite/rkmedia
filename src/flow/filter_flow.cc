@@ -4,6 +4,7 @@
 
 #include <assert.h>
 
+#include "../parse_number.h"
 #include "buffer.h"
 #include "filter.h"
 #include "flow.h"
@@ -23,54 +24,45 @@ public:
   }
   static const char *GetFlowName() { return "filter"; }
   virtual int Control(unsigned long int request, ...) final {
-    int i = 0;
-    int ret = 0;
-    if (!filters.size())
-      return -1;
-    for (auto &filter : filters) {
-      va_list vl;
-      va_start(vl, request);
-      void *arg = va_arg(vl, void *);
-      va_end(vl);
-      switch (request) {
-      case G_RGA_REGION_LUMA: {
-        ImageRegionLuma *p = (ImageRegionLuma *)arg;
-        if (p->priv == i)
-          ret |= filter->IoCtrl(request, arg);
-        break;
-      }
-      case S_RGA_OSD_INFO: {
-        ImageOsd *osd = (ImageOsd *)arg;
-        if (osd->priv == i)
-          ret |= filter->IoCtrl(request, arg);
-        break;
-      }
-      case S_RGA_SHOW:
-      case S_RGA_HIDE: {
-        int *chn = (int *)arg;
-        if (*chn == i)
-          ret |= filter->IoCtrl(request, arg);
-        break;
-      }
-      case S_RGA_LINE_INFO: {
-        ImageBorder *line = (ImageBorder *)arg;
-        if (line->priv == i)
-          ret |= filter->IoCtrl(request, arg);
-        break;
-      }
-      default:
+    va_list vl;
+    va_start(vl, request);
+    void *arg = request == S_RGA_STOP_LUMA ? nullptr : va_arg(vl, void *);
+    va_end(vl);
+    if ((!arg && request != S_RGA_STOP_LUMA) || filters.empty())
+      return -EINVAL;
+
+    int index;
+    switch (request) {
+    case G_RGA_REGION_LUMA:
+      index = static_cast<ImageRegionLuma *>(arg)->priv;
+      break;
+    case S_RGA_OSD_INFO:
+    case G_RGA_OSD_INFO:
+      index = static_cast<ImageOsd *>(arg)->priv;
+      break;
+    case S_RGA_SHOW:
+    case S_RGA_HIDE:
+      index = *static_cast<int *>(arg);
+      break;
+    case S_RGA_LINE_INFO:
+    case G_RGA_LINE_INFO:
+      index = static_cast<ImageBorder *>(arg)->priv;
+      break;
+    default: {
+      int ret = 0;
+      for (auto &filter : filters)
         ret |= filter->IoCtrl(request, arg);
-        break;
-      }
-      i++;
+      return ret;
     }
-    return ret;
+    }
+    if (index < 0 || static_cast<size_t>(index) >= filters.size())
+      return -EINVAL;
+    return filters[index]->IoCtrl(request, arg);
   }
 
 private:
   std::vector<std::shared_ptr<Filter>> filters;
   bool support_async;
-  Model thread_model;
   PixelFormat input_pix_fmt; // a hack for rga copy yuyv, by set fake rgb565
   ImageInfo out_img_info = {};
   std::shared_ptr<BufferPool> buffer_pool;
@@ -79,7 +71,7 @@ private:
 };
 
 FilterFlow::FilterFlow(const char *param)
-    : support_async(true), thread_model(Model::NONE),
+    : support_async(true),
       input_pix_fmt(PIX_FMT_NONE) {
   memset(&out_img_info, 0, sizeof(out_img_info));
   out_img_info.pix_fmt = PIX_FMT_NONE;
@@ -108,7 +100,6 @@ FilterFlow::FilterFlow(const char *param)
   if (sm.thread_model == Model::NONE)
     sm.thread_model =
         !params[KEY_FPS].empty() ? Model::ASYNCATOMIC : Model::SYNC;
-  thread_model = sm.thread_model;
   if (sm.mode_when_full == InputMode::NONE)
     sm.mode_when_full = InputMode::DROPCURRENT;
   int input_idx = 0;
@@ -127,18 +118,24 @@ FilterFlow::FilterFlow(const char *param)
   }
   sm.output_slots.push_back(0);
   auto &hold = params[KEY_OUTPUT_HOLD_INPUT];
-  if (!hold.empty())
-    sm.hold_input.push_back((HoldInputMode)std::stoi(hold));
+  if (filters.empty()) {
+    SetError(-EINVAL);
+    return;
+  }
+  if (!hold.empty()) {
+    int value;
+    if (!ParseInt(hold, value) || value < 0 ||
+        value > static_cast<int>(HoldInputMode::INHERIT_FORM_INPUT)) {
+      SetError(-EINVAL);
+      return;
+    }
+    sm.hold_input.push_back(static_cast<HoldInputMode>(value));
+  }
 
   sm.process = do_filters;
   std::string tag = "FilterFlow:";
   tag.append(filter_name);
-  if (!InstallSlotMap(sm, tag, -1)) {
-    RKMEDIA_LOGI("Fail to InstallSlotMap for %s\n", tag.c_str());
-    SetError(-EINVAL);
-    return;
-  }
-  SetFlowTag(tag);
+  errno = 0;
   if (filters[0]->SendInput(nullptr) == -1 && errno == ENOSYS) {
     support_async = false;
     if (input_pix_fmt != PIX_FMT_NONE &&
@@ -158,23 +155,33 @@ FilterFlow::FilterFlow(const char *param)
       RKMEDIA_LOGI("%s: Enable BufferPool! memtype:%s, memcnt:%s\n",
                    tag.c_str(), mem_type.c_str(), mem_cnt.c_str());
 
-      int m_cnt = std::stoi(mem_cnt);
-      if (m_cnt <= 0) {
+      int m_cnt;
+      if (!ParseInt(mem_cnt, m_cnt) || m_cnt <= 0) {
         RKMEDIA_LOGE("%s: mem_cnt %s invalid!\n", tag.c_str(), mem_cnt.c_str());
         SetError(-EINVAL);
         return;
       }
       //if downflow is jpeg encoder, need 16bypte align
-      size_t m_size = CalPixFmtSize(out_img_info, 16);
+      const int m_size = CalPixFmtSize(out_img_info, 16);
+      if (m_size <= 0) {
+        SetError(-EINVAL);
+        return;
+      }
       MediaBuffer::MemType m_type = StringToMemType(mem_type.c_str());
 
       buffer_pool = std::make_shared<BufferPool>(m_cnt, m_size, m_type);
+      if (!buffer_pool->IsValid()) {
+        SetError(-ENOMEM);
+        return;
+      }
     }
-  } else {
-    // support async mode (one input, multi output)
-    support_async = true;
+  }
+  if (!InstallSlotMap(sm, tag, -1)) {
+    RKMEDIA_LOGI("Fail to InstallSlotMap for %s\n", tag.c_str());
+    SetError(-EINVAL);
     return;
   }
+  SetFlowTag(tag);
 }
 
 // comparing timestamp as modification?
@@ -182,7 +189,7 @@ bool do_filters(Flow *f, MediaBufferVector &input_vector) {
   FilterFlow *flow = static_cast<FilterFlow *>(f);
   int i = 0;
   bool has_valid_input = false;
-  std::shared_ptr<Filter> last_filter;
+  bool emitted = false;
   assert(flow->filters.size() == input_vector.size());
   for (auto &in : input_vector) {
     if (in) {
@@ -209,9 +216,13 @@ bool do_filters(Flow *f, MediaBufferVector &input_vector) {
           out_buffer = std::make_shared<ImageBuffer>(*(mb.get()), info);
         } else {
           //if downflow is jpeg encoder, need 16bypte align
-          size_t size = CalPixFmtSize(info, 16);
+          const int size = CalPixFmtSize(info, 16);
+          if (size <= 0)
+            return false;
           auto &&mb =
               MediaBuffer::Alloc2(size, MediaBuffer::MemType::MEM_HARD_WARE);
+          if (!mb.GetSize())
+            return false;
           out_buffer = std::make_shared<ImageBuffer>(mb, info);
         }
       } else {
@@ -229,29 +240,25 @@ bool do_filters(Flow *f, MediaBufferVector &input_vector) {
       i++;
       continue;
     }
-    last_filter = filter;
-#if 0
-    if (flow->input_pix_fmt != PIX_FMT_NONE && in->GetType() == Type::Image) {
-      auto in_img = std::static_pointer_cast<ImageBuffer>(in);
-      // hack for n4 cif
-      if (flow->input_pix_fmt != in_img->GetPixelFormat()) {
-        ImageInfo &info = in_img->GetImageInfo();
-        int flow_num = 0, flow_den = 0;
-        GetPixFmtNumDen(flow->input_pix_fmt, flow_num, flow_den);
-        int in_num = 0, in_den = 0;
-        GetPixFmtNumDen(info.pix_fmt, in_num, in_den);
-        int num = in_num * flow_den;
-        int den = in_den * flow_num;
-        info.width = info.width * num / den;
-        info.vir_width = info.vir_width * num / den;
-        info.pix_fmt = flow->input_pix_fmt;
-      }
-    }
-#endif
     if (flow->support_async) {
+      auto drain = [&] {
+        bool progress = false;
+        while (auto out = filter->FetchOutput()) {
+          progress = true;
+          if (flow->SetOutput(out, 0))
+            emitted = true;
+        }
+        return progress;
+      };
+      // SendInput on this flow would reacquire the synchronous input lock.
+      // Free queue space in the filter itself and retry once after progress.
       int ret = filter->SendInput(in);
-      if (ret == -EAGAIN)
-        flow->SendInput(in, i);
+      if (ret == -EAGAIN && drain())
+        ret = filter->SendInput(in);
+      if (!ret)
+        drain();
+      else
+        RKMEDIA_LOGE("Filter input %d failed: %d\n", i, ret);
     } else {
       if (filter->Process(in, out_buffer))
         return false;
@@ -263,20 +270,7 @@ bool do_filters(Flow *f, MediaBufferVector &input_vector) {
     }
     i++;
   }
-  bool ret = false;
-  if (!flow->support_async) {
-    ret = flow->SetOutput(out_buffer, 0);
-  } else {
-    // flow->thread_model == Model::SYNC;
-    do {
-      auto out = last_filter->FetchOutput();
-      if (!out)
-        break;
-      if (flow->SetOutput(out, 0))
-        ret = true;
-    } while (true);
-  }
-  return ret;
+  return flow->support_async ? emitted : flow->SetOutput(out_buffer, 0);
 }
 
 DEFINE_FLOW_FACTORY(FilterFlow, Flow)
