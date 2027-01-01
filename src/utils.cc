@@ -349,7 +349,7 @@ bool string_end_withs(std::string const &fullString,
 _API bool DumpToFile(std::string path, const char *ptr, size_t len) {
   if (!ptr && len)
     return false;
-  int fd = open(path.c_str(), O_CREAT | O_WRONLY | O_TRUNC | O_FSYNC | O_CLOEXEC, 0644);
+  int fd = open(path.c_str(), O_CREAT | O_WRONLY | O_TRUNC | O_SYNC | O_CLOEXEC, 0644);
   if (fd < 0) {
     RKMEDIA_LOGI("Fail to open %s\n", path.c_str());
     return false;

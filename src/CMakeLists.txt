@@ -84,6 +84,17 @@ if(RKMPP)
     "#include <rk_mpi.h>
 int main() { MppMetaKey k = KEY_MV_LIST; (void)k; return 0; }"
     RKMEDIA_MPP_HAS_KEY_MV_LIST)
+  if(RKMPP_DECODER)
+    check_cxx_source_compiles(
+      "#include <rk_mpi.h>
+#include <rk_mpp_cfg.h>
+int main() { MpiCmd cmd = MPP_DEC_GET_BACKEND;
+  RK_U32 id = MPP_DEC_BACKEND_FULLVPU; (void)cmd; (void)id; return 0; }"
+      RKMEDIA_MPP_HAS_DEC_BACKEND)
+    if(RKMEDIA_MPP_HAS_DEC_BACKEND)
+      add_definitions(-DRKMEDIA_MPP_HAS_DEC_BACKEND=1)
+    endif()
+  endif()
   set(CMAKE_REQUIRED_INCLUDES "${_rkmedia_saved_required_includes}")
   if(RKMEDIA_MPP_HAS_KEY_MV_LIST)
     add_definitions(-DRKMEDIA_MPP_HAS_KEY_MV_LIST=1)

@@ -7,6 +7,7 @@
 
 #include "decoder.h"
 #include "mpp_inc.h"
+#include <mutex>
 
 namespace easymedia {
 
@@ -33,6 +34,8 @@ private:
   std::shared_ptr<MPPContext> mpp_ctx;
   bool support_sync;
   bool support_async;
+  bool host_jpeg = false;
+  std::mutex jpeg_mutex;
   static const RK_S32 kFRAMEGROUP_MAX_FRAMES = 16;
 };
 

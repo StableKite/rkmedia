@@ -63,6 +63,21 @@ if(FLOW)
   endif()
 endif()
 rkmedia_test(c_api c_api.c)
+if(RKMPP AND RKMPP_DECODER AND FLOW)
+  rkmedia_test_executable(mpp_jpeg mpp_jpeg.cc)
+  set(RKMEDIA_FULLVPU_JPEG_DIR "" CACHE PATH
+    "Directory with first.jpg and first.nv12 for the MPP FULL VPU decoder")
+  if(RKMEDIA_FULLVPU_JPEG_DIR)
+    if(NOT RKMEDIA_MPP_HAS_DEC_BACKEND)
+      message(FATAL_ERROR "FULL VPU test requires MPP_DEC_GET_BACKEND")
+    endif()
+    add_test(NAME mpp_jpeg COMMAND rkmedia_test_mpp_jpeg
+      "${RKMEDIA_FULLVPU_JPEG_DIR}/first.jpg"
+      "${RKMEDIA_FULLVPU_JPEG_DIR}/first.nv12")
+    set_tests_properties(mpp_jpeg PROPERTIES TIMEOUT 30
+      ENVIRONMENT "RKMEDIA_LOG_FILE=${CMAKE_CURRENT_BINARY_DIR}/mpp_jpeg.loglevel")
+  endif()
+endif()
 if(STREAM AND FLOW AND NOT V4L2_CAPTURE AND NOT V4L2_OUTPUT AND NOT DRM_DISPLAY)
   # Register test streams only when their production counterparts are absent.
   rkmedia_test(video_devices video_devices.cc)
@@ -179,7 +194,9 @@ if(RKMPP AND RKMPP_ENCODER AND RKMPP_DECODER AND ENCODER AND DECODER
       DEFINITION RKMEDIA_MPP_INCLUDE_DIRS)
     target_include_directories(rkmedia_test_mpp_adapter SYSTEM PRIVATE ${_mpp_headers})
     foreach(symbol mpp_create mpp_init mpp_destroy mpp_buffer_group_get
-                   mpp_buffer_group_limit_config mpp_buffer_group_put)
+                   mpp_buffer_group_limit_config mpp_buffer_group_put
+                   mpp_enc_ref_cfg_set_cfg_cnt mpp_enc_ref_cfg_add_lt_cfg
+                   mpp_enc_ref_cfg_add_st_cfg mpp_enc_ref_cfg_check)
       set_property(TARGET rkmedia_test_mpp_adapter APPEND_STRING PROPERTY
         LINK_FLAGS " -Wl,--wrap=${symbol}")
     endforeach()

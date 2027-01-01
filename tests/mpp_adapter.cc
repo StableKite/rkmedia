@@ -5,6 +5,7 @@
 #include "encoder.h"
 #include "key_string.h"
 #include "media_type.h"
+#include "../src/rkmpp/mpp_inc.h"
 #include <rk_mpi.h>
 
 #include <cerrno>
@@ -23,6 +24,12 @@ RK_S64 pts;
 size_t bytes;
 bool eos;
 MPP_RET put_status;
+int ref_step, fail_ref, expected_st;
+
+MPP_RET RefStatus(MppEncRefCfg ref, int step) {
+  CHECK(ref == &context && step == ++ref_step);
+  return step == fail_ref ? MPP_NOK : MPP_OK;
+}
 
 MPP_RET Control(MppCtx ctx, MpiCmd cmd, MppParam arg) {
   CHECK(ctx == &context && live);
@@ -63,6 +70,25 @@ void Balanced() {
 // shared object while resolving --wrap. Only expose the test wrappers.
 #pragma GCC visibility push(default)
 extern "C" {
+MPP_RET __wrap_mpp_enc_ref_cfg_set_cfg_cnt(MppEncRefCfg ref, RK_S32 lt,
+                                            RK_S32 st) {
+  CHECK(lt == 1 && st == expected_st);
+  return RefStatus(ref, 1);
+}
+MPP_RET __wrap_mpp_enc_ref_cfg_add_lt_cfg(MppEncRefCfg ref, RK_S32 n,
+                                           MppEncRefLtFrmCfg *frames) {
+  CHECK(n == 1 && frames[0].lt_gap == 8);
+  return RefStatus(ref, 2);
+}
+MPP_RET __wrap_mpp_enc_ref_cfg_add_st_cfg(MppEncRefCfg ref, RK_S32 n,
+                                           MppEncRefStFrmCfg *frames) {
+  CHECK(n == expected_st && frames[0].temporal_id == 0);
+  return RefStatus(ref, 3);
+}
+MPP_RET __wrap_mpp_enc_ref_cfg_check(MppEncRefCfg ref) {
+  return RefStatus(ref, 4);
+}
+
 MPP_RET __wrap_mpp_create(MppCtx *ctx, MppApi **mpi) {
   CHECK(!live);
   if (fail == Fail::Create)
@@ -113,6 +139,37 @@ MPP_RET __wrap_mpp_buffer_group_put(MppBufferGroup g) {
 #pragma GCC visibility pop
 
 int main() {
+  expected_st = 9;
+  for (fail_ref = 0; fail_ref <= 4; ++fail_ref) {
+    ref_step = 0;
+    CHECK(mpi_enc_gen_ref_cfg(&context, GOP_MODE_TSVC4) ==
+          (fail_ref ? MPP_NOK : MPP_OK));
+    CHECK(ref_step == (fail_ref ? fail_ref : 4));
+  }
+  fail_ref = 0;
+  for (int gap : {1, 2, 4}) {
+    ref_step = 0;
+    expected_st = gap > 1 ? 3 : 2;
+    CHECK(mpi_enc_gen_ref_cfg(&context, GOP_MODE_SMARTP, 8, gap) == MPP_OK);
+    CHECK(ref_step == 4);
+  }
+  CHECK(mpi_enc_gen_ref_cfg(&context, -1) != MPP_OK);
+  CHECK(ConvertToMppPixFmt(PIX_FMT_YUV420P) == MPP_FMT_YUV420P);
+  for (int i = 0; i < PIX_FMT_FBC0; ++i) {
+    const auto fmt = static_cast<PixelFormat>(i);
+    if (fmt != PIX_FMT_RGB332)
+      CHECK(ConvertToPixFmt(ConvertToMppPixFmt(fmt)) == fmt);
+  }
+  CHECK(ConvertToMppPixFmt(PIX_FMT_FBC0) ==
+        (MPP_FMT_YUV420SP | MPP_FRAME_FBC_AFBC_V1));
+  CHECK(ConvertToMppPixFmt(PIX_FMT_FBC2) ==
+        (MPP_FMT_YUV422SP | MPP_FRAME_FBC_AFBC_V1));
+  MppBuffer invalid_buffer = nullptr;
+  auto short_input = MediaBuffer::Alloc(4);
+  CHECK(short_input);
+  short_input->SetValidSize(5);
+  CHECK(init_mpp_buffer_with_content(invalid_buffer, short_input) != MPP_OK);
+  CHECK(!invalid_buffer);
   const char *enc_params = KEY_OUTPUTDATATYPE "=" VIDEO_H264 "\n";
   const std::string input = KEY_INPUTDATATYPE "=" VIDEO_H264 "\n";
   const auto params = input + KEY_OUTPUT_TIMEOUT "=100\n";

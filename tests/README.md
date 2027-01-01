@@ -382,3 +382,29 @@ the final cycle. Check the exit status, elapsed seconds, frame count, open
 descriptors and resident memory. Redirect verbose console output to avoid
 filling a RAM-backed filesystem. Keep the CSV outside the temporary directory
 if a reboot would discard the evidence.
+
+## MPP JPEG decoder with FULL VPU
+
+Use MPP with the decoder backend query (tested at `15788b3c` with FULL VPU
+`79ee3ea1`). Put that SDK's `rockchip_mpp.pc` on the pkg-config search path
+and make both shared libraries available to the loader. On a host without
+the JPEG block, generate a baseline 128×96 JPEG and an independent full-range
+reference. FFmpeg is only used to build the fixture.
+
+```sh
+mkdir -p fixture
+ffmpeg -nostdin -v error -f lavfi -i color=c=royalblue:size=128x96 -frames:v 1 -pix_fmt yuvj420p -c:v mjpeg -q:v 1 -threads 1 -y fixture/first.jpg
+ffmpeg -nostdin -v error -i fixture/first.jpg -vf scale=in_range=full:out_range=full -pix_fmt nv12 -threads 1 -frames:v 1 -f rawvideo -y fixture/first.nv12
+cmake -G Ninja -S . -B build-jpeg -DRKMEDIA_FULL_BUILD=OFF -DRKMEDIA_BUILD_TESTS=ON -DRKMPP=ON -DRKMPP_DECODER=ON -DRKMEDIA_FULLVPU_JPEG_DIR="$PWD/fixture"
+cmake --build build-jpeg --target rkmedia_test_mpp_jpeg
+ctest --test-dir build-jpeg -R '^mpp_jpeg$' --no-tests=error -V
+```
+
+Check for `MPP_DEC_GET_BACKEND=2` on both initialized contexts and a passing
+test. The public C selector `VIDEO_DECODEC_HADRWARE` routes JPEG to MPP.
+MPP selects the implementation. The software selector routes to FFmpeg.
+RKMedia imports CPU memory only for backend 2. CPU frames have fd -1.
+The test compares every NV12 byte, checks 64-bit PTS, EOS in the C++ path,
+rejects a missing EOI marker and verifies decoding resumes on the next JPEG.
+The C channel queues input asynchronously. Acceptance of a packet by
+`RK_MPI_SYS_SendMediaBuffer` does not guarantee a decoded image.

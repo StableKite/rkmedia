@@ -9,6 +9,9 @@
 #include <unistd.h>
 
 #include "buffer.h"
+#ifdef RKMEDIA_MPP_HAS_DEC_BACKEND
+#include <rk_mpp_cfg.h>
+#endif
 
 #ifdef MOD_TAG
 #undef MOD_TAG
@@ -113,6 +116,20 @@ bool MPPDecoder::Init() {
   }
   context->mpi = mpi;
 
+#ifdef RKMEDIA_MPP_HAS_DEC_BACKEND
+  // Ask the initialized context. Codec support and SoC capabilities cannot
+  // tell us whether this particular decoder selected a software backend.
+  host_jpeg = false;
+  if (coding_type == MPP_VIDEO_CodingMJPEG) {
+    RK_U32 backend = 0;
+    if (mpi->control(ctx, MPP_DEC_GET_BACKEND, &backend) == MPP_OK) {
+      RKMEDIA_LOGI("MPP_DEC_GET_BACKEND=%u\n", backend);
+      host_jpeg = backend == MPP_DEC_BACKEND_FULLVPU;
+      if (host_jpeg && output_format == PIX_FMT_NONE)
+        output_format = PIX_FMT_NV12;
+    }
+  }
+#endif
   if (timeout != MPP_POLL_NON_BLOCK) {
     // if timeout is MPP_POLL_BLOCK, some codec need a whole key frame with
     // extradata, such as, h264 need spspps+I frame as once input
@@ -124,7 +141,7 @@ bool MPPDecoder::Init() {
       return false;
   }
 
-  if (fg_limit_num > 0) {
+  if (!host_jpeg && fg_limit_num > 0) {
     ret = mpp_buffer_group_get_internal(&context->frame_group,
                                         MPP_BUFFER_TYPE_ION);
     if (ret != MPP_OK) {
@@ -299,6 +316,123 @@ static MPP_RET InitJpegOutput(MppBuffer &buffer, MediaBuffer &input,
   return mpp_buffer_get(NULL, &buffer, capacity);
 }
 
+#ifdef RKMEDIA_MPP_HAS_DEC_BACKEND
+namespace {
+// A NORMAL buffer imports host memory. Its MPP handle is not a DMA-BUF fd.
+// Keep the storage alive until the synchronous job and all imports finish.
+struct JpegJob {
+  MppBufferGroup group = nullptr;
+  MppBuffer source = nullptr, target = nullptr;
+  MppPacket packet = nullptr;
+  MppFrame frame = nullptr;
+  ~JpegJob() {
+    if (frame)
+      mpp_frame_deinit(&frame);
+    if (packet)
+      mpp_packet_deinit(&packet);
+    if (target)
+      mpp_buffer_put(target);
+    if (source)
+      mpp_buffer_put(source);
+    if (group)
+      mpp_buffer_group_put(group);
+  }
+
+  bool Import(MediaBuffer &memory, size_t size, MppBuffer &buffer) {
+    MppBufferInfo info = {};
+    info.type = MPP_BUFFER_TYPE_NORMAL;
+    info.ptr = memory.GetPtr();
+    info.fd = -1;
+    info.size = size;
+    return mpp_buffer_import_with_tag(group, &info, &buffer, "rkmedia",
+                                      "JPEG") == MPP_OK;
+  }
+};
+
+static int DecodeHostJpeg(MPPContext &ctx, MediaBuffer &input, ImageBuffer &out) {
+  if (!input.GetPtr() || (out.GetSize() && !out.GetPtr()) ||
+      input.GetValidSize() > INT_MAX)
+    return -EINVAL;
+
+  struct ReadAccess {
+    explicit ReadAccess(MediaBuffer &buffer) : mb(buffer) { mb.BeginCPUAccess(true); }
+    ~ReadAccess() { mb.EndCPUAccess(true); }
+    MediaBuffer &mb;
+  } access(input);
+  const size_t length = input.GetValidSize();
+  int w, h;
+  bool full_chroma;
+  if (!JpegGeometry(static_cast<const uint8_t *>(input.GetPtr()), length, w, h,
+                    full_chroma))
+    return -EINVAL;
+  const int capacity = CalPixFmtSize(PIX_FMT_RGB888, w, h, 16);
+  if (!capacity)
+    return -EINVAL;
+  // Decode into a private slot. Never expose a partial frame or modify
+  // caller-owned pixels on a parse error.
+  auto storage = MediaBuffer::Alloc(capacity);
+  if (!storage || !storage->GetPtr())
+    return -ENOMEM;
+
+  JpegJob job;
+  if (mpp_buffer_group_get_external(&job.group, MPP_BUFFER_TYPE_NORMAL) ||
+      !job.Import(input, length, job.source) ||
+      !job.Import(*storage, capacity, job.target) ||
+      mpp_packet_init_with_buffer(&job.packet, job.source) ||
+      mpp_frame_init(&job.frame))
+    return -EIO;
+  mpp_frame_set_buffer(job.frame, job.target);
+  mpp_packet_set_length(job.packet, length);
+  mpp_packet_set_pts(job.packet, input.GetUSTimeStamp());
+  if (input.IsEOF())
+    mpp_packet_set_eos(job.packet);
+  if (mpp_meta_set_frame(mpp_packet_get_meta(job.packet), KEY_OUTPUT_FRAME,
+                         job.frame) ||
+      ctx.mpi->decode_put_packet(ctx.ctx, job.packet))
+    return -EIO;
+  MppFrame frame = nullptr;
+  if (ctx.mpi->decode_get_frame(ctx.ctx, &frame) || frame != job.frame) {
+    ctx.mpi->reset(ctx.ctx);
+    if (frame && frame != job.frame)
+      mpp_frame_deinit(&frame);
+    return -EIO;
+  }
+  MppPacket packet = nullptr;
+  if (mpp_meta_get_packet(mpp_frame_get_meta(frame), KEY_INPUT_PACKET, &packet) ||
+      packet != job.packet || mpp_frame_get_errinfo(frame) ||
+      mpp_frame_get_discard(frame) || mpp_frame_get_fmt(frame) != MPP_FMT_YUV420SP ||
+      mpp_frame_get_width(frame) != static_cast<RK_U32>(w) ||
+      mpp_frame_get_height(frame) != static_cast<RK_U32>(h))
+    return -EINVAL;
+  ImageInfo info = {PIX_FMT_NV12, w, h,
+                    static_cast<int>(mpp_frame_get_hor_stride(frame)),
+                    static_cast<int>(mpp_frame_get_ver_stride(frame))};
+  const size_t size = CalPixFmtSize(info);
+  if (info.vir_width < w || info.vir_height < h || !size ||
+      mpp_frame_get_buffer(frame) != job.target ||
+      size > storage->GetSize() || size > mpp_frame_get_buf_size(frame))
+    return -EINVAL;
+  if (!out.GetSize()) {
+    out.SetPtr(storage->GetPtr());
+    out.SetSize(storage->GetSize());
+    out.SetFD(-1);
+    out.SetUserData(storage->GetUserData());
+  } else {
+    if (out.GetSize() < size)
+      return -ENOSPC;
+    out.BeginCPUAccess(false);
+    memcpy(out.GetPtr(), storage->GetPtr(), size);
+    out.EndCPUAccess(false);
+  }
+  out.GetImageInfo() = info;
+  out.SetValidSize(size);
+  out.SetUSTimeStamp(mpp_frame_get_pts(frame));
+  out.SetEOF(mpp_frame_get_eos(frame) != 0);
+  return 0;
+}
+} // namespace
+#endif
+
 int MPPDecoder::Process(const std::shared_ptr<MediaBuffer> &input,
                         std::shared_ptr<MediaBuffer> &output,
                         std::shared_ptr<MediaBuffer> extra_output _UNUSED) {
@@ -328,6 +462,12 @@ int MPPDecoder::Process(const std::shared_ptr<MediaBuffer> &input,
   if (input->GetValidSize() > input->GetSize())
     return -EINVAL;
 
+#ifdef RKMEDIA_MPP_HAS_DEC_BACKEND
+  if (host_jpeg) {
+    std::lock_guard<std::mutex> lock(jpeg_mutex);
+    return DecodeHostJpeg(*mpp_ctx, *input, static_cast<ImageBuffer &>(*output));
+  }
+#endif
   ret = init_mpp_buffer_with_content(mpp_buf, input);
   if (ret || !mpp_buf) {
     RKMEDIA_LOGI("Failed to init MPP buffer with content (ret = %d)\n", ret);

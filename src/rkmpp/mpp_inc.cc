@@ -12,27 +12,42 @@
 
 namespace easymedia {
 MppFrameFormat ConvertToMppPixFmt(const PixelFormat &fmt) {
-  // static const MppFrameFormat invalid_mpp_fmt =
-  // static_cast<MppFrameFormat>(-1);
-  static_assert(PIX_FMT_YUV420P == 0, "The index should greater than 0\n");
-  static MppFrameFormat mpp_fmts[PIX_FMT_NB] =
-      {[PIX_FMT_YUV420P] = MPP_FMT_YUV420P, [PIX_FMT_NV12] = MPP_FMT_YUV420SP,
-       [PIX_FMT_NV21] = MPP_FMT_YUV420SP_VU,
-       [PIX_FMT_YUV422P] = MPP_FMT_YUV422P, [PIX_FMT_NV16] = MPP_FMT_YUV422SP,
-       [PIX_FMT_NV61] = MPP_FMT_YUV422SP_VU,
-       [PIX_FMT_YUYV422] = MPP_FMT_YUV422_YUYV,
-       [PIX_FMT_UYVY422] = MPP_FMT_YUV422_UYVY,
-       [PIX_FMT_RGB332] = (MppFrameFormat)-1, [PIX_FMT_RGB565] = MPP_FMT_RGB565,
-       [PIX_FMT_BGR565] = MPP_FMT_BGR565, [PIX_FMT_RGB888] = MPP_FMT_RGB888,
-       [PIX_FMT_BGR888] = MPP_FMT_BGR888, [PIX_FMT_ARGB8888] = MPP_FMT_ARGB8888,
-       [PIX_FMT_ABGR8888] = MPP_FMT_ABGR8888,
-       [PIX_FMT_FBC0] =
-           (MppFrameFormat)(MPP_FMT_YUV420SP | MPP_FRAME_FBC_AFBC_V1),
-       [PIX_FMT_FBC2] =
-           (MppFrameFormat)(MPP_FMT_YUV422SP | MPP_FRAME_FBC_AFBC_V1)};
-  if (fmt >= 0 && fmt < PIX_FMT_NB)
-    return mpp_fmts[fmt];
-  return (MppFrameFormat)-1;
+  switch (fmt) {
+  case PIX_FMT_YUV420P:
+    return MPP_FMT_YUV420P;
+  case PIX_FMT_NV12:
+    return MPP_FMT_YUV420SP;
+  case PIX_FMT_NV21:
+    return MPP_FMT_YUV420SP_VU;
+  case PIX_FMT_YUV422P:
+    return MPP_FMT_YUV422P;
+  case PIX_FMT_NV16:
+    return MPP_FMT_YUV422SP;
+  case PIX_FMT_NV61:
+    return MPP_FMT_YUV422SP_VU;
+  case PIX_FMT_YUYV422:
+    return MPP_FMT_YUV422_YUYV;
+  case PIX_FMT_UYVY422:
+    return MPP_FMT_YUV422_UYVY;
+  case PIX_FMT_RGB565:
+    return MPP_FMT_RGB565;
+  case PIX_FMT_BGR565:
+    return MPP_FMT_BGR565;
+  case PIX_FMT_RGB888:
+    return MPP_FMT_RGB888;
+  case PIX_FMT_BGR888:
+    return MPP_FMT_BGR888;
+  case PIX_FMT_ARGB8888:
+    return MPP_FMT_ARGB8888;
+  case PIX_FMT_ABGR8888:
+    return MPP_FMT_ABGR8888;
+  case PIX_FMT_FBC0:
+    return static_cast<MppFrameFormat>(MPP_FMT_YUV420SP | MPP_FRAME_FBC_AFBC_V1);
+  case PIX_FMT_FBC2:
+    return static_cast<MppFrameFormat>(MPP_FMT_YUV422SP | MPP_FRAME_FBC_AFBC_V1);
+  default:
+    return static_cast<MppFrameFormat>(-1);
+  }
 }
 
 PixelFormat ConvertToPixFmt(const MppFrameFormat &mfmt) {
@@ -164,6 +179,8 @@ MPPContext::~MPPContext() {
 MPP_RET init_mpp_buffer(MppBuffer &buffer,
                         const std::shared_ptr<MediaBuffer> &mb,
                         size_t frame_size) {
+  if (!mb || mb->GetValidSize() > mb->GetSize())
+    return MPP_NOK;
   MPP_RET ret;
   int fd = mb->GetFD();
   void *ptr = mb->GetPtr();
@@ -212,19 +229,20 @@ fail:
 
 MPP_RET init_mpp_buffer_with_content(MppBuffer &buffer,
                                      const std::shared_ptr<MediaBuffer> &mb) {
+  if (!mb || !mb->IsValid() || (!mb->GetPtr() && !mb->IsHwBuffer()))
+    return MPP_NOK;
   size_t size = mb->GetValidSize();
   MPP_RET ret = init_mpp_buffer(buffer, mb, size);
   if (ret)
     return ret;
-  int fd = mb->GetFD();
-  void *ptr = mb->GetPtr();
-  // As init_mpp_buffer is a no time-consuming function and do not memcpy
-  // content to a virtual buffer, do memcpy here.
-  if (fd < 0 && ptr) {
-    // !!time-consuming operation
-    // RKMEDIA_LOGD("extra time-consuming memcpy to mpp, size=%d!\n", size);
-    memcpy(mpp_buffer_get_ptr(buffer), ptr, size);
-    // sync between cpu and device if cached?
+  if (!mb->IsHwBuffer()) {
+    void *dst = mpp_buffer_get_ptr(buffer);
+    if (!dst || mpp_buffer_get_size(buffer) < size) {
+      mpp_buffer_put(buffer);
+      buffer = nullptr;
+      return MPP_NOK;
+    }
+    memcpy(dst, mb->GetPtr(), size);
   }
   return MPP_OK;
 }
@@ -233,6 +251,8 @@ MPP_RET init_mpp_buffer_with_content(MppBuffer &buffer,
 // gop_len: should equal gop_size.
 MPP_RET mpi_enc_gen_ref_cfg(MppEncRefCfg ref, RK_S32 gop_mode, RK_S32 gop_len,
                             RK_S32 vi_len) {
+  if (!ref)
+    return MPP_NOK;
   MppEncRefLtFrmCfg lt_ref[4];
   MppEncRefStFrmCfg st_ref[16];
   RK_S32 lt_cnt = 0;
@@ -398,7 +418,6 @@ MPP_RET mpi_enc_gen_ref_cfg(MppEncRefCfg ref, RK_S32 gop_mode, RK_S32 gop_len,
     //  PN
     int pos = 0;
     lt_cnt = 1;
-    st_cnt = 3;
     /* set gop_len frame lt-ref gap */
     lt_ref[0].lt_idx = 0;
     lt_ref[0].temporal_id = 0;
@@ -431,8 +450,11 @@ MPP_RET mpi_enc_gen_ref_cfg(MppEncRefCfg ref, RK_S32 gop_mode, RK_S32 gop_len,
     st_ref[pos].ref_mode = REF_TO_PREV_INTRA;
     st_ref[pos].ref_arg = 0;
     st_ref[pos].repeat = 0;
+    st_cnt = pos + 1;
   } break;
-  default: { RKMEDIA_LOGE("MPP: unsupport gop mode %d\n", gop_mode); } break;
+  default:
+    RKMEDIA_LOGE("MPP: unsupported gop mode %d\n", gop_mode);
+    return MPP_NOK;
   }
 
 #if 0
@@ -453,20 +475,12 @@ MPP_RET mpi_enc_gen_ref_cfg(MppEncRefCfg ref, RK_S32 gop_mode, RK_S32 gop_len,
   }
 #endif
 
-  if (lt_cnt || st_cnt) {
-    ret = mpp_enc_ref_cfg_set_cfg_cnt(ref, lt_cnt, st_cnt);
-
-    if (lt_cnt)
-      ret = mpp_enc_ref_cfg_add_lt_cfg(ref, lt_cnt, lt_ref);
-
-    if (st_cnt)
-      ret = mpp_enc_ref_cfg_add_st_cfg(ref, st_cnt, st_ref);
-
-    /* check and get dpb size */
-    ret = mpp_enc_ref_cfg_check(ref);
-  }
-
-  return ret;
+  ret = mpp_enc_ref_cfg_set_cfg_cnt(ref, lt_cnt, st_cnt);
+  if (!ret && lt_cnt)
+    ret = mpp_enc_ref_cfg_add_lt_cfg(ref, lt_cnt, lt_ref);
+  if (!ret && st_cnt)
+    ret = mpp_enc_ref_cfg_add_st_cfg(ref, st_cnt, st_ref);
+  return ret ? ret : mpp_enc_ref_cfg_check(ref);
 }
 
 } // namespace easymedia
