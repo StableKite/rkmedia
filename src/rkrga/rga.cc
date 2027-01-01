@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 #include "rga_filter.h"
+#include "../flow/mixer_luma.h"
 #include "../parse_number.h"
 
 #include <algorithm>
@@ -557,8 +558,19 @@ int RgaFilter::IoCtrl(unsigned long int request, ...) {
     luma_cond.notify_all();
     break;
   }
+  case kMixerCancelLuma: {
+    std::lock_guard<std::mutex> lock(luma_mutex);
+    if (pending_luma) {
+      pending_luma->region_num = 0;
+      pending_luma.reset();
+      luma_cond.notify_all();
+    }
+    return 0;
+  }
+  case kMixerReadLuma:
   case G_RGA_REGION_LUMA: {
-    ImageRegionLuma *rl = (ImageRegionLuma *)arg;
+    auto *mixer = request == kMixerReadLuma ? static_cast<MixerLuma *>(arg) : nullptr;
+    auto *rl = mixer ? &mixer->region : static_cast<ImageRegionLuma *>(arg);
     if (!rl || !rl->region_num || rl->region_num > REGION_LUMA_MAX)
       return -EINVAL;
     std::unique_lock<std::mutex> lock(luma_mutex);
@@ -568,6 +580,8 @@ int RgaFilter::IoCtrl(unsigned long int request, ...) {
       return -EBUSY;
     auto query = std::make_shared<ImageRegionLuma>(*rl);
     pending_luma = query;
+    if (mixer)
+      mixer->channel_lock.unlock();
     auto done = [&] { return pending_luma != query; };
     if (rl->ms <= 0) {
       luma_cond.wait(lock, done);

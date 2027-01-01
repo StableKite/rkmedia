@@ -86,6 +86,66 @@ void RotateCrop() {
   CHECK(!RK_MPI_RGA_DestroyChn(ch));
 }
 
+void Mixer() {
+  constexpr int dev = VMIX_MAX_DEV_NUM - 1;
+  VMIX_DEV_INFO_S cfg = {};
+  cfg.enImgType = IMAGE_TYPE_NV12;
+  cfg.u32ImgWidth = 256;
+  cfg.u32ImgHeight = 128;
+  cfg.u16ChnCnt = 2;
+  cfg.u16Fps = 30;
+  cfg.bEnBufPool = RK_TRUE;
+  cfg.u16BufPoolCnt = 4;
+  for (int i = 0; i < 2; ++i) {
+    cfg.stChnInfo[i].stInRect = {0, 0, 128, 128};
+    cfg.stChnInfo[i].stOutRect = {i * 128, 0, 128, 128};
+  }
+  CHECK(!RK_MPI_VMIX_CreateDev(dev, &cfg));
+  for (int i = 0; i < 2; ++i) {
+    CHECK(!RK_MPI_VMIX_EnableChn(dev, i));
+    MB_IMAGE_INFO_S image = {128, 128, 128, 128, IMAGE_TYPE_NV12};
+    auto src = RK_MPI_MB_CreateImageBuffer(&image, RK_TRUE, 0);
+    CHECK(src && !RK_MPI_MB_BeginCPUAccess(src, RK_FALSE));
+    auto *data = static_cast<unsigned char *>(RK_MPI_MB_GetPtr(src));
+    CHECK(data);
+    memset(data, i ? 192 : 64, 128 * 128);
+    memset(data + 128 * 128, 128, 128 * 64);
+    CHECK(!RK_MPI_MB_EndCPUAccess(src, RK_FALSE));
+    CHECK(!RK_MPI_MB_SetSize(src, 128 * 128 * 3 / 2));
+    CHECK(!RK_MPI_SYS_DevSendMediaBuffer(RK_ID_VMIX, dev, i, src));
+    CHECK(!RK_MPI_MB_ReleaseBuffer(src));
+  }
+  RECT_S rect = {0, 0, 128, 128};
+  VIDEO_REGION_INFO_S region = {1, &rect};
+  RK_U64 sum = 0;
+  for (int i = 0; i < 2; ++i) {
+    CHECK(!RK_MPI_VMIX_GetChnRegionLuma(dev, i, &region, &sum, 1500));
+    CHECK(sum == (i ? 192u : 64u) * 128 * 128);
+  }
+  rect.u32Width = 256;
+  CHECK(!RK_MPI_VMIX_GetRegionLuma(dev, &region, &sum, 1500));
+  CHECK(sum == (64 + 192) * 128 * 128);
+  auto out = RK_MPI_SYS_GetMediaBuffer(RK_ID_VMIX, dev, 1500);
+  CHECK(out && !RK_MPI_MB_BeginCPUAccess(out, RK_TRUE));
+  const auto *pixels = static_cast<const RK_U8 *>(RK_MPI_MB_GetPtr(out));
+  CHECK(pixels && RK_MPI_MB_GetSize(out) == 256 * 128 * 3 / 2);
+  for (int y = 0; y < 128; ++y)
+    for (int x = 0; x < 256; ++x)
+      CHECK(pixels[y * 256 + x] == (x < 128 ? 64 : 192));
+  CHECK(!RK_MPI_MB_EndCPUAccess(out, RK_TRUE));
+  CHECK(!RK_MPI_MB_ReleaseBuffer(out));
+  CHECK(!RK_MPI_VMIX_DisableChn(dev, 1));
+  // One frame can already be in flight. All subsequent frames must have
+  // a black right half, even when the pool recycles a previous composite.
+  for (int i = 0; i < 6; ++i) {
+    CHECK(!RK_MPI_VMIX_GetRegionLuma(dev, &region, &sum, 1500));
+    if (i)
+      CHECK(sum == (64 + 16) * 128 * 128);
+  }
+  CHECK(!RK_MPI_VMIX_DisableChn(dev, 0));
+  CHECK(!RK_MPI_VMIX_DestroyDev(dev));
+}
+
 void CancelLuma() {
   auto attr = Config(IMAGE_TYPE_NV12);
   CHECK(!RK_MPI_RGA_CreateChn(ch, &attr));
@@ -178,6 +238,7 @@ int main() {
   CHECK(!RK_MPI_SYS_Init());
   Geometry();
   RotateCrop();
+  Mixer();
   CancelLuma();
   Overlay();
   RK_MPI_SYS_DumpChn(RK_ID_RGA);

@@ -3,13 +3,81 @@
 #include "flow.h"
 #include "image.h"
 #include "media_config.h"
+#include "rkmedia_api.h"
 
 #include <cerrno>
+#include <chrono>
+#include <climits>
 #include <cstring>
+#include <future>
 
 using namespace easymedia;
 
+static void TestMixerControls() {
+  CHECK(!RK_MPI_SYS_Init());
+  constexpr int dev = VMIX_MAX_DEV_NUM - 1;
+  VMIX_DEV_INFO_S cfg = {};
+  cfg.enImgType = IMAGE_TYPE_NV12;
+  cfg.u32ImgWidth = 256;
+  cfg.u32ImgHeight = 128;
+  cfg.u16ChnCnt = 2;
+  cfg.u16Fps = 30;
+  for (int i = 0; i < 2; ++i) {
+    cfg.stChnInfo[i].stInRect = {0, 0, 128, 128};
+    cfg.stChnInfo[i].stOutRect = {i * 128, 0, 128, 128};
+  }
+  CHECK(!RK_MPI_VMIX_CreateDev(dev, &cfg));
+  CHECK(RK_MPI_VMIX_EnableChn(dev, 2) != 0);
+  CHECK(!RK_MPI_VMIX_EnableChn(dev, 1));
+  CHECK(RK_MPI_VMIX_EnableChn(dev, 1) != 0);
+  CHECK(!RK_MPI_VMIX_DisableChn(dev, 0));
+  CHECK(RK_MPI_VMIX_DestroyDev(dev) == -RK_ERR_VMIX_BUSY);
+  CHECK(!RK_MPI_VMIX_HideChn(dev, 1));
+  CHECK(!RK_MPI_VMIX_ShowChn(dev, 1));
+  CHECK(RK_MPI_VMIX_ShowChn(dev, 0) != 0);
+  VMIX_LINE_INFO_S lines = {};
+  lines.u32LineCnt = VMIX_MAX_LINE_NUM + 1;
+  CHECK(RK_MPI_VMIX_SetLineInfo(dev, 1, lines) != 0);
+  lines.u32LineCnt = VMIX_MAX_LINE_NUM;
+  lines.u8Enable[VMIX_MAX_LINE_NUM - 1] = 1;
+  lines.stLines[VMIX_MAX_LINE_NUM - 1] = {128, 0, 128, 16};
+  CHECK(!RK_MPI_VMIX_SetLineInfo(dev, 1, lines));
+  OSD_REGION_INFO_S info = {REGION_ID_1, 0, 0, 32, 32, 0, 1};
+  COVER_INFO_S color = {PIXEL_FORMAT_ARGB_8888, 0xffffffffu};
+  CHECK(RK_MPI_VMIX_RGN_SetCover(dev, 1, &info, nullptr) != 0);
+  CHECK(!RK_MPI_VMIX_RGN_SetCover(dev, 1, &info, &color));
+  CHECK(RK_MPI_VMIX_RGN_SetBitMap(dev, 1, nullptr, nullptr) != 0);
+  CHECK(RK_MPI_VMIX_RGN_SetBitMap(dev, 1, &info, nullptr) != 0);
+  uint32_t pixels[32 * 32] = {};
+  BITMAP_S bitmap = {PIXEL_FORMAT_ARGB_8888, 32, 32, pixels};
+  CHECK(!RK_MPI_VMIX_RGN_SetBitMap(dev, 1, &info, &bitmap));
+  info.u32Width = UINT_MAX;
+  CHECK(RK_MPI_VMIX_RGN_SetBitMap(dev, 1, &info, &bitmap) != 0);
+  info.u8Enable = 0;
+  CHECK(!RK_MPI_VMIX_RGN_SetBitMap(dev, 1, &info, nullptr));
+  CHECK(!RK_MPI_VMIX_RGN_SetCover(dev, 1, &info, nullptr));
+  RECT_S rect = {0, 0, 128, 128};
+  VIDEO_REGION_INFO_S region = {1, &rect};
+  RK_U64 sum = 0;
+  CHECK(RK_MPI_VMIX_GetChnRegionLuma(dev, 1, &region, &sum, 5) != 0);
+  auto reader = std::async(std::launch::async, [&] {
+    return RK_MPI_VMIX_GetRegionLuma(dev, &region, &sum, -1);
+  });
+  CHECK(reader.wait_for(std::chrono::milliseconds(30)) == std::future_status::timeout);
+  CHECK(!RK_MPI_VMIX_DisableChn(dev, 1));
+  CHECK(reader.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+  CHECK(reader.get() != 0);
+  CHECK(!RK_MPI_VMIX_EnableChn(dev, 1));
+  CHECK(!RK_MPI_VMIX_DisableChn(dev, 1));
+  CHECK(!RK_MPI_VMIX_DestroyDev(dev));
+  CHECK(RK_MPI_VMIX_DestroyDev(dev) != 0);
+  cfg.stChnInfo[1].stOutRect.s32X++;
+  CHECK(RK_MPI_VMIX_CreateDev(dev, &cfg) != 0);
+  RK_MPI_SYS_DumpChn(RK_ID_VMIX);
+}
+
 int main() {
+  TestMixerControls();
   const std::string args = "rect=(0,0,128,64)->(0,0,64,96)\n";
   for (auto bad : {"rotate=oops", "rotate=45", "flip=4", "flip=1.5",
                    "rotate=99999999999999999999999"})

@@ -10,6 +10,7 @@
 #include "flow.h"
 #include "image.h"
 #include "key_string.h"
+#include "mixer_luma.h"
 
 namespace easymedia {
 
@@ -33,6 +34,9 @@ public:
 
     int index;
     switch (request) {
+    case kMixerReadLuma:
+      index = static_cast<MixerLuma *>(arg)->region.priv;
+      break;
     case G_RGA_REGION_LUMA:
       index = static_cast<ImageRegionLuma *>(arg)->priv;
       break;
@@ -42,6 +46,7 @@ public:
       break;
     case S_RGA_SHOW:
     case S_RGA_HIDE:
+    case kMixerCancelLuma:
       index = *static_cast<int *>(arg);
       break;
     case S_RGA_LINE_INFO:
@@ -63,6 +68,7 @@ public:
 private:
   std::vector<std::shared_ptr<Filter>> filters;
   bool support_async;
+  bool mixer = false;
   PixelFormat input_pix_fmt; // a hack for rga copy yuyv, by set fake rgb565
   ImageInfo out_img_info = {};
   std::shared_ptr<BufferPool> buffer_pool;
@@ -122,6 +128,7 @@ FilterFlow::FilterFlow(const char *param)
     SetError(-EINVAL);
     return;
   }
+  mixer = filters.size() > 1 && name == "rkrga";
   if (!hold.empty()) {
     int value;
     if (!ParseInt(hold, value) || value < 0 ||
@@ -184,20 +191,53 @@ FilterFlow::FilterFlow(const char *param)
   SetFlowTag(tag);
 }
 
-// comparing timestamp as modification?
+// A recycled composite may still contain pixels from a disconnected input.
+// Only clear partial mixes. Complete mixes stay on the normal DMA path.
+static bool ClearMixerFrame(MediaBuffer &out, const ImageInfo &info) {
+  const int bytes = CalPixFmtSize(info);
+  if (bytes <= 0 || size_t(bytes) > out.GetSize() || !out.GetPtr())
+    return false;
+  auto *data = static_cast<unsigned char *>(out.GetPtr());
+  out.BeginCPUAccess(false);
+  switch (info.pix_fmt) {
+  case PIX_FMT_YUV420P:
+  case PIX_FMT_NV12:
+  case PIX_FMT_NV21:
+  case PIX_FMT_YUV422P:
+  case PIX_FMT_NV16:
+  case PIX_FMT_NV61: {
+    const size_t y = size_t(info.vir_width) * info.vir_height;
+    memset(data, 16, y);
+    memset(data + y, 128, bytes - y);
+    break;
+  }
+  case PIX_FMT_YUYV422:
+  case PIX_FMT_UYVY422: {
+    const bool y_first = info.pix_fmt == PIX_FMT_YUYV422;
+    for (int i = 0; i < bytes; i += 2) {
+      data[i] = y_first ? 16 : 128;
+      data[i + 1] = y_first ? 128 : 16;
+    }
+    break;
+  }
+  default:
+    memset(data, 0, bytes);
+    break;
+  }
+  out.EndCPUAccess(false);
+  return true;
+}
+
 bool do_filters(Flow *f, MediaBufferVector &input_vector) {
   FilterFlow *flow = static_cast<FilterFlow *>(f);
   int i = 0;
-  bool has_valid_input = false;
+  size_t inputs = 0;
   bool emitted = false;
   assert(flow->filters.size() == input_vector.size());
-  for (auto &in : input_vector) {
-    if (in) {
-      has_valid_input = true;
-      break;
-    }
-  }
-  if (!has_valid_input)
+  for (const auto &in : input_vector)
+    if (in)
+      ++inputs;
+  if (!inputs)
     return false;
   std::shared_ptr<MediaBuffer> out_buffer;
   if (!flow->support_async) {
@@ -234,6 +274,9 @@ bool do_filters(Flow *f, MediaBufferVector &input_vector) {
       }
     }
   }
+  if (flow->mixer && inputs < input_vector.size() &&
+      (!out_buffer || !ClearMixerFrame(*out_buffer, flow->out_img_info)))
+    return false;
   for (auto &filter : flow->filters) {
     auto &in = input_vector[i];
     if (!in) {

@@ -22,6 +22,7 @@
 #include "utils.h"
 
 #include "osd/color_table.h"
+#include "../flow/mixer_luma.h"
 #include "rkmedia_adec.h"
 #include "rkmedia_api.h"
 #include "rkmedia_buffer.h"
@@ -194,6 +195,7 @@ typedef struct VideoMixDevice_ {
   RK_BOOL bInit;
   RK_U16 u16Fps;
   RK_U16 u16ChnCnt;
+  RK_U32 width, height;
   RECT_S stSrcRect[VMIX_MAX_CHN_NUM];
   RECT_S stDstRect[VMIX_MAX_CHN_NUM];
   std::shared_ptr<easymedia::Flow> rkmedia_flow;
@@ -366,11 +368,12 @@ RK_VOID RK_MPI_SYS_DumpChn(MOD_ID_E enModId) {
 
   if (enModId == RK_ID_VMIX) {
     RKMEDIA_LOGI("\nDump Mode:%d:\n", enModId);
-    for (RK_U16 j = 0; j < 1; j++) {
+    for (RK_U16 j = 0; j < VMIX_MAX_DEV_NUM; j++) {
+      std::lock_guard<std::mutex> guard(g_vmix_dev[j].VmMtx);
       RKMEDIA_LOGI("Dump VMIX Device[%d]: Init:%d, refcnt:%d\n", j,
                    g_vmix_dev[j].bInit, g_vmix_dev[j].u16RefCnt);
       pChns = g_vmix_dev[j].VmChns;
-      for (RK_U16 i = 0; i < 4; i++) {
+      for (RK_U16 i = 0; i < g_vmix_dev[j].u16ChnCnt; i++) {
         RKMEDIA_LOGI("  Chn[%d]->status:%d\n", i, pChns[i].status.load());
         RKMEDIA_LOGI("  Chn[%d]->bind_ref_pre:%d\n", i, pChns[i].bind_ref_pre);
         RKMEDIA_LOGI("  Chn[%d]->bind_ref_nxt:%d\n", i, pChns[i].bind_ref_nxt);
@@ -5456,6 +5459,12 @@ RK_S32 RK_MPI_VDEC_DestroyChn(VDEC_CHN VdChn) {
 /********************************************************************
  * VMIX api
  ********************************************************************/
+static bool MixerRectValid(const RECT_S &r, RK_U32 width, RK_U32 height) {
+  return r.s32X >= 0 && r.s32Y >= 0 && r.u32Width && r.u32Height &&
+         uint64_t(r.s32X) + r.u32Width <= width &&
+         uint64_t(r.s32Y) + r.u32Height <= height;
+}
+
 RK_S32 RK_MPI_VMIX_CreateDev(VMIX_DEV VmDev, VMIX_DEV_INFO_S *pstDevInfo) {
   if ((VmDev < 0) || (VmDev >= VMIX_MAX_DEV_NUM))
     return -RK_ERR_VMIX_INVALID_DEVID;
@@ -5464,11 +5473,22 @@ RK_S32 RK_MPI_VMIX_CreateDev(VMIX_DEV VmDev, VMIX_DEV_INFO_S *pstDevInfo) {
       pstDevInfo->u16ChnCnt > VMIX_MAX_CHN_NUM)
     return -RK_ERR_VMIX_ILLEGAL_PARAM;
 
-  g_vmix_dev[VmDev].VmMtx.lock();
-  if (g_vmix_dev[VmDev].bInit == RK_TRUE) {
-    g_vmix_dev[VmDev].VmMtx.unlock();
-    return -RK_ERR_VMIX_EXIST;
+  const auto &info = *pstDevInfo;
+  if (!info.u16Fps || (info.bEnBufPool && !info.u16BufPoolCnt) ||
+      info.u32ImgWidth > INT_MAX || info.u32ImgHeight > INT_MAX ||
+      !CalPixFmtSize(StringToPixFmt(ImageTypeToString(info.enImgType).c_str()),
+                     info.u32ImgWidth, info.u32ImgHeight, 16))
+    return -RK_ERR_VMIX_ILLEGAL_PARAM;
+  for (int i = 0; i < info.u16ChnCnt; ++i) {
+    const auto &channel = info.stChnInfo[i];
+    if (!MixerRectValid(channel.stInRect, INT_MAX, INT_MAX) ||
+        !MixerRectValid(channel.stOutRect, info.u32ImgWidth, info.u32ImgHeight))
+      return -RK_ERR_VMIX_ILLEGAL_PARAM;
   }
+  auto &dev = g_vmix_dev[VmDev];
+  std::lock_guard<std::mutex> guard(dev.VmMtx);
+  if (dev.bInit)
+    return -RK_ERR_VMIX_EXIST;
 
   // Create N-In and 1-Out filter flow.
   std::string param;
@@ -5510,18 +5530,19 @@ RK_S32 RK_MPI_VMIX_CreateDev(VMIX_DEV VmDev, VMIX_DEV_INFO_S *pstDevInfo) {
     PARAM_STRING_APPEND(param, KEY_BUFFER_RECT, rect_str);
   }
   RKMEDIA_LOGD("VMIX Flow: %s\n", param.c_str());
-  g_vmix_dev[VmDev].rkmedia_flow = easymedia::REFLECTOR(
-      Flow)::Create<easymedia::Flow>("filter", param.c_str());
-  if (!g_vmix_dev[VmDev].rkmedia_flow) {
-    RKMEDIA_LOGE("[%s]: Create video mixer flow failed!\n", __func__);
-    g_vmix_dev[VmDev].VmMtx.unlock();
+  dev.rkmedia_flow = FlowReflector::Create<Flow>("filter", param.c_str());
+  if (!dev.rkmedia_flow)
     return -RK_ERR_VMIX_ILLEGAL_PARAM;
+  dev.width = info.u32ImgWidth;
+  dev.height = info.u32ImgHeight;
+  dev.u16Fps = info.u16Fps;
+  dev.u16ChnCnt = info.u16ChnCnt;
+  dev.u16RefCnt = 0;
+  for (int i = 0; i < dev.u16ChnCnt; ++i) {
+    dev.stSrcRect[i] = info.stChnInfo[i].stInRect;
+    dev.stDstRect[i] = info.stChnInfo[i].stOutRect;
   }
-
-  g_vmix_dev[VmDev].u16ChnCnt = pstDevInfo->u16ChnCnt;
-  g_vmix_dev[VmDev].bInit = RK_TRUE;
-  g_vmix_dev[VmDev].VmMtx.unlock();
-
+  dev.bInit = RK_TRUE;
   return RK_ERR_SYS_OK;
 }
 
@@ -5529,20 +5550,18 @@ RK_S32 RK_MPI_VMIX_DestroyDev(VMIX_DEV VmDev) {
   if ((VmDev < 0) || (VmDev >= VMIX_MAX_DEV_NUM))
     return -RK_ERR_VMIX_INVALID_DEVID;
 
-  g_vmix_dev[VmDev].VmMtx.lock();
-  if (g_vmix_dev[VmDev].bInit == RK_FALSE) {
-    g_vmix_dev[VmDev].VmMtx.unlock();
+  auto &dev = g_vmix_dev[VmDev];
+  std::unique_lock<std::mutex> guard(dev.VmMtx);
+  if (!dev.bInit)
     return -RK_ERR_VMIX_NOTREADY;
-  }
-  if (g_vmix_dev[VmDev].u16RefCnt > 0) {
-    g_vmix_dev[VmDev].VmMtx.unlock();
+  if (dev.u16RefCnt)
     return -RK_ERR_VMIX_BUSY;
-  }
-
-  if (g_vmix_dev[VmDev].rkmedia_flow)
-    g_vmix_dev[VmDev].rkmedia_flow.reset();
-  g_vmix_dev[VmDev].bInit = RK_FALSE;
-  g_vmix_dev[VmDev].VmMtx.unlock();
+  auto flow = std::move(dev.rkmedia_flow);
+  dev.bInit = RK_FALSE;
+  dev.u16ChnCnt = 0;
+  guard.unlock();
+  flow->Control(S_RGA_STOP_LUMA);
+  flow.reset();
   return RK_ERR_SYS_OK;
 }
 
@@ -5553,22 +5572,20 @@ RK_S32 RK_MPI_VMIX_EnableChn(VMIX_DEV VmDev, VMIX_CHN VmChn) {
   if ((VmChn < 0) || (VmChn >= VMIX_MAX_CHN_NUM))
     return -RK_ERR_VMIX_INVALID_CHNID;
 
-  g_vmix_dev[VmDev].VmMtx.lock();
-  if (g_vmix_dev[VmDev].bInit == RK_FALSE) {
-    g_vmix_dev[VmDev].VmMtx.unlock();
+  auto &dev = g_vmix_dev[VmDev];
+  std::lock_guard<std::mutex> guard(dev.VmMtx);
+  if (!dev.bInit)
     return -RK_ERR_VMIX_NOTREADY;
-  }
-
-  if (g_vmix_dev[VmDev].VmChns[VmChn].status != CHN_STATUS_CLOSED) {
-    g_vmix_dev[VmDev].VmMtx.unlock();
+  if (VmChn >= dev.u16ChnCnt)
+    return -RK_ERR_VMIX_INVALID_CHNID;
+  auto &ch = dev.VmChns[VmChn];
+  if (ch.status != CHN_STATUS_CLOSED)
     return -RK_ERR_VMIX_BUSY;
-  }
-
-  g_vmix_dev[VmDev].VmChns[VmChn].rkmedia_flow = g_vmix_dev[VmDev].rkmedia_flow;
-  g_vmix_dev[VmDev].u16RefCnt++;
-  g_vmix_dev[VmDev].VmChns[VmChn].status = CHN_STATUS_OPEN;
-  g_vmix_dev[VmDev].VmMtx.unlock();
-
+  ch.rkmedia_flow = dev.rkmedia_flow;
+  ch.rkmedia_out_cb_status = CHN_OUT_CB_INIT;
+  ch.buffer_depth = 2;
+  ++dev.u16RefCnt;
+  ch.status = CHN_STATUS_OPEN;
   return RK_ERR_SYS_OK;
 }
 
@@ -5579,21 +5596,26 @@ RK_S32 RK_MPI_VMIX_DisableChn(VMIX_DEV VmDev, VMIX_CHN VmChn) {
   if ((VmChn < 0) || (VmChn >= VMIX_MAX_CHN_NUM))
     return -RK_ERR_VMIX_INVALID_CHNID;
 
-  g_vmix_dev[VmDev].VmMtx.lock();
-  if (g_vmix_dev[VmDev].VmChns[VmChn].status == CHN_STATUS_BIND) {
-    g_vmix_dev[VmDev].VmMtx.unlock();
+  auto &dev = g_vmix_dev[VmDev];
+  std::lock_guard<std::mutex> guard(dev.VmMtx);
+  auto &ch = dev.VmChns[VmChn];
+  if (ch.status == CHN_STATUS_CLOSED)
+    return RK_ERR_SYS_OK;
+  if (ch.status != CHN_STATUS_OPEN)
     return -RK_ERR_VMIX_BUSY;
+
+  // A mixer retains the last frame in each input. Retire only this slot.
+  ch.status = CHN_STATUS_STOPPING;
+  ch.rkmedia_flow->Control(kMixerCancelLuma, &VmChn);
+  std::shared_ptr<MediaBuffer> empty;
+  ch.rkmedia_flow->SendInput(empty, VmChn);
+  if (VmChn == 0) {
+    ch.rkmedia_flow->SetOutputCallBack(nullptr, nullptr);
+    RkmediaChnClearBuffer(&ch);
   }
-
-  if (g_vmix_dev[VmDev].VmChns[VmChn].rkmedia_flow)
-    g_vmix_dev[VmDev].VmChns[VmChn].rkmedia_flow.reset();
-
-  if (g_vmix_dev[VmDev].u16RefCnt > 0)
-    g_vmix_dev[VmDev].u16RefCnt--;
-
-  g_vmix_dev[VmDev].VmChns[VmChn].status = CHN_STATUS_CLOSED;
-  g_vmix_dev[VmDev].VmMtx.unlock();
-
+  ch.rkmedia_flow.reset();
+  --dev.u16RefCnt;
+  ch.status = CHN_STATUS_CLOSED;
   return RK_ERR_SYS_OK;
 }
 
@@ -5605,31 +5627,31 @@ RK_S32 RK_MPI_VMIX_SetLineInfo(VMIX_DEV VmDev, VMIX_CHN VmChn,
   if ((VmChn < 0) || (VmChn >= VMIX_MAX_CHN_NUM))
     return -RK_ERR_VMIX_INVALID_CHNID;
 
-  g_vmix_dev[VmDev].VmMtx.lock();
-  if (g_vmix_dev[VmDev].VmChns[VmChn].status < CHN_STATUS_OPEN) {
-    g_vmix_dev[VmDev].VmMtx.unlock();
+  auto &dev = g_vmix_dev[VmDev];
+  std::lock_guard<std::mutex> guard(dev.VmMtx);
+  if (dev.VmChns[VmChn].status < CHN_STATUS_OPEN)
     return -RK_ERR_VMIX_NOTOPEN;
-  }
-
-  for (unsigned int i = 0;
-       i < VmLine.u32LineCnt && i < ARRAY_ELEMS(VmLine.stLines); i++) {
-    ImageBorder line;
-    memset(&line, 0, sizeof(ImageBorder));
+  if (VmLine.u32LineCnt > VMIX_MAX_LINE_NUM)
+    return -RK_ERR_VMIX_ILLEGAL_PARAM;
+  for (RK_U32 i = 0; i < VmLine.u32LineCnt; ++i)
+    if (VmLine.u8Enable[i] &&
+        !MixerRectValid(VmLine.stLines[i], dev.width, dev.height))
+      return -RK_ERR_VMIX_ILLEGAL_PARAM;
+  for (RK_U32 i = 0; i < VmLine.u32LineCnt; ++i) {
+    ImageBorder line = {};
     line.id = i;
     line.enable = VmLine.u8Enable[i];
-    line.x = VmLine.stLines[i].s32X;
-    line.y = VmLine.stLines[i].s32Y;
-    line.w = VmLine.stLines[i].u32Width;
-    line.h = VmLine.stLines[i].u32Height;
-    line.color = VmLine.u32Color;
     line.priv = VmChn;
-    RKMEDIA_LOGI("%s: chn = %d, line = [%d %d %d %d]\n", __func__, line.priv,
-                 line.x, line.y, line.w, line.h);
-    g_vmix_dev[VmDev].rkmedia_flow->Control(easymedia::S_RGA_LINE_INFO, &line);
+    if (line.enable) {
+      line.x = VmLine.stLines[i].s32X;
+      line.y = VmLine.stLines[i].s32Y;
+      line.w = VmLine.stLines[i].u32Width;
+      line.h = VmLine.stLines[i].u32Height;
+      line.color = VmLine.u32Color;
+    }
+    if (dev.rkmedia_flow->Control(S_RGA_LINE_INFO, &line))
+      return -RK_ERR_VMIX_ILLEGAL_PARAM;
   }
-
-  g_vmix_dev[VmDev].VmMtx.unlock();
-
   return RK_ERR_SYS_OK;
 }
 
@@ -6089,16 +6111,12 @@ RK_S32 RK_MPI_VMIX_ShowChn(VMIX_DEV VmDev, VMIX_CHN VmChn) {
   if ((VmChn < 0) || (VmChn >= VMIX_MAX_CHN_NUM))
     return -RK_ERR_VMIX_INVALID_CHNID;
 
-  g_vmix_dev[VmDev].VmMtx.lock();
-  if (g_vmix_dev[VmDev].VmChns[VmChn].status < CHN_STATUS_OPEN) {
-    g_vmix_dev[VmDev].VmMtx.unlock();
+  auto &dev = g_vmix_dev[VmDev];
+  std::lock_guard<std::mutex> guard(dev.VmMtx);
+  if (dev.VmChns[VmChn].status < CHN_STATUS_OPEN)
     return -RK_ERR_VMIX_NOTOPEN;
-  }
-
-  g_vmix_dev[VmDev].rkmedia_flow->Control(easymedia::S_RGA_SHOW, &VmChn);
-
-  g_vmix_dev[VmDev].VmMtx.unlock();
-
+  if (dev.rkmedia_flow->Control(S_RGA_SHOW, &VmChn))
+    return -RK_ERR_VMIX_ILLEGAL_PARAM;
   return RK_ERR_SYS_OK;
 }
 
@@ -6109,16 +6127,12 @@ RK_S32 RK_MPI_VMIX_HideChn(VMIX_DEV VmDev, VMIX_CHN VmChn) {
   if ((VmChn < 0) || (VmChn >= VMIX_MAX_CHN_NUM))
     return -RK_ERR_VMIX_INVALID_CHNID;
 
-  g_vmix_dev[VmDev].VmMtx.lock();
-  if (g_vmix_dev[VmDev].VmChns[VmChn].status < CHN_STATUS_OPEN) {
-    g_vmix_dev[VmDev].VmMtx.unlock();
+  auto &dev = g_vmix_dev[VmDev];
+  std::lock_guard<std::mutex> guard(dev.VmMtx);
+  if (dev.VmChns[VmChn].status < CHN_STATUS_OPEN)
     return -RK_ERR_VMIX_NOTOPEN;
-  }
-
-  g_vmix_dev[VmDev].rkmedia_flow->Control(easymedia::S_RGA_HIDE, &VmChn);
-
-  g_vmix_dev[VmDev].VmMtx.unlock();
-
+  if (dev.rkmedia_flow->Control(S_RGA_HIDE, &VmChn))
+    return -RK_ERR_VMIX_ILLEGAL_PARAM;
   return RK_ERR_SYS_OK;
 }
 
@@ -6131,31 +6145,35 @@ RK_S32 RK_MPI_VMIX_RGN_SetBitMap(VMIX_DEV VmDev, VMIX_CHN VmChn,
   if ((VmChn < 0) || (VmChn >= VMIX_MAX_CHN_NUM))
     return -RK_ERR_VMIX_INVALID_CHNID;
 
-  g_vmix_dev[VmDev].VmMtx.lock();
-  if (g_vmix_dev[VmDev].VmChns[VmChn].status < CHN_STATUS_OPEN) {
-    g_vmix_dev[VmDev].VmMtx.unlock();
-    return -RK_ERR_VMIX_NOTOPEN;
-  }
-
-  ImageOsd osd;
-  memset(&osd, 0, sizeof(osd));
-  osd.id = pstRgnInfo->enRegionId;
-  osd.enable = pstRgnInfo->u8Enable;
-  osd.priv = VmChn;
-  osd.x = pstRgnInfo->u32PosX;
-  osd.y = pstRgnInfo->u32PosY;
-  osd.w = pstRgnInfo->u32Width;
-  osd.h = pstRgnInfo->u32Height;
-  osd.data = pstBitmap->pData;
-  osd.pix_fmt = get_osd_pix_format(pstBitmap->enPixelFormat);
-  int ret = g_vmix_dev[VmDev].rkmedia_flow->Control(S_RGA_OSD_INFO, &osd);
-  if (ret) {
-    g_vmix_dev[VmDev].VmMtx.unlock();
+  if (!pstRgnInfo)
     return -RK_ERR_VMIX_ILLEGAL_PARAM;
+  auto &dev = g_vmix_dev[VmDev];
+  std::lock_guard<std::mutex> guard(dev.VmMtx);
+  if (dev.VmChns[VmChn].status < CHN_STATUS_OPEN)
+    return -RK_ERR_VMIX_NOTOPEN;
+  auto &r = *pstRgnInfo;
+  if (static_cast<unsigned>(r.enRegionId) >= OSD_REGIONS_CNT)
+    return -RK_ERR_VMIX_ILLEGAL_PARAM;
+  ImageOsd osd = {};
+  osd.priv = VmChn;
+  osd.id = r.enRegionId;
+  osd.enable = r.u8Enable;
+  if (osd.enable) {
+    if (!pstBitmap || !pstBitmap->pData || !r.u32Width || !r.u32Height ||
+        r.u32Width != pstBitmap->u32Width || r.u32Height != pstBitmap->u32Height ||
+        uint64_t(r.u32PosX) + r.u32Width > dev.width ||
+        uint64_t(r.u32PosY) + r.u32Height > dev.height ||
+        pstBitmap->enPixelFormat != PIXEL_FORMAT_ARGB_8888)
+      return -RK_ERR_VMIX_ILLEGAL_PARAM;
+    osd.x = r.u32PosX;
+    osd.y = r.u32PosY;
+    osd.w = r.u32Width;
+    osd.h = r.u32Height;
+    osd.data = pstBitmap->pData;
+    osd.pix_fmt = PIX_FMT_ARGB8888;
   }
-
-  g_vmix_dev[VmDev].VmMtx.unlock();
-
+  if (dev.rkmedia_flow->Control(S_RGA_OSD_INFO, &osd))
+    return -RK_ERR_VMIX_ILLEGAL_PARAM;
   return RK_ERR_SYS_OK;
 }
 
@@ -6166,24 +6184,31 @@ RK_S32 _RK_MPI_VMIX_GetChnRegionLuma(VMIX_DEV VmDev, VMIX_CHN VmChn,
   if ((VmDev < 0) || (VmDev >= VMIX_MAX_DEV_NUM))
     return -RK_ERR_VMIX_INVALID_DEVID;
 
-  if ((VmChn < 0) || (VmChn >= VMIX_MAX_CHN_NUM))
+  if (offset && (VmChn < 0 || VmChn >= VMIX_MAX_CHN_NUM))
     return -RK_ERR_VMIX_INVALID_CHNID;
 
   if (!pstRegionInfo || !pu64LumaData || !pstRegionInfo->pstRegion ||
       !pstRegionInfo->u32RegionNum || pstRegionInfo->u32RegionNum > REGION_LUMA_MAX)
     return -RK_ERR_VMIX_ILLEGAL_PARAM;
 
-  // Sending the next frame needs the same channel mutex. Keep only a
-  // reference to the flow while waiting for the result.
-  std::shared_ptr<easymedia::Flow> flow;
-  {
-    std::lock_guard<std::mutex> lock(g_vmix_dev[VmDev].VmMtx);
-    if (g_vmix_dev[VmDev].VmChns[VmChn].status < CHN_STATUS_OPEN)
-      return -RK_ERR_VMIX_NOTOPEN;
-    flow = g_vmix_dev[VmDev].rkmedia_flow;
+  auto &dev = g_vmix_dev[VmDev];
+  std::unique_lock<std::mutex> guard(dev.VmMtx);
+  if (!offset) {
+    // Device luma is measured after the last enabled mixer input.
+    VmChn = int(dev.u16ChnCnt) - 1;
+    while (VmChn >= 0 && dev.VmChns[VmChn].status < CHN_STATUS_OPEN)
+      --VmChn;
   }
-  if (!flow)
+  if (VmChn < 0 || dev.VmChns[VmChn].status < CHN_STATUS_OPEN)
     return -RK_ERR_VMIX_NOTOPEN;
+  auto flow = dev.rkmedia_flow;
+  auto &area = dev.stDstRect[VmChn];
+  for (RK_U32 i = 0; i < pstRegionInfo->u32RegionNum; ++i) {
+    if (!MixerRectValid(pstRegionInfo->pstRegion[i],
+                        offset ? area.u32Width : dev.width,
+                        offset ? area.u32Height : dev.height))
+      return -RK_ERR_VMIX_ILLEGAL_PARAM;
+  }
 
   ImageRegionLuma region_luma;
   memset(&region_luma, 0, sizeof(ImageRegionLuma));
@@ -6197,7 +6222,8 @@ RK_S32 _RK_MPI_VMIX_GetChnRegionLuma(VMIX_DEV VmDev, VMIX_CHN VmChn,
     region_luma.region[i].w = pstRegionInfo->pstRegion[i].u32Width;
     region_luma.region[i].h = pstRegionInfo->pstRegion[i].u32Height;
   }
-  if (flow->Control(G_RGA_REGION_LUMA, &region_luma))
+  MixerLuma query{region_luma, guard};
+  if (flow->Control(kMixerReadLuma, &query))
     return -RK_ERR_VMIX_ILLEGAL_PARAM;
 
   memcpy(pu64LumaData, region_luma.luma_data,
@@ -6215,14 +6241,7 @@ RK_S32 RK_MPI_VMIX_GetChnRegionLuma(VMIX_DEV VmDev, VMIX_CHN VmChn,
 RK_S32 RK_MPI_VMIX_GetRegionLuma(VMIX_DEV VmDev,
                                  const VIDEO_REGION_INFO_S *pstRegionInfo,
                                  RK_U64 *pu64LumaData, RK_S32 s32MilliSec) {
-  if (VmDev < 0 || VmDev >= VMIX_MAX_DEV_NUM)
-    return -RK_ERR_VMIX_INVALID_DEVID;
-  int channel;
-  {
-    std::lock_guard<std::mutex> lock(g_vmix_dev[VmDev].VmMtx);
-    channel = g_vmix_dev[VmDev].u16RefCnt - 1;
-  }
-  return _RK_MPI_VMIX_GetChnRegionLuma(VmDev, channel,
+  return _RK_MPI_VMIX_GetChnRegionLuma(VmDev, 0,
                                        pstRegionInfo, pu64LumaData, s32MilliSec,
                                        0);
 }
@@ -6239,32 +6258,33 @@ RK_S32 RK_MPI_VMIX_RGN_SetCover(VMIX_DEV VmDev, VMIX_CHN VmChn,
   if (!pstRgnInfo)
     return -RK_ERR_VMIX_ILLEGAL_PARAM;
 
-  g_vmix_dev[VmDev].VmMtx.lock();
-  if (g_vmix_dev[VmDev].VmChns[VmChn].status < CHN_STATUS_OPEN) {
-    g_vmix_dev[VmDev].VmMtx.unlock();
+  auto &dev = g_vmix_dev[VmDev];
+  std::lock_guard<std::mutex> guard(dev.VmMtx);
+  if (dev.VmChns[VmChn].status < CHN_STATUS_OPEN)
     return -RK_ERR_VMIX_NOTOPEN;
-  }
-
-  ImageBorder line;
-  memset(&line, 0, sizeof(ImageBorder));
-  line.id = pstRgnInfo->enRegionId;
-  line.enable = pstRgnInfo->u8Enable;
-  line.priv = VmChn;
-  line.x = pstRgnInfo->u32PosX;
-  line.y = pstRgnInfo->u32PosY;
-  line.w = pstRgnInfo->u32Width;
-  line.h = pstRgnInfo->u32Height;
-  if (pstCoverInfo)
-    line.color = pstCoverInfo->u32Color;
-  line.offset = 1;
-  int ret = g_vmix_dev[VmDev].rkmedia_flow->Control(S_RGA_LINE_INFO, &line);
-  if (ret) {
-    g_vmix_dev[VmDev].VmMtx.unlock();
+  const auto &r = *pstRgnInfo;
+  if (static_cast<unsigned>(r.enRegionId) >= OSD_REGIONS_CNT)
     return -RK_ERR_VMIX_ILLEGAL_PARAM;
+  ImageBorder line = {};
+  line.id = VMIX_MAX_LINE_NUM + r.enRegionId;
+  line.enable = r.u8Enable;
+  line.priv = VmChn;
+  line.offset = 1;
+  if (line.enable) {
+    const auto &area = dev.stDstRect[VmChn];
+    if (!pstCoverInfo || pstCoverInfo->enPixelFormat != PIXEL_FORMAT_ARGB_8888 ||
+        !r.u32Width || !r.u32Height ||
+        uint64_t(r.u32PosX) + r.u32Width > area.u32Width ||
+        uint64_t(r.u32PosY) + r.u32Height > area.u32Height)
+      return -RK_ERR_VMIX_ILLEGAL_PARAM;
+    line.x = r.u32PosX;
+    line.y = r.u32PosY;
+    line.w = r.u32Width;
+    line.h = r.u32Height;
+    line.color = pstCoverInfo->u32Color;
   }
-
-  g_vmix_dev[VmDev].VmMtx.unlock();
-
+  if (dev.rkmedia_flow->Control(S_RGA_LINE_INFO, &line))
+    return -RK_ERR_VMIX_ILLEGAL_PARAM;
   return RK_ERR_SYS_OK;
 }
 
