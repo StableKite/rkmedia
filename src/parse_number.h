@@ -6,9 +6,26 @@
 #include <cerrno>
 #include <climits>
 #include <cstdlib>
+#include <map>
 #include <string>
 
 namespace easymedia {
+
+// Keep the public parser signatures but never insert absent optional keys.
+// Several encoders may be reading the same configuration concurrently.
+class ParameterView {
+public:
+  explicit ParameterView(const std::map<std::string, std::string> &values)
+      : values_(values) {}
+  const std::string &operator[](const std::string &key) const {
+    const auto it = values_.find(key);
+    static const std::string empty;
+    return it == values_.end() ? empty : it->second;
+  }
+
+private:
+  const std::map<std::string, std::string> &values_;
+};
 
 inline bool ParsedEntireValue(const std::string &text, const char *end) {
   return end != text.c_str() &&

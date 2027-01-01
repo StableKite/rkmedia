@@ -107,8 +107,9 @@ const char *PixFmtToString(PixelFormat fmt) {
 }
 
 namespace easymedia {
-bool ParseImageInfoFromMap(std::map<std::string, std::string> &params,
+bool ParseImageInfoFromMap(std::map<std::string, std::string> &values,
                            ImageInfo &info, bool input) {
+  const ParameterView params(values);
   ImageInfo parsed = {};
   const char *type = input ? KEY_INPUTDATATYPE : KEY_OUTPUTDATATYPE;
   parsed.pix_fmt = StringToPixFmt(params[type].c_str());

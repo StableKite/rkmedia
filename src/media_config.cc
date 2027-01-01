@@ -59,8 +59,9 @@ static bool OptionalInt(const std::string &text, int &value) {
   return true;
 }
 
-static bool ParseConfig(std::map<std::string, std::string> &params,
+static bool ParseConfig(std::map<std::string, std::string> &values,
                         MediaConfig &mc) {
+  const ParameterView params(values);
   std::string value = params[KEY_OUTPUTDATATYPE];
   if (value.empty()) {
     RKMEDIA_LOGE("%s: miss %s\n", __func__, KEY_OUTPUTDATATYPE);
@@ -81,7 +82,7 @@ static bool ParseConfig(std::map<std::string, std::string> &params,
   }
 
   if (image_in || video_in) {
-    if (!ParseImageInfoFromMap(params, info))
+    if (!ParseImageInfoFromMap(values, info))
       return false;
     ImageConfig &img_cfg = video_in ? mc.vid_cfg.image_cfg : mc.img_cfg;
     if (!OptionalInt(params[KEY_RECT_X], img_cfg.rect_info.x) ||
@@ -92,7 +93,7 @@ static bool ParseConfig(std::map<std::string, std::string> &params,
   } else {
     // audio
     AudioConfig &aud_cfg = mc.aud_cfg;
-    if (!ParseSampleInfoFromMap(params, aud_cfg.sample_info))
+    if (!ParseSampleInfoFromMap(values, aud_cfg.sample_info))
       return false;
     CHECK_EMPTY(value, params, KEY_COMPRESS_BITRATE)
     if (!ParseInt(value, aud_cfg.bit_rate) || aud_cfg.bit_rate < 0)

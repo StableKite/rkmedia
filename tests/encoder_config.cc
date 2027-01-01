@@ -2,6 +2,7 @@
 #include "encoder.h"
 #include "media_config.h"
 
+#include <atomic>
 #include <cerrno>
 #include <climits>
 #include <cstdarg>
@@ -9,6 +10,55 @@
 #include <thread>
 
 using namespace easymedia;
+
+#ifdef TEST_CONFIG_PARSER
+static void ConcurrentRates() {
+  std::map<std::string, std::string> shared = {
+      {"input_data_type", "image:nv12"}, {"output_data_type", "video:h264"},
+      {"width", "640"},                 {"height", "480"},
+      {"virtual_width", "672"},         {"virtual_height", "496"},
+      {"framerate", "30/1"},            {"framerate_in", "25/2"}};
+  const auto original = shared;
+  MediaConfig cfg = {};
+  CHECK(ParseMediaConfigFromMap(shared, cfg));
+  CHECK(shared == original);
+  std::vector<std::thread> workers;
+  std::atomic<int> ready{0};
+  for (int id = 0; id < 6; ++id) {
+    workers.emplace_back([&, id] {
+      auto local = original;
+      local["output_data_type"] = id % 2 ? "video:h265" : "video:h264";
+      local["framerate"] = std::to_string(30000 + id) + "/1001";
+      local["framerate_in"] = "60000/" + std::to_string(1001 + id);
+      const auto expected = local;
+      ++ready;
+      while (ready.load() < 6)
+        std::this_thread::yield();
+      for (int i = 0; i < 160; ++i) {
+        MediaConfig parsed = {};
+        CHECK(ParseMediaConfigFromMap(local, parsed));
+        const auto &v = parsed.vid_cfg;
+        CHECK(v.frame_rate == 30000 + id && v.frame_rate_den == 1001);
+        CHECK(v.frame_in_rate == 60000 && v.frame_in_rate_den == 1001 + id);
+        CHECK(ParseMediaConfigFromMap(shared, parsed));
+        CHECK(v.frame_rate == 30 && v.frame_rate_den == 1);
+        CHECK(v.frame_in_rate == 25 && v.frame_in_rate_den == 2);
+      }
+      CHECK(local == expected);
+    });
+  }
+  for (auto &worker : workers)
+    worker.join();
+  CHECK(shared == original);
+  for (auto field : {"input_data_type", "width", "framerate_in"}) {
+    auto missing = original;
+    missing.erase(field);
+    const auto before = missing;
+    CHECK(!ParseMediaConfigFromMap(missing, cfg));
+    CHECK(missing == before);
+  }
+}
+#endif
 
 static void Config() {
   ImageInfo info = {PIX_FMT_NV12, 3840, 2160, 3840, 2160};
@@ -163,6 +213,9 @@ static void Controls() {
 }
 
 int main() {
+#ifdef TEST_CONFIG_PARSER
+  ConcurrentRates();
+#endif
   Config();
   auto ranges = StringToRoiRegions("(0,0,8,8,0,-1,1,0,1)(1,2,3,4,0,1,1,0,0)");
   CHECK(ranges.size() == 2 && ranges[1].y == 2);

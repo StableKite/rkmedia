@@ -65,8 +65,9 @@ size_t GetSampleSize(const SampleInfo &sample_info) {
 
 namespace easymedia {
 
-bool ParseSampleInfoFromMap(std::map<std::string, std::string> &params,
+bool ParseSampleInfoFromMap(std::map<std::string, std::string> &values,
                             SampleInfo &si) {
+  const ParameterView params(values);
   std::string value;
   CHECK_EMPTY(value, params, KEY_INPUTDATATYPE)
   SampleInfo info = {};
