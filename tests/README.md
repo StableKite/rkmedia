@@ -75,6 +75,22 @@ images and retry with the same input. A synchronous flow now forwards all
 frames emitted in one call to downstream consumers. Flow intervals accept
 decimal rates and positive fractions such as 30000/1001.
 
+For an FFmpeg round trip, use `video_enc` with `name=ffmpeg_vid` and
+`video_dec` with `split_mode=0`. The encoder supports synchronous operation
+and a blocking queue by default. Delayed packets are emitted when an empty
+buffer or the final image marked EOF arrives. The direct `Process` interface
+can return an empty buffer while waiting for more frames. Continue calling
+it with null input to drain until EOF. `SendInput` and `FetchOutput` also
+support draining, including a retry after `-EAGAIN`. A successful reconfiguration
+starts a new stream. Drain the previous one first to retain its packets.
+
+`ffmpeg` checks padded input, repeated configuration, JPEG and MJPEG,
+including equal timestamps. `video_decode` compares all 12 decoded frames
+and presentation times in synchronous and queued H.264 pipelines. Set
+`RKMEDIA_TEST_H264_ENCODER=h264_rkmpp` to replace libx264 on a Rockchip
+FFmpeg build. Set `RKMEDIA_TEST_HEVC_ENCODER=libx265` or `hevc_rkmpp`
+to exercise the additional HEVC encode and decode path.
+
 The same test decodes independent HEVC and JPEG packets in alternating
 96×48 and 128×80 resolutions, including MJPEG. It compares luma, chroma,
 dimensions and timestamps through the C++ and C interfaces. It covers

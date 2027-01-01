@@ -15,7 +15,9 @@
 
 namespace easymedia {
 
-class LockMutex {
+// Inline Flow methods can be devirtualized by a client compiler. The lock
+// entry points must therefore be available from the shared library.
+class __attribute__((visibility("default"))) LockMutex {
 public:
   LockMutex();
   virtual ~LockMutex();
@@ -38,7 +40,7 @@ public:
   virtual void unlock() {}
 };
 
-class ConditionLockMutex : public LockMutex {
+class __attribute__((visibility("default"))) ConditionLockMutex : public LockMutex {
 public:
   virtual ~ConditionLockMutex() = default;
   virtual void lock() override;
@@ -55,7 +57,7 @@ private:
   std::condition_variable_any cond;
 };
 
-class ReadWriteLockMutex : public LockMutex {
+class __attribute__((visibility("default"))) ReadWriteLockMutex : public LockMutex {
 public:
   ReadWriteLockMutex();
   virtual ~ReadWriteLockMutex();
@@ -70,7 +72,7 @@ private:
   pthread_rwlock_t rwlock;
 };
 
-class SpinLockMutex : public LockMutex {
+class __attribute__((visibility("default"))) SpinLockMutex : public LockMutex {
 public:
   SpinLockMutex();
   virtual ~SpinLockMutex() = default;

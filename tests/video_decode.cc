@@ -5,6 +5,7 @@
 #include "flow.h"
 #include "key_string.h"
 #include "rkmedia_api.h"
+#include "video_encoder.h"
 #include "video_packets.h"
 
 #include <cerrno>
@@ -16,7 +17,7 @@ using Buffer = std::shared_ptr<MediaBuffer>;
 
 static std::vector<Buffer> Encode() {
   auto enc = REFLECTOR(Encoder)::Create<VideoEncoder>(
-      "ffmpeg_vid", "output_data_type=video:h264\nname=libx264\n");
+      "ffmpeg_vid", H264Parameters().c_str());
   if (!enc)
     return {};
   MediaConfig cfg = {};
@@ -230,6 +231,66 @@ static void FlowDecode(const Clip &clip, bool split) {
   CHECK(!REFLECTOR(Flow)::Create<Flow>("video_dec", outer.c_str()));
 }
 
+static void FlowRoundTrip(const Clip &clip, bool synchronous, bool final_data,
+                          const char *hevc = nullptr) {
+  const std::string type = hevc ? VIDEO_H265 : VIDEO_H264;
+  std::string outer = "name=ffmpeg_vid\ninput_cache_num=2\ninput_model=blocking\n";
+  PARAM_STRING_APPEND(outer, KEY_INPUTDATATYPE, hevc ? IMAGE_YUV420P : IMAGE_NV12);
+  PARAM_STRING_APPEND(outer, KEY_OUTPUTDATATYPE, type);
+  if (synchronous)
+    outer += "thread_model=sync\n";
+  std::string params = "width=128\nheight=64\nvirtual_width=144\n"
+                       "virtual_height=80\nframerate=25/1\nframerate_in=25/1\n"
+                       "bitrate=300000\ngop=12\nqp_max=51\nqp_step=4\n";
+  if (hevc) {
+    PARAM_STRING_APPEND(params, KEY_NAME, hevc);
+  } else {
+    params += H264Parameters() + "profile=100\nlevel=31\n";
+  }
+  const auto enc_params = JoinFlowParam(outer, 1, params);
+  const auto dec_params = JoinFlowParam("name=ffmpeg_vid\nthread_model=sync\n",
+                                        1, "input_data_type=" + type + "\nsplit_mode=0\n");
+  auto encoder = FlowReflector::Create<Flow>("video_enc", enc_params.c_str());
+  auto decoder = FlowReflector::Create<Flow>("video_dec", dec_params.c_str());
+  CHECK(encoder && decoder && encoder->AddDownFlow(decoder, 0, 0));
+  auto sink = std::make_shared<Sink>(clip);
+  sink->frames.timestamps = true;
+  CHECK(decoder->AddDownFlow(sink, 0, 0));
+  std::vector<Buffer> encoded;
+  encoder->SetOutputCallBack(&encoded, [](void *p, Buffer packet) {
+    static_cast<std::vector<Buffer> *>(p)->push_back(packet);
+  });
+  for (size_t i = 0; i < clip.expected.size(); ++i) {
+    auto frame = MediaBuffer::Alloc(144 * 80 * 3 / 2);
+    CHECK(frame && frame->GetPtr());
+    memset(frame->GetPtr(), 128, frame->GetSize());
+    memset(frame->GetPtr(), clip.expected[i].y, 144 * 80);
+    frame->SetValidSize(frame->GetSize());
+    frame->SetUSTimeStamp(40000LL * (i + 1));
+    frame->SetEOF(final_data && i + 1 == clip.expected.size());
+    encoder->SendInput(frame, 0);
+  }
+  if (!final_data) {
+    auto end = std::make_shared<MediaBuffer>();
+    end->SetEOF(true);
+    encoder->SendInput(end, 0);
+  }
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (!encoder->IsAllBuffEmpty() && std::chrono::steady_clock::now() < deadline)
+    std::this_thread::yield();
+  CHECK(encoder->IsAllBuffEmpty());
+  encoder->SetOutputCallBack(nullptr, nullptr);
+  encoder->RemoveDownFlow(decoder);
+  encoder.reset();
+  CHECK(sink->frames.count == clip.expected.size());
+  CHECK(encoded.size() == clip.expected.size() + 1);
+  CHECK(encoded.back()->IsEOF() && !encoded.back()->GetValidSize());
+  encoded.pop_back();
+  for (const auto &packet : encoded)
+    CHECK(packet->GetType() == Type::Video && packet->GetPtr() && packet->IsValid());
+  CHECK(encoded.front()->GetUserFlag() & MediaBuffer::kIntra);
+}
+
 static void CDecode(const Clip &clip, CODEC_TYPE_E codec, VIDEO_MODE_E mode) {
   const int ch = VDEC_MAX_CHN_NUM - 1;
   VDEC_CHN_ATTR_S attr = {};
@@ -372,4 +433,8 @@ int main() {
   for (int i = 0; i < 12; ++i)
     h264.expected.push_back({128, 64, 32 + 12 * i, 128, 128});
   CheckClip(h264, RK_CODEC_TYPE_H264);
+  FlowRoundTrip(h264, true, true);
+  FlowRoundTrip(h264, false, false);
+  if (const char *hevc = std::getenv("RKMEDIA_TEST_HEVC_ENCODER"))
+    FlowRoundTrip(h264, false, true, hevc);
 }

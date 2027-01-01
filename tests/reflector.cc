@@ -89,10 +89,15 @@ static void TestParameterCopy() {
   CHECK(!memcmp(copy.GetPtr(), original.GetPtr(), 24));
   number = copy;
   CHECK(number.GetSize() == 24 && number.GetPtr() != copy.GetPtr());
+  const void *payload = copy.GetPtr();
   ParameterBuffer moved(std::move(copy));
-  CHECK(!copy.GetPtr() && moved.GetPtr());
+  CHECK(moved.GetPtr() == payload);
+  copy = value;
+  CHECK(!copy.GetPtr() && copy.GetValue() == 57);
   original = std::move(moved);
-  CHECK(!moved.GetPtr() && !memcmp(original.GetPtr(), number.GetPtr(), 24));
+  CHECK(original.GetPtr() == payload && !memcmp(payload, number.GetPtr(), 24));
+  moved = value;
+  CHECK(!moved.GetPtr() && moved.GetValue() == 57);
   auto ptr = malloc(sizeof(int));
   CHECK(ptr);
   memset(ptr, 0, sizeof(int));

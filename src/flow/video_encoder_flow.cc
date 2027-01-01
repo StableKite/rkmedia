@@ -44,6 +44,8 @@ private:
   std::shared_ptr<VideoEncoder> enc;
   std::mutex config_mutex;
   bool extra_output = false;
+  bool packet_encoder = false;
+  bool EncodePackets(const std::shared_ptr<MediaBuffer> &input);
 #ifdef RK_MOVE_DETECTION
   std::mutex detector_mutex;
   std::shared_ptr<MoveDetectionFlow> detector;
@@ -63,12 +65,42 @@ static int MotionTimeout(const MediaConfig &config) {
 }
 #endif
 
+bool VideoEncoderFlow::EncodePackets(const std::shared_ptr<MediaBuffer> &input) {
+  while (IsEnable()) {
+    const int status = enc->SendInput(input);
+    if (status && status != -EAGAIN)
+      return false;
+    bool produced = false;
+    while (IsEnable()) {
+      auto packet = enc->FetchOutput();
+      if (!packet) {
+        if (errno && errno != EAGAIN)
+          return false;
+        break;
+      }
+      if (!SetOutput(packet, 0))
+        return false;
+      if (packet->IsEOF())
+        return true;
+      produced = true;
+    }
+    if (!status)
+      return true;
+    // Retry an unaccepted input only after making space in the codec.
+    if (!produced)
+      return false;
+  }
+  return false;
+}
+
 bool encode(Flow *f, MediaBufferVector &input_vector) {
   if (input_vector.empty() || !input_vector.front())
     return false;
   auto vf = static_cast<VideoEncoderFlow *>(f);
   auto &enc = vf->enc;
   auto src = input_vector.front();
+  if (vf->packet_encoder)
+    return vf->EncodePackets(src);
   auto dst = std::make_shared<MediaBuffer>();
   std::shared_ptr<MediaBuffer> extra_dst;
   if (vf->extra_output)
@@ -132,6 +164,7 @@ VideoEncoderFlow::VideoEncoderFlow(const char *param) {
     return;
   }
   const auto &codec_name = params[KEY_NAME];
+  packet_encoder = codec_name == "ffmpeg_vid";
   int extra_merge = 0;
   const auto &merge = params[KEY_NEED_EXTRA_MERGE];
   if (!merge.empty() && !ParseInt(merge, extra_merge)) {
@@ -162,6 +195,15 @@ VideoEncoderFlow::VideoEncoderFlow(const char *param) {
   }
   if (enc_params[KEY_INPUTDATATYPE].empty())
     enc_params[KEY_INPUTDATATYPE] = params[KEY_INPUTDATATYPE];
+  if (packet_encoder &&
+      (params[KEY_NEED_EXTRA_OUTPUT] == "y" ||
+       !enc_params[KEY_ROI_REGIONS].empty() ||
+       enc_params[KEY_INPUTDATATYPE] != params[KEY_INPUTDATATYPE] ||
+       (!enc_params[KEY_OUTPUTDATATYPE].empty() &&
+        enc_params[KEY_OUTPUTDATATYPE] != params[KEY_OUTPUTDATATYPE]))) {
+    SetError(-EINVAL);
+    return;
+  }
   if (enc_params[KEY_OUTPUTDATATYPE].empty()) {
     enc_params[KEY_OUTPUTDATATYPE] = params[KEY_OUTPUTDATATYPE];
     if (!enc_param_str.empty() && enc_param_str.back() != '\n')
@@ -219,14 +261,26 @@ VideoEncoderFlow::VideoEncoderFlow(const char *param) {
   sm.process = encode;
   sm.thread_model = Model::ASYNCCOMMON;
   sm.mode_when_full = InputMode::DROPFRONT;
-  sm.input_maxcachenum.push_back(3);
+  int limit = 3;
+  if (packet_encoder) {
+    ParseParamToSlotMap(params, sm, limit);
+    if (sm.thread_model == Model::NONE)
+      sm.thread_model = Model::ASYNCCOMMON;
+    if (sm.thread_model == Model::ASYNCATOMIC) {
+      // A timer can repeat a frame and keep only the last drained packet.
+      SetError(-EINVAL);
+      return;
+    }
+    if (sm.mode_when_full == InputMode::NONE)
+      sm.mode_when_full = InputMode::BLOCKING;
+  }
+  sm.input_maxcachenum.push_back(limit);
+  SetFlowTag("VideoEncoderFlow");
   if (!InstallSlotMap(sm, "VideoEncoderFlow", 40)) {
     RKMEDIA_LOGI("Fail to InstallSlotMap, %s\n", ccodec_name);
     SetError(-EINVAL);
     return;
   }
-  SetFlowTag("VideoEncoderFlow");
-
   const auto &type = enc_params[KEY_OUTPUTDATATYPE];
   auto data = enc->GetExtraData();
   if (!data || !data->GetPtr() || !data->GetValidSize() ||
@@ -253,7 +307,7 @@ VideoEncoderFlow::VideoEncoderFlow(const char *param) {
 }
 
 int VideoEncoderFlow::Control(unsigned long int request, ...) {
-  if (request == S_SUB_REQUEST)
+  if (packet_encoder || request == S_SUB_REQUEST)
     return -ENOTSUP;
   va_list ap;
   va_start(ap, request);

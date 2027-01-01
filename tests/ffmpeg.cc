@@ -3,6 +3,7 @@
 #include "decoder.h"
 #include "encoder.h"
 #include "filter.h"
+#include "video_encoder.h"
 
 using namespace easymedia;
 
@@ -190,13 +191,82 @@ static void TestAAC() {
   CHECK(!decoder->SendInput(nullptr));
 }
 
-static void TestVideo() {
-  auto enc = REFLECTOR(Encoder)::Create<VideoEncoder>(
-      "ffmpeg_vid", "output_data_type=video:h264\nname=libx264\n");
-  if (!enc) {
-    fprintf(stderr, "libx264 unavailable, skipping software H.264\n");
-    return;
+static void TestJpeg(bool still) {
+  const std::string type = still ? IMAGE_JPEG : VIDEO_MJPEG;
+  const auto params = "output_data_type=" + type + "\nname=mjpeg\n";
+  auto enc = EncoderReflector::Create<VideoEncoder>("ffmpeg_vid", params.c_str());
+  const auto args = "input_data_type=" + type + "\nsplit_mode=0\n";
+  auto dec = DecoderReflector::Create<VideoDecoder>("ffmpeg_vid", args.c_str());
+  CHECK(enc && dec);
+  MediaConfig cfg = {};
+  cfg.type = still ? Type::Image : Type::Video;
+  auto &image = still ? cfg.img_cfg : cfg.vid_cfg.image_cfg;
+  image.image_info = {PIX_FMT_YUV420P, 128, 64, 144, 80};
+  image.codec_type = CODEC_TYPE_JPEG;
+  image.qfactor = 90;
+  if (!still) {
+    cfg.vid_cfg.frame_rate = 30000;
+    cfg.vid_cfg.frame_rate_den = 1001;
+    cfg.vid_cfg.bit_rate = 800000;
   }
+  CHECK(enc->InitConfig(cfg));
+  int packets = 0, frames = 0, retries = 0, eos = 0;
+  const int count = still ? 1 : 12;
+  auto stamp = [](int i) { return 9000000000LL + (i / 2) * 33367; };
+  auto read = [&] {
+    while (auto packet = enc->FetchOutput()) {
+      CHECK(packet->GetType() == cfg.type);
+      if (packet->IsEOF()) {
+        ++eos;
+        break;
+      }
+      CHECK(packet->GetUSTimeStamp() == stamp(packets));
+      CHECK((packet->GetUserFlag() & MediaBuffer::kIntra) && packet->IsValid());
+      ++packets;
+      CHECK(!dec->SendInput(packet));
+      while (auto frame = dec->FetchOutput()) {
+        CHECK(frame->GetUSTimeStamp() == stamp(frames));
+        CHECK(frame->GetValidSize() == 128 * 64 * 3 / 2);
+        auto *ptr = static_cast<uint8_t *>(frame->GetPtr());
+        CHECK(abs(ptr[0] - 36 - 10 * frames) < 5);
+        CHECK(abs(ptr[128 * 64] - 87) < 5);
+        CHECK(abs(ptr[128 * 64 * 5 / 4] - 173) < 5);
+        ++frames;
+      }
+    }
+  };
+  for (int i = 0; i < count; ++i) {
+    auto frame = MediaBuffer::Alloc(144 * 80 * 3 / 2);
+    CHECK(frame && frame->GetPtr());
+    auto *data = static_cast<uint8_t *>(frame->GetPtr());
+    memset(data, 36 + i * 10, 144 * 80);
+    memset(data + 144 * 80, 87, 72 * 40);
+    memset(data + 144 * 80 + 72 * 40, 173, 72 * 40);
+    frame->SetValidSize(frame->GetSize());
+    frame->SetUSTimeStamp(stamp(i));
+    frame->SetEOF(i == count - 1);
+    int status = enc->SendInput(frame);
+    if (status == -EAGAIN) {
+      ++retries;
+      read();
+      status = enc->SendInput(frame);
+    }
+    CHECK(!status);
+  }
+  read();
+  CHECK(packets == count && frames == count && eos == 1);
+  CHECK(still || retries > 0);
+  CHECK(!enc->FetchOutput() && errno == 0);
+}
+
+static void TestVideo() {
+  CHECK(!REFLECTOR(Encoder)::Create<VideoEncoder>(
+      "ffmpeg_vid", "output_data_type=video:h265\nname=libx264\n"));
+  CHECK(!REFLECTOR(Encoder)::Create<VideoEncoder>(
+      "ffmpeg_vid", "output_data_type=audio:aac\nname=aac\n"));
+  auto enc = REFLECTOR(Encoder)::Create<VideoEncoder>(
+      "ffmpeg_vid", H264Parameters().c_str());
+  CHECK(enc);
   auto dec = REFLECTOR(Decoder)::Create<VideoDecoder>(
       "ffmpeg_vid", "input_data_type=video:h264\nsplit_mode=0\n");
   CHECK(dec);
@@ -213,8 +283,29 @@ static void TestVideo() {
   v.qp_step = 4;
   v.profile = 100;
   v.level = 31;
+  CHECK(enc->Init());
+  CHECK(enc->SendInput(nullptr) == -EINVAL);
+  CHECK(!enc->FetchOutput() && errno == EINVAL);
+  for (int width : {-1, 0, 145}) {
+    auto invalid = cfg;
+    invalid.vid_cfg.image_cfg.image_info.width = width;
+    CHECK(!enc->InitConfig(invalid));
+  }
   CHECK(enc->InitConfig(cfg));
+  CHECK(enc->Init());
+  auto invalid = cfg;
+  invalid.vid_cfg.frame_rate = 0;
+  CHECK(!enc->InitConfig(invalid));
+  CHECK(enc->GetConfig().vid_cfg.frame_rate == 25);
   auto in = MediaBuffer::Alloc(CalPixFmtSize(v.image_cfg.image_info));
+  auto wrong = std::make_shared<ImageBuffer>(*in, v.image_cfg.image_info);
+  wrong->GetImageInfo().height = 48;
+  CHECK(enc->SendInput(wrong) == -EINVAL);
+  wrong->GetImageInfo().height = 64;
+  wrong->GetImageInfo().pix_fmt = PIX_FMT_NV21;
+  CHECK(enc->SendInput(wrong) == -EINVAL);
+  in->SetValidSize(in->GetSize() + 1);
+  CHECK(enc->SendInput(in) == -EINVAL);
   in->SetValidSize(16);
   CHECK(enc->SendInput(in) < 0);
   in->SetValidSize(in->GetSize());
@@ -242,10 +333,28 @@ static void TestVideo() {
   CHECK(!dec->SendInput(nullptr));
   drain();
   CHECK(frames == 8);
+  CHECK(!enc->FetchOutput() && errno == 0);
+  CHECK(enc->SendInput(in) < 0);
+  CHECK(enc->InitConfig(cfg));
+  int packets = 0, ends = 0;
+  for (int i = 0; i < 20 && !ends; ++i) {
+    auto out = std::make_shared<MediaBuffer>();
+    in->SetUSTimeStamp(40000LL * i);
+    CHECK(!enc->Process(i < 8 ? in : nullptr, out));
+    CHECK(out);
+    if (out->IsEOF())
+      ++ends;
+    else if (out->GetValidSize())
+      ++packets;
+  }
+  CHECK(packets == 8 && ends == 1);
+  CHECK(!enc->FetchOutput() && errno == 0);
 }
 
 int main() {
   TestAudioBuffers();
+  TestJpeg(true);
+  TestJpeg(false);
   TestVideo();
   TestAAC();
   const char *params =

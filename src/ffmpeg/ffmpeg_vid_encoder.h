@@ -33,12 +33,21 @@ protected:
   int EncodeControl(int cmd, void *param);
 
 private:
+  std::mutex codec_mutex;
   enum AVCodecID CodecId_;
   const AVCodec *Codec_;
   AVCodecContext *Context_;
   AVFrame *frame;
   std::string OutputType_;
   std::string CodecName_;
+  std::string mode, quality;
+  // Encode in frame ticks, then restore exact caller timestamps after
+  // reordering. Only outstanding frames need entries.
+  std::map<int64_t, int64_t> timestamps;
+  int64_t next_pts = 0;
+  bool flush_requested = false;
+  bool draining = false;
+  bool finished = false;
 };
 
 } // namespace easymedia
