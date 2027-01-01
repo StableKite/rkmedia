@@ -239,9 +239,15 @@ static void FlowRoundTrip(const Clip &clip, bool synchronous, bool final_data,
   PARAM_STRING_APPEND(outer, KEY_OUTPUTDATATYPE, type);
   if (synchronous)
     outer += "thread_model=sync\n";
-  std::string params = "width=128\nheight=64\nvirtual_width=144\n"
-                       "virtual_height=80\nframerate=25/1\nframerate_in=25/1\n"
+  const int width = clip.expected.front().width;
+  const int height = clip.expected.front().height;
+  const size_t plane = (width + 16) * (height + 16);
+  std::string params = "framerate=25/1\nframerate_in=25/1\n"
                        "bitrate=300000\ngop=12\nqp_max=51\nqp_step=4\n";
+  PARAM_STRING_APPEND_TO(params, KEY_BUFFER_WIDTH, width);
+  PARAM_STRING_APPEND_TO(params, KEY_BUFFER_HEIGHT, height);
+  PARAM_STRING_APPEND_TO(params, KEY_BUFFER_VIR_WIDTH, width + 16);
+  PARAM_STRING_APPEND_TO(params, KEY_BUFFER_VIR_HEIGHT, height + 16);
   if (hevc) {
     PARAM_STRING_APPEND(params, KEY_NAME, hevc);
   } else {
@@ -261,10 +267,10 @@ static void FlowRoundTrip(const Clip &clip, bool synchronous, bool final_data,
     static_cast<std::vector<Buffer> *>(p)->push_back(packet);
   });
   for (size_t i = 0; i < clip.expected.size(); ++i) {
-    auto frame = MediaBuffer::Alloc(144 * 80 * 3 / 2);
+    auto frame = MediaBuffer::Alloc(plane * 3 / 2);
     CHECK(frame && frame->GetPtr());
     memset(frame->GetPtr(), 128, frame->GetSize());
-    memset(frame->GetPtr(), clip.expected[i].y, 144 * 80);
+    memset(frame->GetPtr(), clip.expected[i].y, plane);
     frame->SetValidSize(frame->GetSize());
     frame->SetUSTimeStamp(40000LL * (i + 1));
     frame->SetEOF(final_data && i + 1 == clip.expected.size());
@@ -435,6 +441,15 @@ int main() {
   CheckClip(h264, RK_CODEC_TYPE_H264);
   FlowRoundTrip(h264, true, true);
   FlowRoundTrip(h264, false, false);
-  if (const char *hevc = std::getenv("RKMEDIA_TEST_HEVC_ENCODER"))
-    FlowRoundTrip(h264, false, true, hevc);
+  if (const char *hevc = std::getenv("RKMEDIA_TEST_HEVC_ENCODER")) {
+    Clip clip{VIDEO_H265, {}, h264.expected};
+    // RK3588's HEVC encoder reports a HAL error on the 128x64 AVC fixture.
+    if (!strcmp(hevc, "hevc_rkmpp")) {
+      for (auto &frame : clip.expected) {
+        frame.width = 320;
+        frame.height = 240;
+      }
+    }
+    FlowRoundTrip(clip, false, true, hevc);
+  }
 }

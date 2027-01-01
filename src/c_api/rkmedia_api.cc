@@ -43,7 +43,8 @@ typedef enum rkCHN_OUT_CB_STATUS {
 } CHN_OUT_CB_STATUS;
 
 typedef enum rkCHN_STATUS {
-  CHN_STATUS_CLOSED,
+  CHN_STATUS_STOPPING = -1,
+  CHN_STATUS_CLOSED = 0,
   CHN_STATUS_READY, // params is confirmed.
   CHN_STATUS_OPEN,
   CHN_STATUS_BIND,
@@ -55,6 +56,7 @@ typedef struct _RkmediaVencAttr {
   VENC_CHN_PARAM_S param;
   VENC_RC_PARAM_S stRcPara;
   VENC_ROI_ATTR_S astRoiAttr[8];
+  VENC_SUPERFRAME_CFG_S super_frame;
   RK_BOOL bFullFunc; // Used to distinguish jpeg or jpeg light
 } RkmediaVencAttr;
 
@@ -888,6 +890,20 @@ static MB_TYPE_E GetBufferType(RkmediaChannel *target_chn) {
   return type;
 }
 
+// A VENC worker cannot join itself. Keep this marker across any synchronous
+// downstream callbacks that the application invokes on the same thread.
+static thread_local RkmediaChannel *active_venc_callback = nullptr;
+
+struct VencCallbackScope {
+  explicit VencCallbackScope(RkmediaChannel *channel)
+      : previous(active_venc_callback) {
+    if (channel->mode_id == RK_ID_VENC)
+      active_venc_callback = channel;
+  }
+  ~VencCallbackScope() { active_venc_callback = previous; }
+  RkmediaChannel *previous;
+};
+
 static void
 FlowOutputCallback(void *handle,
                    std::shared_ptr<easymedia::MediaBuffer> rkmedia_mb) {
@@ -974,18 +990,22 @@ FlowOutputCallback(void *handle,
 
   // RK_MPI_SYS_GetMediaBuffer and output callback function,
   // can only choose one.
-  if (auto callback = target_chn->out_cb.load())
+  if (auto callback = target_chn->out_cb.load()) {
+    VencCallbackScope scope(target_chn);
     callback(mb);
-  else
+  } else {
     RkmediaChnPushBuffer(target_chn, mb);
+  }
 }
 
 RK_S32 RK_MPI_SYS_RegisterOutCb(const MPP_CHN_S *pstChn, OutCbFunc cb) {
   if (!ValidChannel(pstChn))
     return -RK_ERR_SYS_ILLEGAL_PARAM;
 
-  std::shared_ptr<easymedia::Flow> flow;
-  RkmediaChannel *target_chn = NULL;
+  RkmediaChannel *target_chn = nullptr;
+  std::unique_lock<std::mutex> guard(g_venc_mtx, std::defer_lock);
+  if (pstChn->enModId == RK_ID_VENC)
+    guard.lock();
 
   switch (pstChn->enModId) {
   case RK_ID_VI:
@@ -1019,21 +1039,14 @@ RK_S32 RK_MPI_SYS_RegisterOutCb(const MPP_CHN_S *pstChn, OutCbFunc cb) {
   if (target_chn->status < CHN_STATUS_OPEN)
     return -RK_ERR_SYS_NOTREADY;
 
-  if (!target_chn->rkmedia_flow_list.empty())
-    flow = target_chn->rkmedia_flow_list.back();
-  else if (target_chn->rkmedia_flow)
-    flow = target_chn->rkmedia_flow;
-
-  if (!flow) {
-    RKMEDIA_LOGE("<ModeID:%d ChnID:%d> fatal error!"
-                 "Status does not match the resource\n",
-                 pstChn->enModId, pstChn->s32ChnId);
-    return -RK_ERR_SYS_NOT_PERM;
-  }
-
   target_chn->out_cb = cb;
-  // flow->SetOutputCallBack(target_chn, FlowOutputCallback);
-
+  if (cb && pstChn->enModId == RK_ID_VENC) {
+    auto &flow = target_chn->rkmedia_flow_list.empty()
+                     ? target_chn->rkmedia_flow
+                     : target_chn->rkmedia_flow_list.back();
+    flow->SetOutputCallBack(target_chn, FlowOutputCallback);
+    target_chn->rkmedia_out_cb_status = CHN_OUT_CB_USER;
+  }
   return RK_ERR_SYS_OK;
 }
 
@@ -2505,13 +2518,6 @@ static RK_S32 RkmediaCreateJpegLight(RkmediaChannel *VenChn) {
       (stVencChnAttr->stVencAttr.enType != RK_CODEC_TYPE_MJPEG))
     return -RK_ERR_VENC_ILLEGAL_PARAM;
 
-#if 0
-  if ((stVencChnAttr->stVencAttr.enRotation != VENC_ROTATION_0)) {
-    RKMEDIA_LOGE("Venc[%d]: JpegLT: rotation not support!\n", VenChn->chn_id);
-    return -RK_ERR_VENC_NOT_SUPPORT;
-  }
-#endif
-
   std::shared_ptr<easymedia::Flow> video_jpeg_flow;
   RK_U32 u32InFpsNum = 1;
   RK_U32 u32InFpsDen = 1;
@@ -2626,7 +2632,6 @@ static RK_S32 RkmediaCreateJpegLight(RkmediaChannel *VenChn) {
       flow_name.c_str(), flow_param.c_str());
   if (!video_jpeg_flow) {
     RKMEDIA_LOGE("[%s]: Create flow %s failed\n", __func__, flow_name.c_str());
-    g_venc_mtx.unlock();
     return -RK_ERR_VENC_ILLEGAL_PARAM;
   }
 
@@ -2648,6 +2653,322 @@ static RK_S32 RkmediaCreateJpegLight(RkmediaChannel *VenChn) {
   return RK_ERR_SYS_OK;
 }
 
+// Read and write the active union member explicitly. In particular, MJPEG
+// has no GOP field and variable-rate video stores a ceiling, not a target.
+struct VencRates {
+  RK_U32 in_num, in_den, out_num, out_den, gop, bitrate;
+
+  template <typename T>
+  static VencRates From(const T &r, RK_U32 gop, RK_U32 bitrate) {
+    return {r.u32SrcFrameRateNum,
+            r.u32SrcFrameRateDen,
+            r.fr32DstFrameRateNum,
+            r.fr32DstFrameRateDen,
+            gop,
+            bitrate};
+  }
+
+  static VencRates Read(const VENC_RC_ATTR_S &rc) {
+    switch (rc.enRcMode) {
+    case VENC_RC_MODE_H264CBR:
+      return From(rc.stH264Cbr, rc.stH264Cbr.u32Gop, rc.stH264Cbr.u32BitRate);
+    case VENC_RC_MODE_H264VBR:
+      return From(rc.stH264Vbr, rc.stH264Vbr.u32Gop,
+                  rc.stH264Vbr.u32MaxBitRate);
+    case VENC_RC_MODE_H264AVBR:
+      return From(rc.stH264Avbr, rc.stH264Avbr.u32Gop,
+                  rc.stH264Avbr.u32MaxBitRate);
+    case VENC_RC_MODE_H265CBR:
+      return From(rc.stH265Cbr, rc.stH265Cbr.u32Gop, rc.stH265Cbr.u32BitRate);
+    case VENC_RC_MODE_H265VBR:
+      return From(rc.stH265Vbr, rc.stH265Vbr.u32Gop,
+                  rc.stH265Vbr.u32MaxBitRate);
+    case VENC_RC_MODE_H265AVBR:
+      return From(rc.stH265Avbr, rc.stH265Avbr.u32Gop,
+                  rc.stH265Avbr.u32MaxBitRate);
+    case VENC_RC_MODE_MJPEGCBR:
+      return From(rc.stMjpegCbr, 0, rc.stMjpegCbr.u32BitRate);
+    case VENC_RC_MODE_MJPEGVBR:
+      return From(rc.stMjpegVbr, 0, rc.stMjpegVbr.u32BitRate);
+    default:
+      return {};
+    }
+  }
+
+  void Store(VENC_RC_ATTR_S &rc) const {
+    switch (rc.enRcMode) {
+    case VENC_RC_MODE_H264CBR:
+      rc.stH264Cbr = {gop, in_num, in_den, out_num, out_den, bitrate};
+      break;
+    case VENC_RC_MODE_H264VBR:
+      rc.stH264Vbr = {gop, in_num, in_den, out_num, out_den, bitrate};
+      break;
+    case VENC_RC_MODE_H264AVBR:
+      rc.stH264Avbr = {gop, in_num, in_den, out_num, out_den, bitrate};
+      break;
+    case VENC_RC_MODE_H265CBR:
+      rc.stH265Cbr = {gop, in_num, in_den, out_num, out_den, bitrate};
+      break;
+    case VENC_RC_MODE_H265VBR:
+      rc.stH265Vbr = {gop, in_num, in_den, out_num, out_den, bitrate};
+      break;
+    case VENC_RC_MODE_H265AVBR:
+      rc.stH265Avbr = {gop, in_num, in_den, out_num, out_den, bitrate};
+      break;
+    case VENC_RC_MODE_MJPEGCBR:
+      rc.stMjpegCbr = {in_num, in_den, out_num, out_den, bitrate};
+      break;
+    case VENC_RC_MODE_MJPEGVBR:
+      rc.stMjpegVbr = {in_num, in_den, out_num, out_den, bitrate};
+      break;
+    default:
+      break;
+    }
+  }
+
+  bool SameFps(const VencRates &other) const {
+    return in_num == other.in_num && in_den == other.in_den &&
+           out_num == other.out_num && out_den == other.out_den;
+  }
+};
+
+static const char *VencRateMode(VENC_RC_MODE_E mode) {
+  switch (mode) {
+  case VENC_RC_MODE_H264CBR:
+  case VENC_RC_MODE_H265CBR:
+  case VENC_RC_MODE_MJPEGCBR:
+    return KEY_CBR;
+  case VENC_RC_MODE_H264VBR:
+  case VENC_RC_MODE_H265VBR:
+  case VENC_RC_MODE_MJPEGVBR:
+    return KEY_VBR;
+  case VENC_RC_MODE_H264AVBR:
+  case VENC_RC_MODE_H265AVBR:
+    return KEY_AVBR;
+  default:
+    return nullptr;
+  }
+}
+
+static bool VencUsesMaxRate(VENC_RC_MODE_E mode) {
+  return mode == VENC_RC_MODE_H264VBR || mode == VENC_RC_MODE_H264AVBR ||
+         mode == VENC_RC_MODE_H265VBR || mode == VENC_RC_MODE_H265AVBR;
+}
+
+static bool ValidVencSize(RK_U32 width, RK_U32 height, RK_U32 stride,
+                          RK_U32 rows) {
+  return width && height && width <= stride && height <= rows &&
+         stride <= INT_MAX && rows <= INT_MAX;
+}
+
+static bool ValidVencRotation(VENC_ROTATION_E rotation) {
+  return rotation == VENC_ROTATION_0 || rotation == VENC_ROTATION_90 ||
+         rotation == VENC_ROTATION_180 || rotation == VENC_ROTATION_270;
+}
+
+static bool ValidVencMode(CODEC_TYPE_E codec, VENC_RC_MODE_E mode) {
+  switch (codec) {
+  case RK_CODEC_TYPE_H264:
+    return mode >= VENC_RC_MODE_H264CBR && mode <= VENC_RC_MODE_H264AVBR;
+  case RK_CODEC_TYPE_H265:
+    return mode >= VENC_RC_MODE_H265CBR && mode <= VENC_RC_MODE_H265AVBR;
+  case RK_CODEC_TYPE_MJPEG:
+    return mode == VENC_RC_MODE_MJPEGCBR || mode == VENC_RC_MODE_MJPEGVBR;
+  default:
+    return false;
+  }
+}
+
+static RK_S32 SetRcModeLocked(RkmediaChannel &channel, VENC_RC_MODE_E RcMode) {
+  if (!ValidVencMode(channel.venc_attr.attr.stVencAttr.enType, RcMode))
+    return -RK_ERR_VENC_NOT_SUPPORT;
+  auto &rc = channel.venc_attr.attr.stRcAttr;
+  const auto rates = VencRates::Read(rc);
+  if (video_encoder_set_rc_mode(channel.rkmedia_flow, VencRateMode(RcMode)))
+    return -RK_ERR_VENC_ILLEGAL_PARAM;
+  rc.enRcMode = RcMode;
+  rates.Store(rc);
+  return RK_ERR_SYS_OK;
+}
+
+static RK_S32 SetBitrateLocked(RkmediaChannel &channel, RK_U32 u32BitRate,
+                               RK_U32 u32MinBitRate, RK_U32 u32MaxBitRate) {
+  if (channel.venc_attr.attr.stVencAttr.enType == RK_CODEC_TYPE_JPEG)
+    return -RK_ERR_VENC_NOT_SUPPORT;
+  auto &flow = channel.rkmedia_flow_list.empty()
+                   ? channel.rkmedia_flow
+                   : channel.rkmedia_flow_list.back();
+  int ret =
+      video_encoder_set_bps(flow, u32BitRate, u32MinBitRate, u32MaxBitRate);
+  if (!ret) {
+    auto &rc = channel.venc_attr.attr.stRcAttr;
+    auto rates = VencRates::Read(rc);
+    rates.bitrate = VencUsesMaxRate(rc.enRcMode) ? u32MaxBitRate : u32BitRate;
+    rates.Store(rc);
+  }
+  return ret;
+}
+
+static RK_S32 SetFpsLocked(RkmediaChannel &channel, RK_U8 u8OutNum,
+                           RK_U8 u8OutDen, RK_U8 u8InNum, RK_U8 u8InDen) {
+  if (channel.venc_attr.attr.stVencAttr.enType == RK_CODEC_TYPE_JPEG)
+    return -RK_ERR_VENC_NOT_SUPPORT;
+  auto &flow = channel.rkmedia_flow_list.empty()
+                   ? channel.rkmedia_flow
+                   : channel.rkmedia_flow_list.back();
+  int ret = video_encoder_set_fps(flow, u8OutNum, u8OutDen, u8InNum, u8InDen);
+  if (!ret) {
+    auto &rc = channel.venc_attr.attr.stRcAttr;
+    auto rates = VencRates::Read(rc);
+    if (u8InNum) {
+      rates.in_num = u8InNum;
+      rates.in_den = u8InDen;
+    }
+    rates.out_num = u8OutNum;
+    rates.out_den = u8OutDen;
+    rates.Store(rc);
+  }
+  return ret;
+}
+
+static RK_S32 SetGopLocked(RkmediaChannel &channel, RK_U32 u32Gop) {
+  if (!u32Gop || u32Gop > 65536)
+    return -RK_ERR_VENC_ILLEGAL_PARAM;
+  auto &attr = channel.venc_attr.attr;
+  if (attr.stVencAttr.enType != RK_CODEC_TYPE_H264 &&
+      attr.stVencAttr.enType != RK_CODEC_TYPE_H265)
+    return -RK_ERR_VENC_NOT_SUPPORT;
+  int ret = video_encoder_set_gop_size(channel.rkmedia_flow, u32Gop);
+  if (!ret) {
+    attr.stGopAttr.u32GopSize = u32Gop;
+    auto rates = VencRates::Read(attr.stRcAttr);
+    rates.gop = u32Gop;
+    rates.Store(attr.stRcAttr);
+  }
+  return ret;
+}
+
+static RK_S32 SetAvcProfileLocked(RkmediaChannel &channel, RK_U32 u32Profile,
+                                  RK_U32 u32Level) {
+  if (channel.venc_attr.attr.stVencAttr.enType != RK_CODEC_TYPE_H264)
+    return -RK_ERR_VENC_NOT_SUPPORT;
+  int ret =
+      video_encoder_set_avc_profile(channel.rkmedia_flow, u32Profile, u32Level);
+  if (!ret) {
+    channel.venc_attr.attr.stVencAttr.u32Profile = u32Profile;
+    channel.venc_attr.attr.stVencAttr.stAttrH264e.u32Level = u32Level;
+  }
+  return ret;
+}
+
+static RK_S32 SetResolutionLocked(RkmediaChannel &channel,
+                                  VENC_RESOLUTION_PARAM_S stResolutionParam) {
+  if (channel.venc_attr.bFullFunc) {
+    return -RK_ERR_VENC_NOT_SUPPORT;
+  }
+
+  if (!ValidVencSize(stResolutionParam.u32Width, stResolutionParam.u32Height,
+                     stResolutionParam.u32VirWidth,
+                     stResolutionParam.u32VirHeight))
+    return -RK_ERR_VENC_ILLEGAL_PARAM;
+  VideoResolutionCfg vid_cfg = {};
+  vid_cfg.width = stResolutionParam.u32Width;
+  vid_cfg.height = stResolutionParam.u32Height;
+  vid_cfg.vir_width = stResolutionParam.u32VirWidth;
+  vid_cfg.vir_height = stResolutionParam.u32VirHeight;
+  vid_cfg.x = 0;
+  vid_cfg.y = 0;
+  vid_cfg.w = vid_cfg.width;
+  vid_cfg.h = vid_cfg.height;
+
+  int ret = video_encoder_set_resolution(channel.rkmedia_flow, &vid_cfg);
+  if (!ret) {
+    channel.venc_attr.attr.stVencAttr.u32VirWidth =
+        stResolutionParam.u32VirWidth;
+    channel.venc_attr.attr.stVencAttr.u32VirHeight =
+        stResolutionParam.u32VirHeight;
+    channel.venc_attr.attr.stVencAttr.u32PicWidth = stResolutionParam.u32Width;
+    channel.venc_attr.attr.stVencAttr.u32PicHeight =
+        stResolutionParam.u32Height;
+    channel.venc_attr.param.stCropCfg.bEnable = RK_FALSE;
+  }
+  return ret;
+}
+
+static RK_S32 SetRotationLocked(RkmediaChannel &channel,
+                                VENC_ROTATION_E rotation_rate) {
+  if (channel.venc_attr.bFullFunc) {
+    return -RK_ERR_VENC_NOT_SUPPORT;
+  }
+  if ((channel.venc_attr.attr.stVencAttr.enType == RK_CODEC_TYPE_JPEG) ||
+      (channel.venc_attr.attr.stVencAttr.enType == RK_CODEC_TYPE_MJPEG)) {
+    return -RK_ERR_VENC_NOT_SUPPORT;
+  }
+  if (!ValidVencRotation(rotation_rate))
+    return -RK_ERR_VENC_ILLEGAL_PARAM;
+  int ret = video_encoder_set_rotation(channel.rkmedia_flow, rotation_rate);
+  if (!ret) {
+    channel.venc_attr.attr.stVencAttr.enRotation = rotation_rate;
+  }
+  return ret;
+}
+
+static RK_S32 SetGopModeLocked(RkmediaChannel &channel,
+                               const VENC_GOP_ATTR_S *pstGopModeAttr) {
+  EncGopModeParam rkmedia_param;
+  memset(&rkmedia_param, 0, sizeof(rkmedia_param));
+  switch (pstGopModeAttr->enGopMode) {
+  case VENC_GOPMODE_NORMALP:
+    rkmedia_param.mode = GOP_MODE_NORMALP;
+    rkmedia_param.ip_qp_delta = pstGopModeAttr->s32IPQpDelta;
+    break;
+  case VENC_GOPMODE_TSVC:
+    rkmedia_param.mode = GOP_MODE_TSVC3;
+    break;
+  case VENC_GOPMODE_SMARTP:
+    rkmedia_param.mode = GOP_MODE_SMARTP;
+    rkmedia_param.ip_qp_delta = pstGopModeAttr->s32IPQpDelta;
+    rkmedia_param.interval = pstGopModeAttr->u32BgInterval;
+    rkmedia_param.gop_size = pstGopModeAttr->u32GopSize;
+    rkmedia_param.vi_qp_delta = pstGopModeAttr->s32ViQpDelta;
+    break;
+  default:
+    RKMEDIA_LOGE("invalid gop mode(%d)!\n", pstGopModeAttr->enGopMode);
+    return -RK_ERR_VENC_ILLEGAL_PARAM;
+  }
+
+  int ret = easymedia::video_encoder_set_gop_mode(channel.rkmedia_flow,
+                                                  &rkmedia_param);
+  if (!ret) {
+    channel.venc_attr.attr.stGopAttr = *pstGopModeAttr;
+  }
+  return ret;
+}
+
+// The channel mutex protects all attributes, including the control cache.
+static RK_S32 InitVencAttributes(RkmediaChannel &channel,
+                                 const VENC_CHN_ATTR_S &attr) {
+  if (channel.status != CHN_STATUS_CLOSED)
+    return -RK_ERR_VENC_EXIST;
+  const auto &v = attr.stVencAttr;
+  if (!ValidVencSize(v.u32PicWidth, v.u32PicHeight, v.u32VirWidth,
+                     v.u32VirHeight) ||
+      (v.enType != RK_CODEC_TYPE_JPEG &&
+       !ValidVencMode(v.enType, attr.stRcAttr.enRcMode)))
+    return -RK_ERR_VENC_ILLEGAL_PARAM;
+  channel.out_cb = nullptr;
+  channel.rkmedia_out_cb_status = CHN_OUT_CB_INIT;
+  channel.buffer_depth = 2;
+  channel.bColorTblInit = RK_FALSE;
+  channel.bColorDichotomyEnable = RK_FALSE;
+  channel.venc_attr = {};
+  channel.venc_attr.attr = attr;
+  channel.venc_attr.super_frame.enRcPriority = VENC_RC_PRIORITY_BITRATE_FIRST;
+  if (!ValidVencRotation(v.enRotation))
+    channel.venc_attr.attr.stVencAttr.enRotation = VENC_ROTATION_0;
+  return RK_ERR_SYS_OK;
+}
+
 RK_S32 RK_MPI_VENC_CreateChn(VENC_CHN VeChn, VENC_CHN_ATTR_S *stVencChnAttr) {
   if ((VeChn < 0) || (VeChn >= VENC_MAX_CHN_NUM))
     return -RK_ERR_VENC_INVALID_CHNID;
@@ -2655,31 +2976,13 @@ RK_S32 RK_MPI_VENC_CreateChn(VENC_CHN VeChn, VENC_CHN_ATTR_S *stVencChnAttr) {
   if (!stVencChnAttr)
     return -RK_ERR_VENC_NULL_PTR;
 
-  g_venc_mtx.lock();
-  if (g_venc_chns[VeChn].status != CHN_STATUS_CLOSED) {
-    g_venc_mtx.unlock();
-    return -RK_ERR_VENC_EXIST;
-  }
+  std::lock_guard<std::mutex> guard(g_venc_mtx);
+  auto &channel = g_venc_chns[VeChn];
+  RK_S32 result = InitVencAttributes(channel, *stVencChnAttr);
+  if (result)
+    return result;
+  stVencChnAttr = &channel.venc_attr.attr;
 
-  RKMEDIA_LOGI("%s: Enable VENC[%d], Type:%d Start...\n", __func__, VeChn,
-               stVencChnAttr->stVencAttr.enType);
-
-  if ((stVencChnAttr->stVencAttr.enRotation != VENC_ROTATION_0) &&
-      (stVencChnAttr->stVencAttr.enRotation != VENC_ROTATION_90) &&
-      (stVencChnAttr->stVencAttr.enRotation != VENC_ROTATION_180) &&
-      (stVencChnAttr->stVencAttr.enRotation != VENC_ROTATION_270)) {
-    RKMEDIA_LOGW("Venc[%d]: rotation invalid! use default 0\n", VeChn);
-    stVencChnAttr->stVencAttr.enRotation = VENC_ROTATION_0;
-  }
-
-  // save venc_attr to venc chn.
-  memset(&g_venc_chns[VeChn].venc_attr.attr, 0, sizeof(VENC_CHN_ATTR_S));
-  memset(&g_venc_chns[VeChn].venc_attr.stRcPara, 0, sizeof(VENC_RC_PARAM_S));
-  memset(&g_venc_chns[VeChn].venc_attr.astRoiAttr, 0,
-         sizeof(g_venc_chns[VeChn].venc_attr.astRoiAttr[8]));
-  g_venc_chns[VeChn].venc_attr.bFullFunc = RK_FALSE;
-  memcpy(&g_venc_chns[VeChn].venc_attr.attr, stVencChnAttr,
-         sizeof(VENC_CHN_ATTR_S));
   /***************************************************************
    * JPEG/MJPEG branch
    * *************************************************************/
@@ -2696,9 +2999,6 @@ RK_S32 RK_MPI_VENC_CreateChn(VENC_CHN VeChn, VENC_CHN_ATTR_S *stVencChnAttr) {
     } else {
       ret = RkmediaCreateJpegLight(&g_venc_chns[VeChn]);
     }
-    g_venc_mtx.unlock();
-    RKMEDIA_LOGI("%s: Enable VENC[%d], Type:%d End...\n", __func__, VeChn,
-                 stVencChnAttr->stVencAttr.enType);
     return ret;
   }
 
@@ -2724,27 +3024,12 @@ RK_S32 RK_MPI_VENC_CreateChn(VENC_CHN VeChn, VENC_CHN_ATTR_S *stVencChnAttr) {
                          stVencChnAttr->stVencAttr.u32VirHeight);
   PARAM_STRING_APPEND_TO(enc_param, KEY_ROTATION,
                          stVencChnAttr->stVencAttr.enRotation);
-  if (g_venc_chns[VeChn].venc_attr.param.stCropCfg.bEnable) {
-    PARAM_STRING_APPEND_TO(
-        enc_param, KEY_RECT_X,
-        g_venc_chns[VeChn].venc_attr.param.stCropCfg.stRect.s32X);
-    PARAM_STRING_APPEND_TO(
-        enc_param, KEY_RECT_Y,
-        g_venc_chns[VeChn].venc_attr.param.stCropCfg.stRect.s32Y);
-    PARAM_STRING_APPEND_TO(
-        enc_param, KEY_RECT_W,
-        g_venc_chns[VeChn].venc_attr.param.stCropCfg.stRect.u32Width);
-    PARAM_STRING_APPEND_TO(
-        enc_param, KEY_RECT_H,
-        g_venc_chns[VeChn].venc_attr.param.stCropCfg.stRect.u32Height);
-  } else {
-    PARAM_STRING_APPEND_TO(enc_param, KEY_RECT_X, 0);
-    PARAM_STRING_APPEND_TO(enc_param, KEY_RECT_Y, 0);
-    PARAM_STRING_APPEND_TO(enc_param, KEY_RECT_W,
-                           stVencChnAttr->stVencAttr.u32PicWidth);
-    PARAM_STRING_APPEND_TO(enc_param, KEY_RECT_H,
-                           stVencChnAttr->stVencAttr.u32PicHeight);
-  }
+  PARAM_STRING_APPEND_TO(enc_param, KEY_RECT_X, 0);
+  PARAM_STRING_APPEND_TO(enc_param, KEY_RECT_Y, 0);
+  PARAM_STRING_APPEND_TO(enc_param, KEY_RECT_W,
+                         stVencChnAttr->stVencAttr.u32PicWidth);
+  PARAM_STRING_APPEND_TO(enc_param, KEY_RECT_H,
+                         stVencChnAttr->stVencAttr.u32PicHeight);
   switch (stVencChnAttr->stVencAttr.enType) {
   case RK_CODEC_TYPE_H264:
     PARAM_STRING_APPEND_TO(enc_param, KEY_PROFILE,
@@ -2754,179 +3039,36 @@ RK_S32 RK_MPI_VENC_CreateChn(VENC_CHN VeChn, VENC_CHN_ATTR_S *stVencChnAttr) {
     break;
   }
 
-  std::string str_fps_in, str_fps;
-  switch (stVencChnAttr->stRcAttr.enRcMode) {
-  case VENC_RC_MODE_H264CBR:
-    PARAM_STRING_APPEND(enc_param, KEY_COMPRESS_RC_MODE, KEY_CBR);
-    PARAM_STRING_APPEND_TO(enc_param, KEY_VIDEO_GOP,
-                           stVencChnAttr->stRcAttr.stH264Cbr.u32Gop);
-    PARAM_STRING_APPEND_TO(enc_param, KEY_COMPRESS_BITRATE,
-                           stVencChnAttr->stRcAttr.stH264Cbr.u32BitRate);
-    str_fps_in
-        .append(std::to_string(
-            stVencChnAttr->stRcAttr.stH264Cbr.u32SrcFrameRateNum))
-        .append("/")
-        .append(std::to_string(
-            stVencChnAttr->stRcAttr.stH264Cbr.u32SrcFrameRateDen));
-    PARAM_STRING_APPEND(enc_param, KEY_FPS_IN, str_fps_in);
-
-    str_fps
-        .append(std::to_string(
-            stVencChnAttr->stRcAttr.stH264Cbr.fr32DstFrameRateNum))
-        .append("/")
-        .append(std::to_string(
-            stVencChnAttr->stRcAttr.stH264Cbr.fr32DstFrameRateDen));
-    PARAM_STRING_APPEND(enc_param, KEY_FPS, str_fps);
-    break;
-  case VENC_RC_MODE_H264VBR:
-    PARAM_STRING_APPEND(enc_param, KEY_COMPRESS_RC_MODE, KEY_VBR);
-    PARAM_STRING_APPEND_TO(enc_param, KEY_VIDEO_GOP,
-                           stVencChnAttr->stRcAttr.stH264Vbr.u32Gop);
-    PARAM_STRING_APPEND_TO(enc_param, KEY_COMPRESS_BITRATE_MAX,
-                           stVencChnAttr->stRcAttr.stH264Vbr.u32MaxBitRate);
-    str_fps_in
-        .append(std::to_string(
-            stVencChnAttr->stRcAttr.stH264Vbr.u32SrcFrameRateNum))
-        .append("/")
-        .append(std::to_string(
-            stVencChnAttr->stRcAttr.stH264Vbr.u32SrcFrameRateDen));
-    PARAM_STRING_APPEND(enc_param, KEY_FPS_IN, str_fps_in);
-
-    str_fps
-        .append(std::to_string(
-            stVencChnAttr->stRcAttr.stH264Vbr.fr32DstFrameRateNum))
-        .append("/")
-        .append(std::to_string(
-            stVencChnAttr->stRcAttr.stH264Vbr.fr32DstFrameRateDen));
-    PARAM_STRING_APPEND(enc_param, KEY_FPS, str_fps);
-    break;
-  case VENC_RC_MODE_H264AVBR:
-    PARAM_STRING_APPEND(enc_param, KEY_COMPRESS_RC_MODE, KEY_AVBR);
-    PARAM_STRING_APPEND_TO(enc_param, KEY_VIDEO_GOP,
-                           stVencChnAttr->stRcAttr.stH264Avbr.u32Gop);
-    PARAM_STRING_APPEND_TO(enc_param, KEY_COMPRESS_BITRATE_MAX,
-                           stVencChnAttr->stRcAttr.stH264Avbr.u32MaxBitRate);
-    str_fps_in
-        .append(std::to_string(
-            stVencChnAttr->stRcAttr.stH264Avbr.u32SrcFrameRateNum))
-        .append("/")
-        .append(std::to_string(
-            stVencChnAttr->stRcAttr.stH264Avbr.u32SrcFrameRateDen));
-    PARAM_STRING_APPEND(enc_param, KEY_FPS_IN, str_fps_in);
-
-    str_fps
-        .append(std::to_string(
-            stVencChnAttr->stRcAttr.stH264Vbr.fr32DstFrameRateNum))
-        .append("/")
-        .append(std::to_string(
-            stVencChnAttr->stRcAttr.stH264Vbr.fr32DstFrameRateDen));
-    PARAM_STRING_APPEND(enc_param, KEY_FPS, str_fps);
-    break;
-  case VENC_RC_MODE_H265CBR:
-    PARAM_STRING_APPEND(enc_param, KEY_COMPRESS_RC_MODE, KEY_CBR);
-    PARAM_STRING_APPEND_TO(enc_param, KEY_VIDEO_GOP,
-                           stVencChnAttr->stRcAttr.stH265Cbr.u32Gop);
-    PARAM_STRING_APPEND_TO(enc_param, KEY_COMPRESS_BITRATE,
-                           stVencChnAttr->stRcAttr.stH265Cbr.u32BitRate);
-    str_fps_in
-        .append(std::to_string(
-            stVencChnAttr->stRcAttr.stH265Cbr.u32SrcFrameRateNum))
-        .append("/")
-        .append(std::to_string(
-            stVencChnAttr->stRcAttr.stH265Cbr.u32SrcFrameRateDen));
-    PARAM_STRING_APPEND(enc_param, KEY_FPS_IN, str_fps_in);
-
-    str_fps
-        .append(std::to_string(
-            stVencChnAttr->stRcAttr.stH265Cbr.fr32DstFrameRateNum))
-        .append("/")
-        .append(std::to_string(
-            stVencChnAttr->stRcAttr.stH265Cbr.fr32DstFrameRateDen));
-    PARAM_STRING_APPEND(enc_param, KEY_FPS, str_fps);
-    break;
-  case VENC_RC_MODE_H265VBR:
-    PARAM_STRING_APPEND(enc_param, KEY_COMPRESS_RC_MODE, KEY_VBR);
-    PARAM_STRING_APPEND_TO(enc_param, KEY_VIDEO_GOP,
-                           stVencChnAttr->stRcAttr.stH265Vbr.u32Gop);
-    PARAM_STRING_APPEND_TO(enc_param, KEY_COMPRESS_BITRATE_MAX,
-                           stVencChnAttr->stRcAttr.stH265Vbr.u32MaxBitRate);
-
-    str_fps_in
-        .append(std::to_string(
-            stVencChnAttr->stRcAttr.stH265Vbr.u32SrcFrameRateNum))
-        .append("/")
-        .append(std::to_string(
-            stVencChnAttr->stRcAttr.stH265Vbr.u32SrcFrameRateDen));
-    PARAM_STRING_APPEND(enc_param, KEY_FPS_IN, str_fps_in);
-
-    str_fps
-        .append(std::to_string(
-            stVencChnAttr->stRcAttr.stH265Vbr.fr32DstFrameRateNum))
-        .append("/")
-        .append(std::to_string(
-            stVencChnAttr->stRcAttr.stH265Vbr.fr32DstFrameRateDen));
-    PARAM_STRING_APPEND(enc_param, KEY_FPS, str_fps);
-    break;
-  case VENC_RC_MODE_H265AVBR:
-    PARAM_STRING_APPEND(enc_param, KEY_COMPRESS_RC_MODE, KEY_AVBR);
-    PARAM_STRING_APPEND_TO(enc_param, KEY_VIDEO_GOP,
-                           stVencChnAttr->stRcAttr.stH265Avbr.u32Gop);
-    PARAM_STRING_APPEND_TO(enc_param, KEY_COMPRESS_BITRATE_MAX,
-                           stVencChnAttr->stRcAttr.stH265Avbr.u32MaxBitRate);
-
-    str_fps_in
-        .append(std::to_string(
-            stVencChnAttr->stRcAttr.stH265Avbr.u32SrcFrameRateNum))
-        .append("/")
-        .append(std::to_string(
-            stVencChnAttr->stRcAttr.stH265Avbr.u32SrcFrameRateDen));
-    PARAM_STRING_APPEND(enc_param, KEY_FPS_IN, str_fps_in);
-
-    str_fps
-        .append(std::to_string(
-            stVencChnAttr->stRcAttr.stH265Avbr.fr32DstFrameRateNum))
-        .append("/")
-        .append(std::to_string(
-            stVencChnAttr->stRcAttr.stH265Avbr.fr32DstFrameRateDen));
-    PARAM_STRING_APPEND(enc_param, KEY_FPS, str_fps);
-    break;
-  case VENC_RC_MODE_MJPEGCBR:
-    PARAM_STRING_APPEND(enc_param, KEY_COMPRESS_RC_MODE, KEY_CBR);
-    PARAM_STRING_APPEND_TO(enc_param, KEY_COMPRESS_BITRATE,
-                           stVencChnAttr->stRcAttr.stMjpegCbr.u32BitRate);
-    str_fps_in
-        .append(std::to_string(
-            stVencChnAttr->stRcAttr.stMjpegCbr.u32SrcFrameRateNum))
-        .append("/")
-        .append(std::to_string(
-            stVencChnAttr->stRcAttr.stMjpegCbr.u32SrcFrameRateDen));
-    PARAM_STRING_APPEND(enc_param, KEY_FPS_IN, str_fps_in);
-
-    str_fps
-        .append(std::to_string(
-            stVencChnAttr->stRcAttr.stMjpegCbr.fr32DstFrameRateNum))
-        .append("/")
-        .append(std::to_string(
-            stVencChnAttr->stRcAttr.stMjpegCbr.fr32DstFrameRateDen));
-    PARAM_STRING_APPEND(enc_param, KEY_FPS, str_fps);
-    break;
-  default:
-    break;
-  }
-
+  const auto mode = stVencChnAttr->stRcAttr.enRcMode;
+  const auto rates = VencRates::Read(stVencChnAttr->stRcAttr);
+  PARAM_STRING_APPEND(enc_param, KEY_COMPRESS_RC_MODE, VencRateMode(mode));
+  PARAM_STRING_APPEND_TO(enc_param, KEY_VIDEO_GOP, rates.gop);
+  if (VencUsesMaxRate(mode))
+    PARAM_STRING_APPEND_TO(enc_param, KEY_COMPRESS_BITRATE_MAX, rates.bitrate);
+  else
+    PARAM_STRING_APPEND_TO(enc_param, KEY_COMPRESS_BITRATE, rates.bitrate);
+  PARAM_STRING_APPEND(enc_param, KEY_FPS_IN,
+                      std::to_string(rates.in_num) + "/" +
+                          std::to_string(rates.in_den));
+  PARAM_STRING_APPEND(enc_param, KEY_FPS,
+                      std::to_string(rates.out_num) + "/" +
+                          std::to_string(rates.out_den));
   PARAM_STRING_APPEND_TO(enc_param, KEY_FULL_RANGE, 0);
-  // PARAM_STRING_APPEND_TO(enc_param, KEY_REF_FRM_CFG,
-  //                       stVencChnAttr->stGopAttr.enGopMode);
 
   flow_param = easymedia::JoinFlowParam(flow_param, 1, enc_param);
   g_venc_chns[VeChn].rkmedia_flow = easymedia::REFLECTOR(
       Flow)::Create<easymedia::Flow>("video_enc", flow_param.c_str());
   if (!g_venc_chns[VeChn].rkmedia_flow) {
-    g_venc_mtx.unlock();
     return -RK_ERR_VENC_BUSY;
   }
-  // easymedia::video_encoder_enable_statistics(g_venc_chns[VeChn].rkmedia_flow,
-  // 1);
+  auto &gop = stVencChnAttr->stGopAttr;
+  if (gop.enGopMode != VENC_GOPMODE_NORMALP) {
+    RK_S32 ret = SetGopModeLocked(channel, &gop);
+    if (ret) {
+      channel.rkmedia_flow.reset();
+      return ret;
+    }
+  }
   RkmediaChnInitBuffer(&g_venc_chns[VeChn]);
   g_venc_chns[VeChn].rkmedia_flow->SetOutputCallBack(&g_venc_chns[VeChn],
                                                      FlowOutputCallback);
@@ -2936,13 +3078,6 @@ RK_S32 RK_MPI_VENC_CreateChn(VENC_CHN VeChn, VENC_CHN_ATTR_S *stVencChnAttr) {
     RKMEDIA_LOGW("Create pipe failed!\n");
   }
   g_venc_chns[VeChn].status = CHN_STATUS_OPEN;
-  g_venc_mtx.unlock();
-  if (stVencChnAttr->stGopAttr.enGopMode > VENC_GOPMODE_NORMALP) {
-    RK_MPI_VENC_SetGopMode(VeChn, &stVencChnAttr->stGopAttr);
-  }
-  RKMEDIA_LOGI("%s: Enable VENC[%d], Type:%d End...\n", __func__, VeChn,
-               stVencChnAttr->stVencAttr.enType);
-
   return RK_ERR_SYS_OK;
 }
 
@@ -2958,149 +3093,10 @@ RK_S32 RK_MPI_VENC_CreateJpegLightChn(VENC_CHN VeChn,
       (stVencChnAttr->stVencAttr.enType != RK_CODEC_TYPE_MJPEG))
     return -RK_ERR_VENC_ILLEGAL_PARAM;
 
-#if 0
-  if ((stVencChnAttr->stVencAttr.enRotation != VENC_ROTATION_0)) {
-    RKMEDIA_LOGE("Venc[%d]: JpegLT: rotation not support!\n", VeChn);
-    return -RK_ERR_VENC_NOT_SUPPORT;
-  }
-#endif
-
-  if (g_venc_chns[VeChn].status != CHN_STATUS_CLOSED) {
-    return -RK_ERR_VENC_EXIST;
-  }
-
-  RKMEDIA_LOGI("%s: Enable VENC[%d], Type:%d Start...\n", __func__, VeChn,
-               stVencChnAttr->stVencAttr.enType);
-  std::shared_ptr<easymedia::Flow> video_jpeg_flow;
-  RK_U32 u32InFpsNum = 1;
-  RK_U32 u32InFpsDen = 1;
-  RK_U32 u32OutFpsNum = 1;
-  RK_U32 u32OutFpsDen = 1;
-  const RK_CHAR *pcRkmediaRcMode = nullptr;
-  const RK_CHAR *pcRkmediaCodecType = nullptr;
-
-  RK_S32 mjpeg_bps = 0;
-  RK_S32 video_width = stVencChnAttr->stVencAttr.u32PicWidth;
-  RK_S32 video_height = stVencChnAttr->stVencAttr.u32PicHeight;
-  RK_S32 vir_width = stVencChnAttr->stVencAttr.u32VirWidth;
-  RK_S32 vir_height = stVencChnAttr->stVencAttr.u32VirHeight;
-  std::string pixel_format =
-      ImageTypeToString(stVencChnAttr->stVencAttr.imageType);
-  VENC_ROTATION_E enRotation = stVencChnAttr->stVencAttr.enRotation;
-
-  if (stVencChnAttr->stVencAttr.enType == RK_CODEC_TYPE_MJPEG) {
-    // MJPEG:
-    if (stVencChnAttr->stRcAttr.enRcMode == VENC_RC_MODE_MJPEGCBR) {
-      mjpeg_bps = stVencChnAttr->stRcAttr.stMjpegCbr.u32BitRate;
-      u32InFpsNum = stVencChnAttr->stRcAttr.stMjpegCbr.u32SrcFrameRateNum;
-      u32InFpsDen = stVencChnAttr->stRcAttr.stMjpegCbr.u32SrcFrameRateDen;
-      u32OutFpsNum = stVencChnAttr->stRcAttr.stMjpegCbr.fr32DstFrameRateNum;
-      u32OutFpsDen = stVencChnAttr->stRcAttr.stMjpegCbr.fr32DstFrameRateDen;
-      pcRkmediaRcMode = KEY_CBR;
-    } else if (stVencChnAttr->stRcAttr.enRcMode == VENC_RC_MODE_MJPEGVBR) {
-      mjpeg_bps = stVencChnAttr->stRcAttr.stMjpegVbr.u32BitRate;
-      u32InFpsNum = stVencChnAttr->stRcAttr.stMjpegVbr.u32SrcFrameRateNum;
-      u32InFpsDen = stVencChnAttr->stRcAttr.stMjpegVbr.u32SrcFrameRateDen;
-      u32OutFpsNum = stVencChnAttr->stRcAttr.stMjpegVbr.fr32DstFrameRateNum;
-      u32OutFpsDen = stVencChnAttr->stRcAttr.stMjpegVbr.fr32DstFrameRateDen;
-      pcRkmediaRcMode = KEY_VBR;
-    } else {
-      RKMEDIA_LOGE("[%s]: Invalid RcMode[%d]\n", __func__,
-                   stVencChnAttr->stRcAttr.enRcMode);
-      return -RK_ERR_VENC_ILLEGAL_PARAM;
-    }
-
-    if ((mjpeg_bps < 2000) || (mjpeg_bps > 100000000)) {
-      RKMEDIA_LOGE("[%s]: Invalid BitRate[%d], should be [2000, 100000000]\n",
-                   __func__, mjpeg_bps);
-      return -RK_ERR_VENC_ILLEGAL_PARAM;
-    }
-    if (!u32InFpsNum) {
-      RKMEDIA_LOGE("[%s]: Invalid src frame rate [%d/%d]\n", __func__,
-                   u32InFpsNum, u32InFpsDen);
-      return -RK_ERR_VENC_ILLEGAL_PARAM;
-    }
-    if (!u32OutFpsNum) {
-      RKMEDIA_LOGE("[%s]: Invalid dst frame rate [%d/%d]\n", __func__,
-                   u32OutFpsNum, u32OutFpsDen);
-      return -RK_ERR_VENC_ILLEGAL_PARAM;
-    }
-    pcRkmediaCodecType = VIDEO_MJPEG;
-  } else {
-    // JPEG
-    pcRkmediaCodecType = IMAGE_JPEG;
-  }
-
-  g_venc_mtx.lock();
-  if (g_venc_chns[VeChn].status != CHN_STATUS_CLOSED) {
-    g_venc_mtx.unlock();
-    return -RK_ERR_VENC_EXIST;
-  }
-  // save venc_attr to venc chn.
-  memcpy(&g_venc_chns[VeChn].venc_attr.attr, stVencChnAttr,
-         sizeof(VENC_CHN_ATTR_S));
-
-  std::string flow_name = "video_enc";
-  std::string flow_param = "";
-  std::string enc_param = "";
-  PARAM_STRING_APPEND(flow_param, KEY_NAME, "rkmpp");
-  PARAM_STRING_APPEND(flow_param, KEY_INPUTDATATYPE, IMAGE_NV12);
-  PARAM_STRING_APPEND(flow_param, KEY_OUTPUTDATATYPE, pcRkmediaCodecType);
-  PARAM_STRING_APPEND_TO(enc_param, KEY_BUFFER_WIDTH, video_width);
-  PARAM_STRING_APPEND_TO(enc_param, KEY_BUFFER_HEIGHT, video_height);
-  PARAM_STRING_APPEND_TO(enc_param, KEY_BUFFER_VIR_WIDTH, vir_width);
-  PARAM_STRING_APPEND_TO(enc_param, KEY_BUFFER_VIR_HEIGHT, vir_height);
-  PARAM_STRING_APPEND_TO(enc_param, KEY_ROTATION, enRotation);
-
-  if (stVencChnAttr->stVencAttr.enType == RK_CODEC_TYPE_MJPEG) {
-    // MJPEG
-    // set input fps
-    std::string str_fps_in;
-    str_fps_in.append(std::to_string(u32InFpsNum))
-        .append("/")
-        .append(std::to_string(u32InFpsDen));
-    PARAM_STRING_APPEND(enc_param, KEY_FPS_IN, str_fps_in);
-    // set output fps
-    std::string str_fps_out;
-    str_fps_out.append(std::to_string(u32OutFpsNum))
-        .append("/")
-        .append(std::to_string(u32OutFpsDen));
-    PARAM_STRING_APPEND(enc_param, KEY_FPS, str_fps_out);
-    PARAM_STRING_APPEND_TO(enc_param, KEY_COMPRESS_BITRATE_MAX, mjpeg_bps);
-    PARAM_STRING_APPEND(enc_param, KEY_COMPRESS_RC_MODE, pcRkmediaRcMode);
-  } else {
-    // JPEG
-    PARAM_STRING_APPEND_TO(enc_param, KEY_JPEG_QFACTOR, 50);
-  }
-
-  flow_param = easymedia::JoinFlowParam(flow_param, 1, enc_param);
-  RKMEDIA_LOGD("#JPEG-LT: [%s] encoder flow param:\n%s\n", pcRkmediaCodecType,
-               flow_param.c_str());
-  video_jpeg_flow = easymedia::REFLECTOR(Flow)::Create<easymedia::Flow>(
-      flow_name.c_str(), flow_param.c_str());
-  if (!video_jpeg_flow) {
-    RKMEDIA_LOGE("[%s]: Create flow %s failed\n", __func__, flow_name.c_str());
-    g_venc_mtx.unlock();
-    return -RK_ERR_VENC_ILLEGAL_PARAM;
-  }
-
-  video_jpeg_flow->SetFlowTag("JpegLightEncoder");
-  // Init buffer list.
-  RkmediaChnInitBuffer(&g_venc_chns[VeChn]);
-  video_jpeg_flow->SetOutputCallBack(&g_venc_chns[VeChn], FlowOutputCallback);
-
-  g_venc_chns[VeChn].rkmedia_flow = video_jpeg_flow;
-  g_venc_chns[VeChn].rkmedia_flow_list.push_back(video_jpeg_flow);
-  if (pipe2(g_venc_chns[VeChn].wake_fd, O_CLOEXEC | O_NONBLOCK) == -1) {
-    g_venc_chns[VeChn].wake_fd[0] = -1;
-    g_venc_chns[VeChn].wake_fd[1] = -1;
-    RKMEDIA_LOGW("Create pipe failed!\n");
-  }
-  g_venc_chns[VeChn].status = CHN_STATUS_OPEN;
-  g_venc_mtx.unlock();
-
-  g_venc_chns[VeChn].venc_attr.bFullFunc = RK_FALSE;
-  return RK_ERR_SYS_OK;
+  std::lock_guard<std::mutex> guard(g_venc_mtx);
+  auto &channel = g_venc_chns[VeChn];
+  RK_S32 result = InitVencAttributes(channel, *stVencChnAttr);
+  return result ? result : RkmediaCreateJpegLight(&channel);
 }
 
 RK_S32 RK_MPI_VENC_GetVencChnAttr(VENC_CHN VeChn,
@@ -3124,385 +3120,88 @@ RK_S32 RK_MPI_VENC_GetVencChnAttr(VENC_CHN VeChn,
   return RK_ERR_SYS_OK;
 }
 
-static RK_S32 RK_MPI_VENC_SetAvcProfile_If_Change(VENC_CHN VeChn,
-                                                  VENC_ATTR_S *stVencAttr) {
-  RK_S32 ret = RK_ERR_SYS_OK;
-  if (g_venc_chns[VeChn].venc_attr.attr.stVencAttr.enType != RK_CODEC_TYPE_H264)
-    return ret;
-
-  if (stVencAttr->u32Profile !=
-          g_venc_chns[VeChn].venc_attr.attr.stVencAttr.u32Profile ||
-      stVencAttr->stAttrH264e.u32Level !=
-          g_venc_chns[VeChn].venc_attr.attr.stVencAttr.stAttrH264e.u32Level) {
-    ret = RK_MPI_VENC_SetAvcProfile(VeChn, stVencAttr->u32Profile,
-                                    stVencAttr->stAttrH264e.u32Level);
-  }
-  return ret;
-}
-
-static RK_S32 RK_MPI_VENC_SetResolution_If_Change(VENC_CHN VeChn,
-                                                  VENC_ATTR_S *stVencAttr) {
-  RK_S32 ret = RK_ERR_SYS_OK;
-  if (g_venc_chns[VeChn].venc_attr.attr.stVencAttr.u32VirWidth !=
-          stVencAttr->u32VirWidth ||
-      g_venc_chns[VeChn].venc_attr.attr.stVencAttr.u32VirHeight !=
-          stVencAttr->u32VirHeight ||
-      g_venc_chns[VeChn].venc_attr.attr.stVencAttr.u32PicWidth !=
-          stVencAttr->u32PicWidth ||
-      g_venc_chns[VeChn].venc_attr.attr.stVencAttr.u32PicHeight !=
-          stVencAttr->u32PicHeight) {
-    VENC_RESOLUTION_PARAM_S solution_attr;
-    solution_attr.u32VirWidth = stVencAttr->u32VirWidth;
-    solution_attr.u32VirHeight = stVencAttr->u32VirHeight;
-    solution_attr.u32Width = stVencAttr->u32PicWidth;
-    solution_attr.u32Height = stVencAttr->u32PicHeight;
-    ret = RK_MPI_VENC_SetResolution(VeChn, solution_attr);
-    if (ret)
-      return ret;
-  }
-  return ret;
-}
-
-static RK_S32 RK_MPI_VENC_SetRotation_If_Change(VENC_CHN VeChn,
-                                                VENC_ATTR_S *stVencAttr) {
-  RK_S32 ret = RK_ERR_SYS_OK;
-  if (g_venc_chns[VeChn].venc_attr.attr.stVencAttr.enRotation !=
-      stVencAttr->enRotation) {
-    ret = RK_MPI_VENC_SetRotation(VeChn, stVencAttr->enRotation);
-  }
-  return ret;
-}
-
-static RK_S32 RK_MPI_VENC_SetRcMode_If_Change(VENC_CHN VeChn,
-                                              VENC_RC_ATTR_S *stRcAttr) {
-  RK_S32 ret = RK_ERR_SYS_OK;
-  if (g_venc_chns[VeChn].venc_attr.attr.stVencAttr.enType == RK_CODEC_TYPE_JPEG)
-    return ret;
-  if (stRcAttr->enRcMode !=
-      g_venc_chns[VeChn].venc_attr.attr.stRcAttr.enRcMode) {
-    ret = RK_MPI_VENC_SetRcMode(VeChn, stRcAttr->enRcMode);
-  }
-  return ret;
-}
-
-static RK_S32 RK_MPI_VENC_SetBitrate_If_Change(VENC_CHN VeChn,
-                                               VENC_RC_ATTR_S *stRcAttr) {
-  RK_S32 ret = RK_ERR_SYS_OK;
-  RK_U32 u32BitRate = 0;
-  RK_U32 u32MinBitRate = 0;
-  RK_U32 u32MaxBitRate = 0;
-  RK_BOOL bRateChange = RK_FALSE;
-  if (g_venc_chns[VeChn].venc_attr.attr.stVencAttr.enType == RK_CODEC_TYPE_JPEG)
-    return ret;
-  switch (g_venc_chns[VeChn].venc_attr.attr.stRcAttr.enRcMode) {
-  case VENC_RC_MODE_H264CBR:
-    if (g_venc_chns[VeChn].venc_attr.attr.stRcAttr.stH264Cbr.u32BitRate !=
-        stRcAttr->stH264Cbr.u32BitRate) {
-      u32BitRate = stRcAttr->stH264Cbr.u32BitRate;
-      bRateChange = RK_TRUE;
-    }
-    break;
-  case VENC_RC_MODE_H264VBR:
-    if (g_venc_chns[VeChn].venc_attr.attr.stRcAttr.stH264Vbr.u32MaxBitRate !=
-        stRcAttr->stH264Vbr.u32MaxBitRate) {
-      u32MaxBitRate = stRcAttr->stH264Vbr.u32MaxBitRate;
-      bRateChange = RK_TRUE;
-    }
-    break;
-  case VENC_RC_MODE_H264AVBR:
-    if (g_venc_chns[VeChn].venc_attr.attr.stRcAttr.stH264Avbr.u32MaxBitRate !=
-        stRcAttr->stH264Avbr.u32MaxBitRate) {
-      u32MaxBitRate = stRcAttr->stH264Avbr.u32MaxBitRate;
-      bRateChange = RK_TRUE;
-    }
-    break;
-  case VENC_RC_MODE_MJPEGCBR:
-    if (g_venc_chns[VeChn].venc_attr.attr.stRcAttr.stMjpegCbr.u32BitRate !=
-        stRcAttr->stMjpegCbr.u32BitRate) {
-      u32BitRate = stRcAttr->stMjpegCbr.u32BitRate;
-      bRateChange = RK_TRUE;
-    }
-    break;
-  case VENC_RC_MODE_MJPEGVBR:
-    if (g_venc_chns[VeChn].venc_attr.attr.stRcAttr.stMjpegVbr.u32BitRate !=
-        stRcAttr->stMjpegVbr.u32BitRate) {
-      u32BitRate = stRcAttr->stMjpegVbr.u32BitRate;
-      bRateChange = RK_TRUE;
-    }
-    break;
-  case VENC_RC_MODE_H265CBR:
-    if (g_venc_chns[VeChn].venc_attr.attr.stRcAttr.stH265Cbr.u32BitRate !=
-        stRcAttr->stH265Cbr.u32BitRate) {
-      u32BitRate = stRcAttr->stH265Cbr.u32BitRate;
-      bRateChange = RK_TRUE;
-    }
-    break;
-  case VENC_RC_MODE_H265VBR:
-    if (g_venc_chns[VeChn].venc_attr.attr.stRcAttr.stH265Vbr.u32MaxBitRate !=
-        stRcAttr->stH265Vbr.u32MaxBitRate) {
-      u32MaxBitRate = stRcAttr->stH265Vbr.u32MaxBitRate;
-      bRateChange = RK_TRUE;
-    }
-    break;
-  case VENC_RC_MODE_H265AVBR:
-    if (g_venc_chns[VeChn].venc_attr.attr.stRcAttr.stH265Avbr.u32MaxBitRate !=
-        stRcAttr->stH265Avbr.u32MaxBitRate) {
-      u32MaxBitRate = stRcAttr->stH265Avbr.u32MaxBitRate;
-      bRateChange = RK_TRUE;
-    }
-    break;
-  case VENC_RC_MODE_BUTT:
-    break;
-  }
-  if (u32BitRate != 0 || u32MinBitRate != 0 || u32MaxBitRate != 0) {
-    ret =
-        RK_MPI_VENC_SetBitrate(VeChn, u32BitRate, u32MinBitRate, u32MaxBitRate);
-  } else if (bRateChange) {
-    return -RK_ERR_VENC_ILLEGAL_PARAM;
-  }
-  return ret;
-}
-
-static RK_S32 RK_MPI_VENC_SetFps_If_Change(VENC_CHN VeChn,
-                                           VENC_RC_ATTR_S *stRcAttr) {
-  RK_S32 ret = RK_ERR_SYS_OK;
-  if (g_venc_chns[VeChn].venc_attr.attr.stVencAttr.enType == RK_CODEC_TYPE_JPEG)
-    return ret;
-  switch (g_venc_chns[VeChn].venc_attr.attr.stRcAttr.enRcMode) {
-  case VENC_RC_MODE_H264CBR:
-    if (g_venc_chns[VeChn]
-                .venc_attr.attr.stRcAttr.stH264Cbr.u32SrcFrameRateNum !=
-            stRcAttr->stH264Cbr.u32SrcFrameRateNum ||
-        g_venc_chns[VeChn]
-                .venc_attr.attr.stRcAttr.stH264Cbr.u32SrcFrameRateDen !=
-            stRcAttr->stH264Cbr.u32SrcFrameRateDen ||
-        g_venc_chns[VeChn]
-                .venc_attr.attr.stRcAttr.stH264Cbr.fr32DstFrameRateNum !=
-            stRcAttr->stH264Cbr.fr32DstFrameRateNum ||
-        g_venc_chns[VeChn]
-                .venc_attr.attr.stRcAttr.stH264Cbr.fr32DstFrameRateDen !=
-            stRcAttr->stH264Cbr.fr32DstFrameRateDen) {
-      ret = RK_MPI_VENC_SetFps(VeChn, stRcAttr->stH264Cbr.fr32DstFrameRateNum,
-                               stRcAttr->stH264Cbr.fr32DstFrameRateDen,
-                               stRcAttr->stH264Cbr.u32SrcFrameRateNum,
-                               stRcAttr->stH264Cbr.u32SrcFrameRateDen);
-      if (ret)
-        return ret;
-    }
-    break;
-  case VENC_RC_MODE_H264VBR:
-    if (g_venc_chns[VeChn]
-                .venc_attr.attr.stRcAttr.stH264Vbr.u32SrcFrameRateNum !=
-            stRcAttr->stH264Vbr.u32SrcFrameRateNum ||
-        g_venc_chns[VeChn]
-                .venc_attr.attr.stRcAttr.stH264Vbr.u32SrcFrameRateDen !=
-            stRcAttr->stH264Vbr.u32SrcFrameRateDen ||
-        g_venc_chns[VeChn]
-                .venc_attr.attr.stRcAttr.stH264Vbr.fr32DstFrameRateNum !=
-            stRcAttr->stH264Vbr.fr32DstFrameRateNum ||
-        g_venc_chns[VeChn]
-                .venc_attr.attr.stRcAttr.stH264Vbr.fr32DstFrameRateDen !=
-            stRcAttr->stH264Vbr.fr32DstFrameRateDen) {
-      ret = RK_MPI_VENC_SetFps(VeChn, stRcAttr->stH264Vbr.fr32DstFrameRateNum,
-                               stRcAttr->stH264Vbr.fr32DstFrameRateDen,
-                               stRcAttr->stH264Vbr.u32SrcFrameRateNum,
-                               stRcAttr->stH264Vbr.u32SrcFrameRateDen);
-      if (ret)
-        return ret;
-    }
-    break;
-  case VENC_RC_MODE_H264AVBR:
-    if (g_venc_chns[VeChn]
-                .venc_attr.attr.stRcAttr.stH264Avbr.u32SrcFrameRateNum !=
-            stRcAttr->stH264Avbr.u32SrcFrameRateNum ||
-        g_venc_chns[VeChn]
-                .venc_attr.attr.stRcAttr.stH264Avbr.u32SrcFrameRateDen !=
-            stRcAttr->stH264Avbr.u32SrcFrameRateDen ||
-        g_venc_chns[VeChn]
-                .venc_attr.attr.stRcAttr.stH264Avbr.fr32DstFrameRateNum !=
-            stRcAttr->stH264Avbr.fr32DstFrameRateNum ||
-        g_venc_chns[VeChn]
-                .venc_attr.attr.stRcAttr.stH264Avbr.fr32DstFrameRateDen !=
-            stRcAttr->stH264Avbr.fr32DstFrameRateDen) {
-      ret = RK_MPI_VENC_SetFps(VeChn, stRcAttr->stH264Avbr.fr32DstFrameRateNum,
-                               stRcAttr->stH264Avbr.fr32DstFrameRateDen,
-                               stRcAttr->stH264Avbr.u32SrcFrameRateNum,
-                               stRcAttr->stH264Avbr.u32SrcFrameRateDen);
-      if (ret)
-        return ret;
-    }
-    break;
-  case VENC_RC_MODE_MJPEGCBR:
-    if (g_venc_chns[VeChn]
-                .venc_attr.attr.stRcAttr.stMjpegCbr.u32SrcFrameRateNum !=
-            stRcAttr->stMjpegCbr.u32SrcFrameRateNum ||
-        g_venc_chns[VeChn]
-                .venc_attr.attr.stRcAttr.stMjpegCbr.u32SrcFrameRateDen !=
-            stRcAttr->stMjpegCbr.u32SrcFrameRateDen ||
-        g_venc_chns[VeChn]
-                .venc_attr.attr.stRcAttr.stMjpegCbr.fr32DstFrameRateNum !=
-            stRcAttr->stMjpegCbr.fr32DstFrameRateNum ||
-        g_venc_chns[VeChn]
-                .venc_attr.attr.stRcAttr.stMjpegCbr.fr32DstFrameRateDen !=
-            stRcAttr->stMjpegCbr.fr32DstFrameRateDen) {
-      ret = RK_MPI_VENC_SetFps(VeChn, stRcAttr->stMjpegCbr.fr32DstFrameRateNum,
-                               stRcAttr->stMjpegCbr.fr32DstFrameRateDen,
-                               stRcAttr->stMjpegCbr.u32SrcFrameRateNum,
-                               stRcAttr->stMjpegCbr.u32SrcFrameRateDen);
-      if (ret)
-        return ret;
-    }
-    break;
-  case VENC_RC_MODE_MJPEGVBR:
-    if (g_venc_chns[VeChn]
-                .venc_attr.attr.stRcAttr.stMjpegVbr.u32SrcFrameRateNum !=
-            stRcAttr->stMjpegVbr.u32SrcFrameRateNum ||
-        g_venc_chns[VeChn]
-                .venc_attr.attr.stRcAttr.stMjpegVbr.u32SrcFrameRateDen !=
-            stRcAttr->stMjpegVbr.u32SrcFrameRateDen ||
-        g_venc_chns[VeChn]
-                .venc_attr.attr.stRcAttr.stMjpegVbr.fr32DstFrameRateNum !=
-            stRcAttr->stMjpegVbr.fr32DstFrameRateNum ||
-        g_venc_chns[VeChn]
-                .venc_attr.attr.stRcAttr.stMjpegVbr.fr32DstFrameRateDen !=
-            stRcAttr->stMjpegVbr.fr32DstFrameRateDen) {
-      ret = RK_MPI_VENC_SetFps(VeChn, stRcAttr->stMjpegVbr.fr32DstFrameRateNum,
-                               stRcAttr->stMjpegVbr.fr32DstFrameRateDen,
-                               stRcAttr->stMjpegVbr.u32SrcFrameRateNum,
-                               stRcAttr->stMjpegVbr.u32SrcFrameRateDen);
-      if (ret)
-        return ret;
-    }
-    break;
-  case VENC_RC_MODE_H265CBR:
-    if (g_venc_chns[VeChn]
-                .venc_attr.attr.stRcAttr.stH265Cbr.u32SrcFrameRateNum !=
-            stRcAttr->stH265Cbr.u32SrcFrameRateNum ||
-        g_venc_chns[VeChn]
-                .venc_attr.attr.stRcAttr.stH265Cbr.u32SrcFrameRateDen !=
-            stRcAttr->stH265Cbr.u32SrcFrameRateDen ||
-        g_venc_chns[VeChn]
-                .venc_attr.attr.stRcAttr.stH265Cbr.fr32DstFrameRateNum !=
-            stRcAttr->stH265Cbr.fr32DstFrameRateNum ||
-        g_venc_chns[VeChn]
-                .venc_attr.attr.stRcAttr.stH265Cbr.fr32DstFrameRateDen !=
-            stRcAttr->stH265Cbr.fr32DstFrameRateDen) {
-      ret = RK_MPI_VENC_SetFps(VeChn, stRcAttr->stH265Cbr.fr32DstFrameRateNum,
-                               stRcAttr->stH265Cbr.fr32DstFrameRateDen,
-                               stRcAttr->stH265Cbr.u32SrcFrameRateNum,
-                               stRcAttr->stH265Cbr.u32SrcFrameRateDen);
-      if (ret)
-        return ret;
-    }
-    break;
-  case VENC_RC_MODE_H265VBR:
-    if (g_venc_chns[VeChn]
-                .venc_attr.attr.stRcAttr.stH265Vbr.u32SrcFrameRateNum !=
-            stRcAttr->stH265Vbr.u32SrcFrameRateNum ||
-        g_venc_chns[VeChn]
-                .venc_attr.attr.stRcAttr.stH265Vbr.u32SrcFrameRateDen !=
-            stRcAttr->stH265Vbr.u32SrcFrameRateDen ||
-        g_venc_chns[VeChn]
-                .venc_attr.attr.stRcAttr.stH265Vbr.fr32DstFrameRateNum !=
-            stRcAttr->stH265Vbr.fr32DstFrameRateNum ||
-        g_venc_chns[VeChn]
-                .venc_attr.attr.stRcAttr.stH265Vbr.fr32DstFrameRateDen !=
-            stRcAttr->stH265Vbr.fr32DstFrameRateDen) {
-      ret = RK_MPI_VENC_SetFps(VeChn, stRcAttr->stH265Vbr.fr32DstFrameRateNum,
-                               stRcAttr->stH265Vbr.fr32DstFrameRateDen,
-                               stRcAttr->stH265Vbr.u32SrcFrameRateNum,
-                               stRcAttr->stH265Vbr.u32SrcFrameRateDen);
-      if (ret)
-        return ret;
-    }
-    break;
-  case VENC_RC_MODE_H265AVBR:
-    if (g_venc_chns[VeChn]
-                .venc_attr.attr.stRcAttr.stH265Avbr.u32SrcFrameRateNum !=
-            stRcAttr->stH265Avbr.u32SrcFrameRateNum ||
-        g_venc_chns[VeChn]
-                .venc_attr.attr.stRcAttr.stH265Avbr.u32SrcFrameRateDen !=
-            stRcAttr->stH265Avbr.u32SrcFrameRateDen ||
-        g_venc_chns[VeChn]
-                .venc_attr.attr.stRcAttr.stH265Avbr.fr32DstFrameRateNum !=
-            stRcAttr->stH265Avbr.fr32DstFrameRateNum ||
-        g_venc_chns[VeChn]
-                .venc_attr.attr.stRcAttr.stH265Avbr.fr32DstFrameRateDen !=
-            stRcAttr->stH265Avbr.fr32DstFrameRateDen) {
-      ret = RK_MPI_VENC_SetFps(VeChn, stRcAttr->stH265Avbr.fr32DstFrameRateNum,
-                               stRcAttr->stH265Avbr.fr32DstFrameRateDen,
-                               stRcAttr->stH265Avbr.u32SrcFrameRateNum,
-                               stRcAttr->stH265Avbr.u32SrcFrameRateDen);
-      if (ret)
-        return ret;
-    }
-    break;
-  case VENC_RC_MODE_BUTT:
-    break;
-  }
-  return ret;
-}
-
-static RK_S32 RK_MPI_VENC_SetGopMode_If_Change(VENC_CHN VeChn,
-                                               VENC_GOP_ATTR_S *stGopAttr) {
-  RK_S32 ret = RK_ERR_SYS_OK;
-  if (g_venc_chns[VeChn].venc_attr.attr.stVencAttr.enType == RK_CODEC_TYPE_JPEG)
-    return ret;
-  if (stGopAttr->enGopMode !=
-          g_venc_chns[VeChn].venc_attr.attr.stGopAttr.enGopMode ||
-      stGopAttr->u32GopSize !=
-          g_venc_chns[VeChn].venc_attr.attr.stGopAttr.u32GopSize ||
-      stGopAttr->s32IPQpDelta !=
-          g_venc_chns[VeChn].venc_attr.attr.stGopAttr.s32IPQpDelta ||
-      stGopAttr->u32BgInterval !=
-          g_venc_chns[VeChn].venc_attr.attr.stGopAttr.u32BgInterval ||
-      stGopAttr->s32ViQpDelta !=
-          g_venc_chns[VeChn].venc_attr.attr.stGopAttr.s32ViQpDelta) {
-    ret = RK_MPI_VENC_SetGopMode(VeChn, stGopAttr);
-  }
-  return ret;
-}
-
 RK_S32 RK_MPI_VENC_SetVencChnAttr(VENC_CHN VeChn,
                                   VENC_CHN_ATTR_S *stVencChnAttr) {
   if (!stVencChnAttr)
     return RK_ERR_SYS_ILLEGAL_PARAM;
-
-  if ((VeChn < 0) || (VeChn >= VENC_MAX_CHN_NUM))
+  if (VeChn < 0 || VeChn >= VENC_MAX_CHN_NUM)
     return -RK_ERR_VENC_INVALID_CHNID;
 
-  RK_S32 ret = RK_ERR_SYS_OK;
-  // set venc other para
-  ret = RK_MPI_VENC_SetAvcProfile_If_Change(VeChn, &stVencChnAttr->stVencAttr);
-  if (ret)
-    return ret;
+  std::lock_guard<std::mutex> guard(g_venc_mtx);
+  auto &ch = g_venc_chns[VeChn];
+  if (ch.status < CHN_STATUS_OPEN)
+    return -RK_ERR_VENC_NOTREADY;
 
-  ret = RK_MPI_VENC_SetResolution_If_Change(VeChn, &stVencChnAttr->stVencAttr);
-  if (ret)
-    return ret;
+  const auto current = ch.venc_attr.attr;
+  const auto &old = current.stVencAttr;
+  const auto &v = stVencChnAttr->stVencAttr;
+  if (old.enType != v.enType || old.imageType != v.imageType)
+    return -RK_ERR_VENC_NOT_SUPPORT;
+  if (!ValidVencRotation(v.enRotation) ||
+      !ValidVencSize(v.u32PicWidth, v.u32PicHeight, v.u32VirWidth,
+                     v.u32VirHeight))
+    return -RK_ERR_VENC_ILLEGAL_PARAM;
 
-  ret = RK_MPI_VENC_SetRotation_If_Change(VeChn, &stVencChnAttr->stVencAttr);
-  if (ret)
-    return ret;
+  const bool video =
+      v.enType == RK_CODEC_TYPE_H264 || v.enType == RK_CODEC_TYPE_H265;
+  const bool resize =
+      v.u32PicWidth != old.u32PicWidth || v.u32PicHeight != old.u32PicHeight ||
+      v.u32VirWidth != old.u32VirWidth || v.u32VirHeight != old.u32VirHeight;
+  const bool rotate = old.enRotation != v.enRotation;
+  if ((resize && ch.venc_attr.bFullFunc) || (rotate && !video))
+    return -RK_ERR_VENC_NOT_SUPPORT;
+  const auto &rc = stVencChnAttr->stRcAttr;
+  const auto &gop = stVencChnAttr->stGopAttr;
+  const auto &prior = current.stGopAttr;
+  VencRates before = {}, after = {};
+  if (v.enType != RK_CODEC_TYPE_JPEG) {
+    if (!ValidVencMode(v.enType, rc.enRcMode))
+      return -RK_ERR_VENC_ILLEGAL_PARAM;
+    before = VencRates::Read(current.stRcAttr);
+    after = VencRates::Read(rc);
+    if ((after.bitrate != before.bitrate &&
+         (!after.bitrate || after.bitrate > INT_MAX)) ||
+        (!after.SameFps(before) &&
+         (!after.out_num || !after.out_den || after.out_num > 120 ||
+          after.out_den > 16 || after.in_num > 120 || after.in_den > 16 ||
+          (!after.in_num != !after.in_den))) ||
+        (video && after.gop != before.gop &&
+         (!after.gop || after.gop > 65536)) ||
+        (video && gop.enGopMode >= VENC_GOPMODE_BUTT))
+      return -RK_ERR_VENC_ILLEGAL_PARAM;
+  }
 
-  // set rc
-  ret = RK_MPI_VENC_SetRcMode_If_Change(VeChn, &stVencChnAttr->stRcAttr);
-  if (ret)
+  // Queue changes in order. Each helper updates its cache only when accepted.
+  int ret = 0;
+  if (v.enType == RK_CODEC_TYPE_H264 &&
+      (v.u32Profile != old.u32Profile ||
+       v.stAttrH264e.u32Level != old.stAttrH264e.u32Level))
+    ret = SetAvcProfileLocked(ch, v.u32Profile, v.stAttrH264e.u32Level);
+  if (!ret && resize)
+    ret = SetResolutionLocked(
+        ch, {v.u32PicWidth, v.u32PicHeight, v.u32VirWidth, v.u32VirHeight});
+  if (!ret && rotate)
+    ret = SetRotationLocked(ch, v.enRotation);
+  if (ret || v.enType == RK_CODEC_TYPE_JPEG)
     return ret;
-
-  ret = RK_MPI_VENC_SetBitrate_If_Change(VeChn, &stVencChnAttr->stRcAttr);
-  if (ret)
-    return ret;
-
-  ret = RK_MPI_VENC_SetFps_If_Change(VeChn, &stVencChnAttr->stRcAttr);
-  if (ret)
-    return ret;
-
-  // set gop
-  ret = RK_MPI_VENC_SetGopMode_If_Change(VeChn, &stVencChnAttr->stGopAttr);
-  if (ret)
-    return ret;
-
+  if (rc.enRcMode != current.stRcAttr.enRcMode)
+    ret = SetRcModeLocked(ch, rc.enRcMode);
+  if (!ret && after.bitrate != before.bitrate) {
+    const bool ceiling = VencUsesMaxRate(rc.enRcMode);
+    ret = SetBitrateLocked(ch, ceiling ? 0 : after.bitrate, 0,
+                           ceiling ? after.bitrate : 0);
+  }
+  if (!ret && !after.SameFps(before))
+    ret = SetFpsLocked(ch, after.out_num, after.out_den, after.in_num,
+                       after.in_den);
+  if (!ret && video && after.gop != before.gop)
+    ret = SetGopLocked(ch, after.gop);
+  if (!ret && video &&
+      (gop.enGopMode != prior.enGopMode || gop.u32GopSize != prior.u32GopSize ||
+       gop.s32IPQpDelta != prior.s32IPQpDelta ||
+       gop.u32BgInterval != prior.u32BgInterval ||
+       gop.s32ViQpDelta != prior.s32ViQpDelta))
+    ret = SetGopModeLocked(ch, &gop);
   return ret;
 }
 
@@ -3513,30 +3212,30 @@ RK_S32 RK_MPI_VENC_SetChnParam(VENC_CHN VeChn,
 
   if ((VeChn < 0) || (VeChn >= VENC_MAX_CHN_NUM))
     return -RK_ERR_VENC_INVALID_CHNID;
-  g_venc_mtx.lock();
-  if (g_venc_chns[VeChn].status == CHN_STATUS_CLOSED) {
-    g_venc_mtx.unlock();
+  std::lock_guard<std::mutex> guard(g_venc_mtx);
+  auto &ch = g_venc_chns[VeChn];
+  if (ch.status < CHN_STATUS_OPEN)
     return -RK_ERR_VENC_UNEXIST;
-  }
-  memcpy(&g_venc_chns[VeChn].venc_attr.param, stVencChnParam,
-         sizeof(VENC_CHN_PARAM_S));
-  VideoResolutionCfg vid_cfg;
-  vid_cfg.width = g_venc_chns[VeChn].venc_attr.attr.stVencAttr.u32PicWidth;
-  vid_cfg.height = g_venc_chns[VeChn].venc_attr.attr.stVencAttr.u32PicHeight;
-  vid_cfg.vir_width = g_venc_chns[VeChn].venc_attr.attr.stVencAttr.u32VirWidth;
-  vid_cfg.vir_height =
-      g_venc_chns[VeChn].venc_attr.attr.stVencAttr.u32VirHeight;
-  vid_cfg.x = stVencChnParam->stCropCfg.stRect.s32X;
-  vid_cfg.y = stVencChnParam->stCropCfg.stRect.s32Y;
-  vid_cfg.w = stVencChnParam->stCropCfg.stRect.u32Width;
-  vid_cfg.h = stVencChnParam->stCropCfg.stRect.u32Height;
-  int ret =
-      video_encoder_set_resolution(g_venc_chns[VeChn].rkmedia_flow, &vid_cfg);
-  if (ret) {
-    g_venc_mtx.unlock();
+  const auto &v = ch.venc_attr.attr.stVencAttr;
+  const auto &crop = stVencChnParam->stCropCfg;
+  const auto &r = crop.stRect;
+  if (crop.bEnable &&
+      (r.s32X < 0 || r.s32Y < 0 || !r.u32Width || !r.u32Height ||
+       uint64_t(r.s32X) + r.u32Width > v.u32PicWidth ||
+       uint64_t(r.s32Y) + r.u32Height > v.u32PicHeight))
+    return -RK_ERR_VENC_ILLEGAL_PARAM;
+  VideoResolutionCfg cfg = {};
+  cfg.width = v.u32PicWidth;
+  cfg.height = v.u32PicHeight;
+  cfg.vir_width = v.u32VirWidth;
+  cfg.vir_height = v.u32VirHeight;
+  cfg.x = crop.bEnable ? r.s32X : 0;
+  cfg.y = crop.bEnable ? r.s32Y : 0;
+  cfg.w = crop.bEnable ? r.u32Width : v.u32PicWidth;
+  cfg.h = crop.bEnable ? r.u32Height : v.u32PicHeight;
+  if (video_encoder_set_resolution(ch.rkmedia_flow, &cfg))
     return -RK_ERR_VENC_BUSY;
-  }
-  g_venc_mtx.unlock();
+  ch.venc_attr.param = *stVencChnParam;
   return RK_ERR_SYS_OK;
 }
 
@@ -3546,10 +3245,11 @@ RK_S32 RK_MPI_VENC_GetChnParam(VENC_CHN VeChn,
     return RK_ERR_SYS_ILLEGAL_PARAM;
   if ((VeChn < 0) || (VeChn >= VENC_MAX_CHN_NUM))
     return -RK_ERR_VENC_INVALID_CHNID;
-  g_venc_mtx.lock();
+  std::lock_guard<std::mutex> guard(g_venc_mtx);
+  if (g_venc_chns[VeChn].status < CHN_STATUS_OPEN)
+    return -RK_ERR_VENC_NOTREADY;
   memcpy(stVencChnParam, &g_venc_chns[VeChn].venc_attr.param,
          sizeof(VENC_CHN_PARAM_S));
-  g_venc_mtx.unlock();
   return RK_ERR_SYS_OK;
 }
 
@@ -3558,13 +3258,12 @@ RK_S32 RK_MPI_VENC_GetRcParam(VENC_CHN VeChn, VENC_RC_PARAM_S *pstRcParam) {
     return RK_ERR_SYS_ILLEGAL_PARAM;
   if ((VeChn < 0) || (VeChn >= VENC_MAX_CHN_NUM))
     return -RK_ERR_VENC_INVALID_CHNID;
+  std::lock_guard<std::mutex> guard(g_venc_mtx);
   if (g_venc_chns[VeChn].status < CHN_STATUS_OPEN)
     return -RK_ERR_VENC_NOTREADY;
 
-  g_venc_mtx.lock();
   memcpy(pstRcParam, &g_venc_chns[VeChn].venc_attr.stRcPara,
          sizeof(VENC_RC_PARAM_S));
-  g_venc_mtx.unlock();
 
   return RK_ERR_SYS_OK;
 }
@@ -3573,12 +3272,13 @@ RK_S32 RK_MPI_VENC_SetRcParam(VENC_CHN VeChn,
                               const VENC_RC_PARAM_S *pstRcParam) {
   if ((VeChn < 0) || (VeChn >= VENC_MAX_CHN_NUM))
     return -RK_ERR_VENC_INVALID_CHNID;
+  std::lock_guard<std::mutex> guard(g_venc_mtx);
   if (g_venc_chns[VeChn].status < CHN_STATUS_OPEN)
     return -RK_ERR_VENC_NOTREADY;
 
-  g_venc_mtx.lock();
-
-  VideoEncoderQp stVencQp;
+  if (!pstRcParam)
+    return -RK_ERR_VENC_NULL_PTR;
+  VideoEncoderQp stVencQp = {};
 
   memcpy(stVencQp.thrd_i, pstRcParam->u32ThrdI,
          RC_TEXTURE_THR_SIZE * sizeof(RK_U32));
@@ -3603,17 +3303,14 @@ RK_S32 RK_MPI_VENC_SetRcParam(VENC_CHN VeChn,
     stVencQp.qp_max_i = pstRcParam->stParamH265.u32MaxIQp;
     stVencQp.qp_min_i = pstRcParam->stParamH265.u32MinIQp;
     break;
-  case RK_CODEC_TYPE_JPEG:
-    break;
   default:
-    break;
+    return -RK_ERR_VENC_NOT_SUPPORT;
   }
   int ret = video_encoder_set_qp(g_venc_chns[VeChn].rkmedia_flow, stVencQp);
   if (!ret) {
     memcpy(&g_venc_chns[VeChn].venc_attr.stRcPara, pstRcParam,
            sizeof(VENC_RC_PARAM_S));
   }
-  g_venc_mtx.unlock();
   return ret;
 }
 
@@ -3621,6 +3318,7 @@ RK_S32 RK_MPI_VENC_SetJpegParam(VENC_CHN VeChn,
                                 const VENC_JPEG_PARAM_S *pstJpegParam) {
   if ((VeChn < 0) || (VeChn >= VENC_MAX_CHN_NUM))
     return -RK_ERR_VENC_INVALID_CHNID;
+  std::lock_guard<std::mutex> guard(g_venc_mtx);
 
   if (!pstJpegParam)
     return -RK_ERR_VENC_NULL_PTR;
@@ -3646,315 +3344,77 @@ RK_S32 RK_MPI_VENC_SetJpegParam(VENC_CHN VeChn,
 }
 
 RK_S32 RK_MPI_VENC_SetRcMode(VENC_CHN VeChn, VENC_RC_MODE_E RcMode) {
-  RK_S32 ret = 0;
-  const RK_CHAR *key_value = NULL;
-
   if ((VeChn < 0) || (VeChn >= VENC_MAX_CHN_NUM))
     return -RK_ERR_VENC_INVALID_CHNID;
+  std::lock_guard<std::mutex> guard(g_venc_mtx);
   if (g_venc_chns[VeChn].status < CHN_STATUS_OPEN)
     return -RK_ERR_VENC_NOTREADY;
-
-  switch (RcMode) {
-  case VENC_RC_MODE_H264CBR:
-  case VENC_RC_MODE_MJPEGCBR:
-  case VENC_RC_MODE_H265CBR:
-    key_value = KEY_CBR;
-    break;
-  case VENC_RC_MODE_H264VBR:
-  case VENC_RC_MODE_H265VBR:
-  case VENC_RC_MODE_MJPEGVBR:
-    key_value = KEY_VBR;
-    break;
-  case VENC_RC_MODE_H264AVBR:
-  case VENC_RC_MODE_H265AVBR:
-    key_value = KEY_AVBR;
-    break;
-  default:
-    break;
-  }
-
-  if (!key_value)
-    return -RK_ERR_VENC_NOT_SUPPORT;
-
-  g_venc_mtx.lock();
-  if (g_venc_chns[VeChn].rkmedia_flow) {
-    ret = video_encoder_set_rc_mode(g_venc_chns[VeChn].rkmedia_flow, key_value);
-    ret = ret ? -RK_ERR_VENC_ILLEGAL_PARAM : RK_ERR_SYS_OK;
-  } else {
-    ret = -RK_ERR_VENC_NOTREADY;
-  }
-  if (!ret) {
-    g_venc_chns[VeChn].venc_attr.attr.stRcAttr.enRcMode = RcMode;
-  }
-  g_venc_mtx.unlock();
-
-  return ret;
+  return SetRcModeLocked(g_venc_chns[VeChn], RcMode);
 }
 
 RK_S32 RK_MPI_VENC_SetRcQuality(VENC_CHN VeChn, VENC_RC_QUALITY_E RcQuality) {
   if ((VeChn < 0) || (VeChn >= VENC_MAX_CHN_NUM))
     return -RK_ERR_VENC_INVALID_CHNID;
+  std::lock_guard<std::mutex> guard(g_venc_mtx);
   if (g_venc_chns[VeChn].status < CHN_STATUS_OPEN)
     return -RK_ERR_VENC_NOTREADY;
 
-  g_venc_mtx.lock();
-  switch (RcQuality) {
-  case VENC_RC_QUALITY_HIGHEST:
-    video_encoder_set_rc_quality(g_venc_chns[VeChn].rkmedia_flow, KEY_HIGHEST);
-    break;
-  case VENC_RC_QUALITY_HIGHER:
-    video_encoder_set_rc_quality(g_venc_chns[VeChn].rkmedia_flow, KEY_HIGHER);
-    break;
-  case VENC_RC_QUALITY_HIGH:
-    video_encoder_set_rc_quality(g_venc_chns[VeChn].rkmedia_flow, KEY_HIGH);
-    break;
-  case VENC_RC_QUALITY_MEDIUM:
-    video_encoder_set_rc_quality(g_venc_chns[VeChn].rkmedia_flow, KEY_MEDIUM);
-    break;
-  case VENC_RC_QUALITY_LOW:
-    video_encoder_set_rc_quality(g_venc_chns[VeChn].rkmedia_flow, KEY_LOW);
-    break;
-  case VENC_RC_QUALITY_LOWER:
-    video_encoder_set_rc_quality(g_venc_chns[VeChn].rkmedia_flow, KEY_LOWER);
-    break;
-  case VENC_RC_QUALITY_LOWEST:
-    video_encoder_set_rc_quality(g_venc_chns[VeChn].rkmedia_flow, KEY_LOWEST);
-    break;
-  default:
-    break;
-  }
-  g_venc_mtx.unlock();
-  return RK_ERR_SYS_OK;
+  static const char *const keys[] = {KEY_HIGHEST, KEY_HIGHER, KEY_HIGH,
+                                     KEY_MEDIUM,  KEY_LOW,    KEY_LOWER,
+                                     KEY_LOWEST};
+  if (static_cast<unsigned>(RcQuality) >= VENC_RC_QUALITY_BUTT)
+    return -RK_ERR_VENC_ILLEGAL_PARAM;
+  return video_encoder_set_rc_quality(g_venc_chns[VeChn].rkmedia_flow,
+                                      keys[RcQuality]);
 }
 
 RK_S32 RK_MPI_VENC_SetBitrate(VENC_CHN VeChn, RK_U32 u32BitRate,
                               RK_U32 u32MinBitRate, RK_U32 u32MaxBitRate) {
   if ((VeChn < 0) || (VeChn >= VENC_MAX_CHN_NUM))
     return -RK_ERR_VENC_INVALID_CHNID;
+  std::lock_guard<std::mutex> guard(g_venc_mtx);
   if (g_venc_chns[VeChn].status < CHN_STATUS_OPEN)
     return -RK_ERR_VENC_NOTREADY;
-
-  g_venc_mtx.lock();
-  std::shared_ptr<easymedia::Flow> target_flow;
-  if (!g_venc_chns[VeChn].rkmedia_flow_list.empty())
-    target_flow = g_venc_chns[VeChn].rkmedia_flow_list.back();
-  else if (g_venc_chns[VeChn].rkmedia_flow)
-    target_flow = g_venc_chns[VeChn].rkmedia_flow;
-  int ret = video_encoder_set_bps(target_flow, u32BitRate, u32MinBitRate,
-                                  u32MaxBitRate);
-  if (!ret) {
-    switch (g_venc_chns[VeChn].venc_attr.attr.stRcAttr.enRcMode) {
-    case VENC_RC_MODE_H264CBR:
-      g_venc_chns[VeChn].venc_attr.attr.stRcAttr.stH264Cbr.u32BitRate =
-          u32BitRate;
-      break;
-    case VENC_RC_MODE_H264VBR:
-      g_venc_chns[VeChn].venc_attr.attr.stRcAttr.stH264Vbr.u32MaxBitRate =
-          u32MaxBitRate;
-      break;
-    case VENC_RC_MODE_H264AVBR:
-      g_venc_chns[VeChn].venc_attr.attr.stRcAttr.stH264Avbr.u32MaxBitRate =
-          u32MaxBitRate;
-      break;
-    case VENC_RC_MODE_MJPEGCBR:
-      g_venc_chns[VeChn].venc_attr.attr.stRcAttr.stMjpegCbr.u32BitRate =
-          u32BitRate;
-      break;
-    case VENC_RC_MODE_MJPEGVBR:
-      g_venc_chns[VeChn].venc_attr.attr.stRcAttr.stMjpegVbr.u32BitRate =
-          u32BitRate;
-      break;
-    case VENC_RC_MODE_H265CBR:
-      g_venc_chns[VeChn].venc_attr.attr.stRcAttr.stH265Cbr.u32BitRate =
-          u32BitRate;
-      break;
-    case VENC_RC_MODE_H265VBR:
-      g_venc_chns[VeChn].venc_attr.attr.stRcAttr.stH265Vbr.u32MaxBitRate =
-          u32MaxBitRate;
-      break;
-    case VENC_RC_MODE_H265AVBR:
-      g_venc_chns[VeChn].venc_attr.attr.stRcAttr.stH265Avbr.u32MaxBitRate =
-          u32MaxBitRate;
-      break;
-    case VENC_RC_MODE_BUTT:
-      break;
-    }
-  }
-  g_venc_mtx.unlock();
-  return RK_ERR_SYS_OK;
+  return SetBitrateLocked(g_venc_chns[VeChn], u32BitRate, u32MinBitRate,
+                          u32MaxBitRate);
 }
 
 RK_S32 RK_MPI_VENC_RequestIDR(VENC_CHN VeChn, RK_BOOL bInstant _UNUSED) {
   if ((VeChn < 0) || (VeChn >= VENC_MAX_CHN_NUM))
     return -RK_ERR_VENC_INVALID_CHNID;
+  std::lock_guard<std::mutex> guard(g_venc_mtx);
   if (g_venc_chns[VeChn].status < CHN_STATUS_OPEN)
     return -RK_ERR_VENC_NOTREADY;
 
-  g_venc_mtx.lock();
-  video_encoder_force_idr(g_venc_chns[VeChn].rkmedia_flow);
-
-  g_venc_mtx.unlock();
-  return RK_ERR_SYS_OK;
+  return video_encoder_force_idr(g_venc_chns[VeChn].rkmedia_flow);
 }
 
 RK_S32 RK_MPI_VENC_SetFps(VENC_CHN VeChn, RK_U8 u8OutNum, RK_U8 u8OutDen,
                           RK_U8 u8InNum, RK_U8 u8InDen) {
   if ((VeChn < 0) || (VeChn >= VENC_MAX_CHN_NUM))
     return -RK_ERR_VENC_INVALID_CHNID;
+  std::lock_guard<std::mutex> guard(g_venc_mtx);
   if (g_venc_chns[VeChn].status < CHN_STATUS_OPEN)
     return -RK_ERR_VENC_NOTREADY;
-
-  g_venc_mtx.lock();
-  int ret = video_encoder_set_fps(g_venc_chns[VeChn].rkmedia_flow, u8OutNum,
-                                  u8OutDen, u8InNum, u8InDen);
-  if (!ret) {
-    switch (g_venc_chns[VeChn].venc_attr.attr.stRcAttr.enRcMode) {
-    case VENC_RC_MODE_H264CBR:
-      g_venc_chns[VeChn].venc_attr.attr.stRcAttr.stH264Cbr.u32SrcFrameRateNum =
-          u8InNum;
-      g_venc_chns[VeChn].venc_attr.attr.stRcAttr.stH264Cbr.u32SrcFrameRateDen =
-          u8InDen;
-      g_venc_chns[VeChn].venc_attr.attr.stRcAttr.stH264Cbr.fr32DstFrameRateNum =
-          u8OutNum;
-      g_venc_chns[VeChn].venc_attr.attr.stRcAttr.stH264Cbr.fr32DstFrameRateDen =
-          u8OutDen;
-      break;
-    case VENC_RC_MODE_H264VBR:
-      g_venc_chns[VeChn].venc_attr.attr.stRcAttr.stH264Vbr.u32SrcFrameRateNum =
-          u8InNum;
-      g_venc_chns[VeChn].venc_attr.attr.stRcAttr.stH264Vbr.u32SrcFrameRateDen =
-          u8InDen;
-      g_venc_chns[VeChn].venc_attr.attr.stRcAttr.stH264Vbr.fr32DstFrameRateNum =
-          u8OutNum;
-      g_venc_chns[VeChn].venc_attr.attr.stRcAttr.stH264Vbr.fr32DstFrameRateDen =
-          u8OutDen;
-      break;
-    case VENC_RC_MODE_H264AVBR:
-      g_venc_chns[VeChn].venc_attr.attr.stRcAttr.stH264Avbr.u32SrcFrameRateNum =
-          u8InNum;
-      g_venc_chns[VeChn].venc_attr.attr.stRcAttr.stH264Avbr.u32SrcFrameRateDen =
-          u8InDen;
-      g_venc_chns[VeChn]
-          .venc_attr.attr.stRcAttr.stH264Avbr.fr32DstFrameRateNum = u8OutNum;
-      g_venc_chns[VeChn]
-          .venc_attr.attr.stRcAttr.stH264Avbr.fr32DstFrameRateDen = u8OutDen;
-      break;
-    case VENC_RC_MODE_MJPEGCBR:
-      g_venc_chns[VeChn].venc_attr.attr.stRcAttr.stMjpegCbr.u32SrcFrameRateNum =
-          u8InNum;
-      g_venc_chns[VeChn].venc_attr.attr.stRcAttr.stMjpegCbr.u32SrcFrameRateDen =
-          u8InDen;
-      g_venc_chns[VeChn]
-          .venc_attr.attr.stRcAttr.stMjpegCbr.fr32DstFrameRateNum = u8OutNum;
-      g_venc_chns[VeChn]
-          .venc_attr.attr.stRcAttr.stMjpegCbr.fr32DstFrameRateDen = u8OutDen;
-      break;
-    case VENC_RC_MODE_MJPEGVBR:
-      g_venc_chns[VeChn].venc_attr.attr.stRcAttr.stMjpegVbr.u32SrcFrameRateNum =
-          u8InNum;
-      g_venc_chns[VeChn].venc_attr.attr.stRcAttr.stMjpegVbr.u32SrcFrameRateDen =
-          u8InDen;
-      g_venc_chns[VeChn]
-          .venc_attr.attr.stRcAttr.stMjpegVbr.fr32DstFrameRateNum = u8OutNum;
-      g_venc_chns[VeChn]
-          .venc_attr.attr.stRcAttr.stMjpegVbr.fr32DstFrameRateDen = u8OutDen;
-      break;
-    case VENC_RC_MODE_H265CBR:
-      g_venc_chns[VeChn].venc_attr.attr.stRcAttr.stH265Cbr.u32SrcFrameRateNum =
-          u8InNum;
-      g_venc_chns[VeChn].venc_attr.attr.stRcAttr.stH265Cbr.u32SrcFrameRateDen =
-          u8InDen;
-      g_venc_chns[VeChn].venc_attr.attr.stRcAttr.stH265Cbr.fr32DstFrameRateNum =
-          u8OutNum;
-      g_venc_chns[VeChn].venc_attr.attr.stRcAttr.stH265Cbr.fr32DstFrameRateDen =
-          u8OutDen;
-      break;
-    case VENC_RC_MODE_H265VBR:
-      g_venc_chns[VeChn].venc_attr.attr.stRcAttr.stH265Vbr.u32SrcFrameRateNum =
-          u8InNum;
-      g_venc_chns[VeChn].venc_attr.attr.stRcAttr.stH265Vbr.u32SrcFrameRateDen =
-          u8InDen;
-      g_venc_chns[VeChn].venc_attr.attr.stRcAttr.stH265Vbr.fr32DstFrameRateNum =
-          u8OutNum;
-      g_venc_chns[VeChn].venc_attr.attr.stRcAttr.stH265Vbr.fr32DstFrameRateDen =
-          u8OutDen;
-      break;
-    case VENC_RC_MODE_H265AVBR:
-      g_venc_chns[VeChn].venc_attr.attr.stRcAttr.stH265Avbr.u32SrcFrameRateNum =
-          u8InNum;
-      g_venc_chns[VeChn].venc_attr.attr.stRcAttr.stH265Avbr.u32SrcFrameRateDen =
-          u8InDen;
-      g_venc_chns[VeChn]
-          .venc_attr.attr.stRcAttr.stH265Avbr.fr32DstFrameRateNum = u8OutNum;
-      g_venc_chns[VeChn]
-          .venc_attr.attr.stRcAttr.stH265Avbr.fr32DstFrameRateDen = u8OutDen;
-      break;
-    case VENC_RC_MODE_BUTT:
-      break;
-    }
-  }
-  g_venc_mtx.unlock();
-  return RK_ERR_SYS_OK;
+  return SetFpsLocked(g_venc_chns[VeChn], u8OutNum, u8OutDen, u8InNum, u8InDen);
 }
 RK_S32 RK_MPI_VENC_SetGop(VENC_CHN VeChn, RK_U32 u32Gop) {
   if ((VeChn < 0) || (VeChn >= VENC_MAX_CHN_NUM))
     return -RK_ERR_VENC_INVALID_CHNID;
+  std::lock_guard<std::mutex> guard(g_venc_mtx);
   if (g_venc_chns[VeChn].status < CHN_STATUS_OPEN)
     return -RK_ERR_VENC_NOTREADY;
-
-  g_venc_mtx.lock();
-  int ret = video_encoder_set_gop_size(g_venc_chns[VeChn].rkmedia_flow, u32Gop);
-  if (!ret) {
-    g_venc_chns[VeChn].venc_attr.attr.stGopAttr.u32GopSize = u32Gop;
-    switch (g_venc_chns[VeChn].venc_attr.attr.stRcAttr.enRcMode) {
-    case VENC_RC_MODE_H264CBR:
-      g_venc_chns[VeChn].venc_attr.attr.stRcAttr.stH264Cbr.u32Gop = u32Gop;
-      break;
-    case VENC_RC_MODE_H264VBR:
-      g_venc_chns[VeChn].venc_attr.attr.stRcAttr.stH264Vbr.u32Gop = u32Gop;
-      break;
-    case VENC_RC_MODE_H264AVBR:
-      g_venc_chns[VeChn].venc_attr.attr.stRcAttr.stH264Vbr.u32Gop = u32Gop;
-      break;
-    case VENC_RC_MODE_MJPEGCBR:
-      break;
-    case VENC_RC_MODE_MJPEGVBR:
-      break;
-    case VENC_RC_MODE_H265CBR:
-      g_venc_chns[VeChn].venc_attr.attr.stRcAttr.stH265Cbr.u32Gop = u32Gop;
-      break;
-    case VENC_RC_MODE_H265VBR:
-      g_venc_chns[VeChn].venc_attr.attr.stRcAttr.stH265Vbr.u32Gop = u32Gop;
-      break;
-    case VENC_RC_MODE_H265AVBR:
-      g_venc_chns[VeChn].venc_attr.attr.stRcAttr.stH265Avbr.u32Gop = u32Gop;
-      break;
-    case VENC_RC_MODE_BUTT:
-      break;
-    }
-  }
-  g_venc_mtx.unlock();
-  return RK_ERR_SYS_OK;
+  return SetGopLocked(g_venc_chns[VeChn], u32Gop);
 }
 
 RK_S32 RK_MPI_VENC_SetAvcProfile(VENC_CHN VeChn, RK_U32 u32Profile,
                                  RK_U32 u32Level) {
   if ((VeChn < 0) || (VeChn >= VENC_MAX_CHN_NUM))
     return -RK_ERR_VENC_INVALID_CHNID;
+  std::lock_guard<std::mutex> guard(g_venc_mtx);
   if (g_venc_chns[VeChn].status < CHN_STATUS_OPEN)
     return -RK_ERR_VENC_NOTREADY;
-  if (g_venc_chns[VeChn].venc_attr.attr.stVencAttr.enType != RK_CODEC_TYPE_H264)
-    return -RK_ERR_VENC_NOT_SUPPORT;
-  g_venc_mtx.lock();
-  int ret = video_encoder_set_avc_profile(g_venc_chns[VeChn].rkmedia_flow,
-                                          u32Profile, u32Level);
-  if (!ret) {
-    g_venc_chns[VeChn].venc_attr.attr.stVencAttr.u32Profile = u32Profile;
-    g_venc_chns[VeChn].venc_attr.attr.stVencAttr.stAttrH264e.u32Level =
-        u32Level;
-  }
-  g_venc_mtx.unlock();
-  return ret;
+  return SetAvcProfileLocked(g_venc_chns[VeChn], u32Profile, u32Level);
 }
 
 RK_S32 RK_MPI_VENC_InsertUserData(VENC_CHN VeChn, RK_U8 *pu8Data,
@@ -3962,14 +3422,14 @@ RK_S32 RK_MPI_VENC_InsertUserData(VENC_CHN VeChn, RK_U8 *pu8Data,
 
   if ((VeChn < 0) || (VeChn >= VENC_MAX_CHN_NUM))
     return -RK_ERR_VENC_INVALID_CHNID;
+  std::lock_guard<std::mutex> guard(g_venc_mtx);
   if (g_venc_chns[VeChn].status < CHN_STATUS_OPEN)
     return -RK_ERR_VENC_NOTREADY;
 
-  g_venc_mtx.lock();
-  video_encoder_set_userdata(g_venc_chns[VeChn].rkmedia_flow, pu8Data, u32Len);
-
-  g_venc_mtx.unlock();
-  return RK_ERR_SYS_OK;
+  if (u32Len > INT_MAX)
+    return -RK_ERR_VENC_ILLEGAL_PARAM;
+  return video_encoder_set_userdata(g_venc_chns[VeChn].rkmedia_flow, pu8Data,
+                                    static_cast<int>(u32Len));
 }
 
 RK_S32 RK_MPI_VENC_GetRoiAttr(VENC_CHN VeChn, VENC_ROI_ATTR_S *pstRoiAttr,
@@ -3978,15 +3438,14 @@ RK_S32 RK_MPI_VENC_GetRoiAttr(VENC_CHN VeChn, VENC_ROI_ATTR_S *pstRoiAttr,
     return RK_ERR_SYS_ILLEGAL_PARAM;
   if ((VeChn < 0) || (VeChn >= VENC_MAX_CHN_NUM))
     return -RK_ERR_VENC_INVALID_CHNID;
+  std::lock_guard<std::mutex> guard(g_venc_mtx);
   if (g_venc_chns[VeChn].status < CHN_STATUS_OPEN)
     return -RK_ERR_VENC_NOTREADY;
   if (roi_index < 0 || roi_index > 7)
     return -RK_ERR_VENC_ILLEGAL_PARAM;
 
-  g_venc_mtx.lock();
   memcpy(pstRoiAttr, &g_venc_chns[VeChn].venc_attr.astRoiAttr[roi_index],
          sizeof(VENC_ROI_ATTR_S));
-  g_venc_mtx.unlock();
 
   return RK_ERR_SYS_OK;
 }
@@ -3997,6 +3456,7 @@ RK_S32 RK_MPI_VENC_SetRoiAttr(VENC_CHN VeChn, const VENC_ROI_ATTR_S *pstRoiAttr,
 
   if ((VeChn < 0) || (VeChn >= VENC_MAX_CHN_NUM))
     return -RK_ERR_VENC_INVALID_CHNID;
+  std::lock_guard<std::mutex> guard(g_venc_mtx);
   if (g_venc_chns[VeChn].status < CHN_STATUS_OPEN)
     return -RK_ERR_VENC_NOTREADY;
   if (region_cnt < 0 || region_cnt > 8 ||
@@ -4007,58 +3467,45 @@ RK_S32 RK_MPI_VENC_SetRoiAttr(VENC_CHN VeChn, const VENC_ROI_ATTR_S *pstRoiAttr,
       g_venc_chns[VeChn].venc_attr.attr.stVencAttr.enType != RK_CODEC_TYPE_H265)
     return -RK_ERR_VENC_NOT_PERM;
 
-  int img_width;
-  int img_height;
-  int x_offset = 0;
-  int y_offset = 0;
-  int valid_rgn_cnt = 0;
+  auto &ch = g_venc_chns[VeChn];
+  const auto &v = ch.venc_attr.attr.stVencAttr;
+  const auto &crop = ch.venc_attr.param.stCropCfg;
+  RK_U32 width = crop.bEnable ? crop.stRect.u32Width : v.u32PicWidth;
+  RK_U32 height = crop.bEnable ? crop.stRect.u32Height : v.u32PicHeight;
+  if (v.enRotation == VENC_ROTATION_90 || v.enRotation == VENC_ROTATION_270)
+    std::swap(width, height);
+
+  VENC_ROI_ATTR_S updated[8] = {};
   EncROIRegion regions[8] = {};
-
-  if ((g_venc_chns[VeChn].venc_attr.attr.stVencAttr.enRotation ==
-       VENC_ROTATION_90) ||
-      (g_venc_chns[VeChn].venc_attr.attr.stVencAttr.enRotation ==
-       VENC_ROTATION_270)) {
-    img_width = g_venc_chns[VeChn].venc_attr.attr.stVencAttr.u32PicHeight;
-    img_height = g_venc_chns[VeChn].venc_attr.attr.stVencAttr.u32PicWidth;
-  } else {
-    img_width = g_venc_chns[VeChn].venc_attr.attr.stVencAttr.u32PicWidth;
-    img_height = g_venc_chns[VeChn].venc_attr.attr.stVencAttr.u32PicHeight;
-  }
-
-  // cfg regions with args
-  for (int i = 0; i < region_cnt; i++) {
-    if (!pstRoiAttr[i].bEnable)
+  int count = 0;
+  for (int i = 0; i < region_cnt; ++i) {
+    const auto &roi = pstRoiAttr[i];
+    if (!roi.bEnable)
       continue;
-
-    regions[valid_rgn_cnt].x = pstRoiAttr[i].stRect.s32X;
-    regions[valid_rgn_cnt].y = pstRoiAttr[i].stRect.s32Y;
-    regions[valid_rgn_cnt].w = pstRoiAttr[i].stRect.u32Width;
-    regions[valid_rgn_cnt].h = pstRoiAttr[i].stRect.u32Height;
-    regions[valid_rgn_cnt].intra = pstRoiAttr[i].bIntra;
-    regions[valid_rgn_cnt].abs_qp_en = pstRoiAttr[i].bAbsQp;
-    regions[valid_rgn_cnt].qp_area_idx = pstRoiAttr[i].u32Index;
-    regions[valid_rgn_cnt].quality = pstRoiAttr[i].s32Qp;
-    regions[valid_rgn_cnt].area_map_en = 1;
-
-    x_offset = pstRoiAttr[i].stRect.s32X + pstRoiAttr[i].stRect.u32Width;
-    y_offset = pstRoiAttr[i].stRect.s32Y + pstRoiAttr[i].stRect.u32Height;
-    if ((x_offset > img_width) || (y_offset > img_height))
+    const auto &r = roi.stRect;
+    if (roi.u32Index >= 8 || updated[roi.u32Index].bEnable ||
+        roi.s32Qp < (roi.bAbsQp ? 0 : -51) || roi.s32Qp > 51 || r.s32X < 0 ||
+        r.s32Y < 0 || r.s32X > UINT16_MAX || r.s32Y > UINT16_MAX ||
+        !r.u32Width || !r.u32Height || r.u32Width > UINT16_MAX ||
+        r.u32Height > UINT16_MAX || uint64_t(r.s32X) + r.u32Width > width ||
+        uint64_t(r.s32Y) + r.u32Height > height)
       return -RK_ERR_VENC_ILLEGAL_PARAM;
 
-    valid_rgn_cnt++;
+    updated[roi.u32Index] = roi;
+    auto &region = regions[count++];
+    region.x = r.s32X;
+    region.y = r.s32Y;
+    region.w = r.u32Width;
+    region.h = r.u32Height;
+    region.intra = roi.bIntra;
+    region.abs_qp_en = roi.bAbsQp;
+    region.qp_area_idx = roi.u32Index;
+    region.quality = roi.s32Qp;
+    region.area_map_en = 1;
   }
-
-  g_venc_mtx.lock();
-  ret = video_encoder_set_roi_regions(g_venc_chns[VeChn].rkmedia_flow, regions,
-                                      valid_rgn_cnt);
-  if (!ret) {
-    for (int i = 0; i < region_cnt; i++) {
-      memcpy(&g_venc_chns[VeChn].venc_attr.astRoiAttr[i], &pstRoiAttr[i],
-             sizeof(VENC_ROI_ATTR_S));
-    }
-  }
-  g_venc_mtx.unlock();
-
+  ret = video_encoder_set_roi_regions(ch.rkmedia_flow, regions, count);
+  if (!ret)
+    memcpy(ch.venc_attr.astRoiAttr, updated, sizeof(updated));
   return ret ? -RK_ERR_VENC_NOTREADY : RK_ERR_SYS_OK;
 }
 
@@ -4066,122 +3513,74 @@ RK_S32 RK_MPI_VENC_SetResolution(VENC_CHN VeChn,
                                  VENC_RESOLUTION_PARAM_S stResolutionParam) {
   if ((VeChn < 0) || (VeChn >= VENC_MAX_CHN_NUM))
     return -RK_ERR_VENC_INVALID_CHNID;
+  std::lock_guard<std::mutex> guard(g_venc_mtx);
   if (g_venc_chns[VeChn].status < CHN_STATUS_OPEN)
     return -RK_ERR_VENC_NOTREADY;
-  if (g_venc_chns[VeChn].venc_attr.bFullFunc) {
-    return -RK_ERR_VENC_NOT_SUPPORT;
-  }
-
-  g_venc_mtx.lock();
-  VideoResolutionCfg vid_cfg;
-  vid_cfg.width = stResolutionParam.u32Width;
-  vid_cfg.height = stResolutionParam.u32Height;
-  vid_cfg.vir_width = stResolutionParam.u32VirWidth;
-  vid_cfg.vir_height = stResolutionParam.u32VirHeight;
-  vid_cfg.x = 0;
-  vid_cfg.y = 0;
-  vid_cfg.w = vid_cfg.width;
-  vid_cfg.h = vid_cfg.height;
-
-  int ret =
-      video_encoder_set_resolution(g_venc_chns[VeChn].rkmedia_flow, &vid_cfg);
-  if (!ret) {
-    g_venc_chns[VeChn].venc_attr.attr.stVencAttr.u32VirWidth =
-        stResolutionParam.u32VirWidth;
-    g_venc_chns[VeChn].venc_attr.attr.stVencAttr.u32VirHeight =
-        stResolutionParam.u32VirHeight;
-    g_venc_chns[VeChn].venc_attr.attr.stVencAttr.u32PicWidth =
-        stResolutionParam.u32Width;
-    g_venc_chns[VeChn].venc_attr.attr.stVencAttr.u32PicHeight =
-        stResolutionParam.u32Height;
-    g_venc_chns[VeChn].venc_attr.param.stCropCfg.bEnable = RK_FALSE;
-  }
-  g_venc_mtx.unlock();
-  return RK_ERR_SYS_OK;
+  return SetResolutionLocked(g_venc_chns[VeChn], stResolutionParam);
 }
 
 RK_S32 RK_MPI_VENC_SetRotation(VENC_CHN VeChn, VENC_ROTATION_E rotation_rate) {
   if ((VeChn < 0) || (VeChn >= VENC_MAX_CHN_NUM))
     return -RK_ERR_VENC_INVALID_CHNID;
+  std::lock_guard<std::mutex> guard(g_venc_mtx);
   if (g_venc_chns[VeChn].status < CHN_STATUS_OPEN)
     return -RK_ERR_VENC_NOTREADY;
-  if (g_venc_chns[VeChn].venc_attr.bFullFunc) {
-    return -RK_ERR_VENC_NOT_SUPPORT;
-  }
-  if ((g_venc_chns[VeChn].venc_attr.attr.stVencAttr.enType ==
-       RK_CODEC_TYPE_JPEG) ||
-      (g_venc_chns[VeChn].venc_attr.attr.stVencAttr.enType ==
-       RK_CODEC_TYPE_MJPEG)) {
-    return -RK_ERR_VENC_NOT_SUPPORT;
-  }
-  g_venc_mtx.lock();
-  int ret = video_encoder_set_rotation(g_venc_chns[VeChn].rkmedia_flow,
-                                       rotation_rate);
-  if (ret) {
-    g_venc_chns[VeChn].venc_attr.attr.stVencAttr.enRotation = rotation_rate;
-  }
-  g_venc_mtx.unlock();
-  return RK_ERR_SYS_OK;
+  return SetRotationLocked(g_venc_chns[VeChn], rotation_rate);
 }
 
 RK_S32 RK_MPI_VENC_DestroyChn(VENC_CHN VeChn) {
   if ((VeChn < 0) || (VeChn >= VENC_MAX_CHN_NUM))
     return -RK_ERR_VENC_INVALID_CHNID;
 
-  g_venc_mtx.lock();
-  if (g_venc_chns[VeChn].status == CHN_STATUS_BIND) {
-    g_venc_mtx.unlock();
+  auto &channel = g_venc_chns[VeChn];
+  if (active_venc_callback == &channel)
     return -RK_ERR_VENC_BUSY;
-  }
-  RKMEDIA_LOGI("%s: Disable VENC[%d] Start...\n", __func__, VeChn);
-  std::shared_ptr<easymedia::Flow> ptrFlowHead = NULL;
-  while (!g_venc_chns[VeChn].rkmedia_flow_list.empty()) {
-    auto ptrRkmediaFlow0 = g_venc_chns[VeChn].rkmedia_flow_list.back();
-    g_venc_chns[VeChn].rkmedia_flow_list.pop_back();
-    if (!g_venc_chns[VeChn].rkmedia_flow_list.empty()) {
-      auto ptrRkmediaFlow1 = g_venc_chns[VeChn].rkmedia_flow_list.back();
-      ptrRkmediaFlow1->RemoveDownFlow(ptrRkmediaFlow0);
-    } else {
-      ptrFlowHead = ptrRkmediaFlow0;
-      break;
-    }
-    ptrRkmediaFlow0.reset();
-  }
-  if (g_venc_chns[VeChn].rkmedia_flow) {
-    if (ptrFlowHead) {
-      g_venc_chns[VeChn].rkmedia_flow->RemoveDownFlow(ptrFlowHead);
-      ptrFlowHead.reset();
-    }
-    g_venc_chns[VeChn].rkmedia_flow.reset();
-  }
-  RkmediaChnClearBuffer(&g_venc_chns[VeChn]);
-  g_venc_chns[VeChn].status = CHN_STATUS_CLOSED;
-  if (g_venc_chns[VeChn].wake_fd[0] >= 0) {
-    close(g_venc_chns[VeChn].wake_fd[0]);
-    g_venc_chns[VeChn].wake_fd[0] = -1;
-  }
-  if (g_venc_chns[VeChn].wake_fd[1] >= 0) {
-    close(g_venc_chns[VeChn].wake_fd[1]);
-    g_venc_chns[VeChn].wake_fd[1] = -1;
-  }
-  g_venc_mtx.unlock();
-  RKMEDIA_LOGI("%s: Disable VENC[%d] End...\n", __func__, VeChn);
 
+  std::unique_lock<std::mutex> guard(g_venc_mtx);
+  if (channel.status == CHN_STATUS_CLOSED)
+    return RK_ERR_SYS_OK;
+  if (channel.status != CHN_STATUS_OPEN)
+    return -RK_ERR_VENC_BUSY;
+  channel.status = CHN_STATUS_STOPPING;
+  auto head = std::move(channel.rkmedia_flow);
+  decltype(channel.rkmedia_flow_list) stages;
+  stages.swap(channel.rkmedia_flow_list);
+  guard.unlock();
+
+  // An in-flight callback may need the channel mutex before it can return.
+  // Keep the slot unavailable until all workers and pending readers retire.
+  (stages.empty() ? head : stages.back())->SetOutputCallBack(nullptr, nullptr);
+  RkmediaChnClearBuffer(&channel);
+  while (!stages.empty()) {
+    auto tail = std::move(stages.back());
+    stages.pop_back();
+    auto &upstream = stages.empty() ? head : stages.back();
+    if (upstream != tail)
+      upstream->RemoveDownFlow(tail);
+  }
+  head.reset();
+
+  guard.lock();
+  channel.out_cb = nullptr;
+  for (int &fd : channel.wake_fd) {
+    if (fd >= 0)
+      close(fd);
+    fd = -1;
+  }
+  channel.status = CHN_STATUS_CLOSED;
   return RK_ERR_SYS_OK;
 }
 
 RK_S32 RK_MPI_VENC_GetFd(VENC_CHN VeChn) {
   if ((VeChn < 0) || (VeChn >= VENC_MAX_CHN_NUM))
     return -RK_ERR_VENC_INVALID_CHNID;
+  std::lock_guard<std::mutex> guard(g_venc_mtx);
 
   int rcv_fd = 0;
-  g_venc_mtx.lock();
   if (g_venc_chns[VeChn].status < CHN_STATUS_OPEN) {
-    g_venc_mtx.unlock();
     return -RK_ERR_VENC_NOTREADY;
   }
   rcv_fd = g_venc_chns[VeChn].wake_fd[0];
-  g_venc_mtx.unlock();
 
   return rcv_fd;
 }
@@ -4189,14 +3588,13 @@ RK_S32 RK_MPI_VENC_GetFd(VENC_CHN VeChn) {
 RK_S32 RK_MPI_VENC_QueryStatus(VENC_CHN VeChn, VENC_CHN_STATUS_S *pstStatus) {
   if ((VeChn < 0) || (VeChn >= VENC_MAX_CHN_NUM))
     return -RK_ERR_VENC_INVALID_CHNID;
+  std::lock_guard<std::mutex> guard(g_venc_mtx);
 
   if (!pstStatus)
     return -RK_ERR_VENC_ILLEGAL_PARAM;
 
-  g_venc_mtx.lock();
   if ((g_venc_chns[VeChn].status < CHN_STATUS_OPEN) ||
       (!g_venc_chns[VeChn].rkmedia_flow)) {
-    g_venc_mtx.unlock();
     return -RK_ERR_VENC_NOTREADY;
   }
 
@@ -4204,7 +3602,6 @@ RK_S32 RK_MPI_VENC_QueryStatus(VENC_CHN VeChn, VENC_CHN_STATUS_S *pstStatus) {
   RK_U32 u32BufferUsedCnt = 0;
   g_venc_chns[VeChn].rkmedia_flow->GetCachedBufferNum(u32BufferTotalCnt,
                                                       u32BufferUsedCnt);
-  g_venc_mtx.unlock();
   pstStatus->u32LeftFrames = u32BufferUsedCnt;
   pstStatus->u32TotalFrames = u32BufferTotalCnt;
 
@@ -4222,496 +3619,202 @@ RK_S32 RK_MPI_VENC_SetGopMode(VENC_CHN VeChn, VENC_GOP_ATTR_S *pstGopModeAttr) {
 
   if ((VeChn < 0) || (VeChn >= VENC_MAX_CHN_NUM))
     return -RK_ERR_VENC_INVALID_CHNID;
+  std::lock_guard<std::mutex> guard(g_venc_mtx);
 
   if (g_venc_chns[VeChn].status < CHN_STATUS_OPEN)
     return -RK_ERR_VENC_NOTREADY;
-
-  EncGopModeParam rkmedia_param;
-  memset(&rkmedia_param, 0, sizeof(rkmedia_param));
-  switch (pstGopModeAttr->enGopMode) {
-  case VENC_GOPMODE_NORMALP:
-    rkmedia_param.mode = GOP_MODE_NORMALP;
-    rkmedia_param.ip_qp_delta = pstGopModeAttr->s32IPQpDelta;
-    break;
-  case VENC_GOPMODE_TSVC:
-    rkmedia_param.mode = GOP_MODE_TSVC3;
-    break;
-  case VENC_GOPMODE_SMARTP:
-    rkmedia_param.mode = GOP_MODE_SMARTP;
-    rkmedia_param.ip_qp_delta = pstGopModeAttr->s32IPQpDelta;
-    rkmedia_param.interval = pstGopModeAttr->u32BgInterval;
-    rkmedia_param.gop_size = pstGopModeAttr->u32GopSize;
-    rkmedia_param.vi_qp_delta = pstGopModeAttr->s32ViQpDelta;
-    break;
-  default:
-    RKMEDIA_LOGE("invalid gop mode(%d)!\n", pstGopModeAttr->enGopMode);
-    return -RK_ERR_VENC_ILLEGAL_PARAM;
-  }
-
-  g_venc_mtx.lock();
-  int ret = easymedia::video_encoder_set_gop_mode(
-      g_venc_chns[VeChn].rkmedia_flow, &rkmedia_param);
-  if (!ret) {
-    memcpy(&g_venc_chns[VeChn].venc_attr.attr.stGopAttr, pstGopModeAttr,
-           sizeof(VENC_GOP_ATTR_S));
-  }
-  g_venc_mtx.unlock();
-  return ret;
+  return SetGopModeLocked(g_venc_chns[VeChn], pstGopModeAttr);
 }
 
 RK_S32 RK_MPI_VENC_RGN_Init(VENC_CHN VeChn, VENC_COLOR_TBL_S *stColorTbl) {
-  if ((VeChn < 0) || (VeChn >= VENC_MAX_CHN_NUM))
+  if (VeChn < 0 || VeChn >= VENC_MAX_CHN_NUM)
     return -RK_ERR_VENC_INVALID_CHNID;
-
-  if (g_venc_chns[VeChn].status < CHN_STATUS_OPEN) {
-    RKMEDIA_LOGE("Venc should be opened before init osd!\n");
+  std::lock_guard<std::mutex> guard(g_venc_mtx);
+  auto &ch = g_venc_chns[VeChn];
+  if (ch.status < CHN_STATUS_OPEN)
     return -RK_ERR_VENC_NOTREADY;
-  }
 
-  // jpegLight does not need to configure the palette
-  CODEC_TYPE_E enCodecType =
-      g_venc_chns[VeChn].venc_attr.attr.stVencAttr.enType;
-  if (((enCodecType == RK_CODEC_TYPE_MJPEG) ||
-       (enCodecType == RK_CODEC_TYPE_JPEG))) {
-    g_venc_mtx.lock();
-    g_venc_chns[VeChn].bColorTblInit = RK_TRUE;
-    g_venc_mtx.unlock();
+  const auto codec = ch.venc_attr.attr.stVencAttr.enType;
+  if (codec == RK_CODEC_TYPE_JPEG || codec == RK_CODEC_TYPE_MJPEG) {
+    // The RGA path takes ARGB directly.
+    ch.bColorTblInit = RK_TRUE;
     return RK_ERR_SYS_OK;
   }
 
-  int ret = 0;
-  const RK_U32 *pu32ArgbColorTbl = NULL;
-  RK_U32 u32AVUYColorTbl[VENC_RGN_COLOR_NUM] = {0};
-  if (stColorTbl) {
-    if (stColorTbl->bColorDichotomyEnable) {
-      RKMEDIA_LOGI("%s: %d User define color tbl(Dichotomy:True)...\n",
-                   __func__, VeChn);
-      std::sort(stColorTbl->u32ArgbTbl,
-                stColorTbl->u32ArgbTbl + VENC_RGN_COLOR_NUM);
-      g_venc_chns[VeChn].bColorDichotomyEnable = RK_TRUE;
-    } else {
-      RKMEDIA_LOGI("%s: %d User define color tbl(Dichotomy:False)...\n",
-                   __func__, VeChn);
-      g_venc_chns[VeChn].bColorDichotomyEnable = RK_FALSE;
-    }
-    pu32ArgbColorTbl = stColorTbl->u32ArgbTbl;
-  } else {
-    RKMEDIA_LOGI("%s: %d Default color tbl(Dichotomy:True)...\n", __func__,
-                 VeChn);
-    g_venc_chns[VeChn].bColorDichotomyEnable = RK_TRUE;
-    pu32ArgbColorTbl = u32DftARGB8888ColorTbl;
-  }
-
-  color_tbl_argb_to_avuy(pu32ArgbColorTbl, u32AVUYColorTbl);
-  g_venc_mtx.lock();
-  ret = easymedia::video_encoder_set_osd_plt(g_venc_chns[VeChn].rkmedia_flow,
-                                             u32AVUYColorTbl);
-  if (ret) {
-    g_venc_mtx.unlock();
+  static_assert(PALETTE_TABLE_LEN == VENC_RGN_COLOR_NUM, "palette length");
+  const auto sorted = stColorTbl ? stColorTbl->bColorDichotomyEnable : RK_TRUE;
+  if (stColorTbl && sorted)
+    std::sort(stColorTbl->u32ArgbTbl,
+              stColorTbl->u32ArgbTbl + PALETTE_TABLE_LEN);
+  const RK_U32 *colors =
+      stColorTbl ? stColorTbl->u32ArgbTbl : u32DftARGB8888ColorTbl;
+  RK_U32 avuy[PALETTE_TABLE_LEN];
+  if (color_tbl_argb_to_avuy(colors, avuy) ||
+      video_encoder_set_osd_plt(ch.rkmedia_flow, avuy))
     return -RK_ERR_VENC_ILLEGAL_PARAM;
-  }
-
-  memcpy(g_venc_chns[VeChn].u32ArgbColorTbl, pu32ArgbColorTbl,
-         VENC_RGN_COLOR_NUM * 4);
-  g_venc_chns[VeChn].bColorTblInit = RK_TRUE;
-  g_venc_mtx.unlock();
+  memcpy(ch.u32ArgbColorTbl, colors, sizeof(ch.u32ArgbColorTbl));
+  ch.bColorDichotomyEnable = sorted;
+  ch.bColorTblInit = RK_TRUE;
   return RK_ERR_SYS_OK;
 }
 
-static RK_VOID Argb8888_To_Region_Data(VENC_CHN VeChn,
-                                       const BITMAP_S *pstBitmap, RK_U8 *data,
-                                       RK_U32 canvasWidth,
-                                       RK_U32 canvasHeight) {
-  RK_U32 TargetWidth, TargetHeight;
-  RK_U32 ColorValue;
-  RK_U32 *BitmapLineStart;
-  RK_U8 *CanvasLineStart;
-
-  TargetWidth =
-      (pstBitmap->u32Width > canvasWidth) ? canvasWidth : pstBitmap->u32Width;
-  TargetHeight = (pstBitmap->u32Height > canvasHeight) ? canvasHeight
-                                                       : pstBitmap->u32Height;
-
-  RKMEDIA_LOGD("%s Bitmap[%d, %d] -> Canvas[%d, %d], target=<%d, %d>\n",
-               __func__, pstBitmap->u32Width, pstBitmap->u32Height, canvasWidth,
-               canvasHeight, TargetWidth, TargetHeight);
-
-  // Initialize all pixels to transparent color
-  if ((canvasWidth > pstBitmap->u32Width) ||
-      (canvasHeight > pstBitmap->u32Height)) {
-    RK_U8 TransColorId = find_argb_color_tbl_by_order(
-        g_venc_chns[VeChn].u32ArgbColorTbl, PALETTE_TABLE_LEN, 0x00000000);
-    memset(data, TransColorId, canvasWidth * canvasHeight);
+static void ConvertBitmap(const RkmediaChannel &ch, const BITMAP_S &bitmap,
+                          const OsdRegionData &region) {
+  const size_t width = std::min(bitmap.u32Width, region.width);
+  const size_t height = std::min(bitmap.u32Height, region.height);
+  const auto *pixels = static_cast<const RK_U8 *>(bitmap.pData);
+  const auto *colors = ch.u32ArgbColorTbl;
+  const auto lookup = ch.bColorDichotomyEnable
+                          ? find_argb_color_tbl_by_dichotomy
+                          : find_argb_color_tbl_by_order;
+  if (width < region.width || height < region.height) {
+    const auto transparent =
+        find_argb_color_tbl_by_order(colors, PALETTE_TABLE_LEN, 0);
+    memset(region.buffer, transparent, size_t(region.width) * region.height);
   }
+  for (size_t y = 0; y < height; ++y) {
+    auto *row = region.buffer + y * region.width;
+    for (size_t x = 0; x < width; ++x) {
+      // The public bitmap is a byte buffer with no alignment requirement.
+      RK_U32 color;
+      memcpy(&color, pixels + (y * bitmap.u32Width + x) * sizeof(color),
+             sizeof(color));
+      row[x] = lookup(colors, PALETTE_TABLE_LEN, color);
+    }
+  }
+}
 
-  for (RK_U32 i = 0; i < TargetHeight; i++) {
-    BitmapLineStart = (RK_U32 *)pstBitmap->pData + i * pstBitmap->u32Width;
-    CanvasLineStart = data + i * canvasWidth;
-    for (RK_U32 j = 0; j < TargetWidth; j++) {
-      ColorValue = *(BitmapLineStart + j);
+enum class VencRegion { Bitmap, Cover, CoverEx, Palette };
 
-      if (g_venc_chns[VeChn].bColorDichotomyEnable) {
-        *(CanvasLineStart + j) = find_argb_color_tbl_by_dichotomy(
-            g_venc_chns[VeChn].u32ArgbColorTbl, PALETTE_TABLE_LEN, ColorValue);
+static RK_S32 SetVencRegion(VENC_CHN id, const OSD_REGION_INFO_S *info,
+                            VencRegion kind, const BITMAP_S *bitmap,
+                            const COVER_INFO_S *cover,
+                            const OSD_COLOR_PALETTE_BUF_S *palette) {
+  if (id < 0 || id >= VENC_MAX_CHN_NUM)
+    return -RK_ERR_VENC_INVALID_CHNID;
+  std::lock_guard<std::mutex> guard(g_venc_mtx);
+  auto &ch = g_venc_chns[id];
+  if (ch.status < CHN_STATUS_OPEN ||
+      (kind != VencRegion::CoverEx && !ch.bColorTblInit))
+    return -RK_ERR_VENC_NOTREADY;
+  if (!info || static_cast<unsigned>(info->enRegionId) >= OSD_REGIONS_CNT)
+    return -RK_ERR_VENC_ILLEGAL_PARAM;
+
+  const auto &v = ch.venc_attr.attr.stVencAttr;
+  const bool jpeg =
+      v.enType == RK_CODEC_TYPE_JPEG || v.enType == RK_CODEC_TYPE_MJPEG;
+  if (jpeg && kind == VencRegion::Palette)
+    return -RK_ERR_VENC_NOT_PERM;
+  const bool direct = jpeg || kind == VencRegion::CoverEx;
+  OsdRegionData region = {};
+  region.region_id = info->enRegionId;
+  region.enable = info->u8Enable;
+  region.region_type = REGION_TYPE_OVERLAY;
+  if (direct)
+    region.region_type = kind == VencRegion::Bitmap ? REGION_TYPE_OVERLAY_EX
+                                                    : REGION_TYPE_COVER_EX;
+  auto &flow = ch.rkmedia_flow_list.empty() ? ch.rkmedia_flow
+                                            : ch.rkmedia_flow_list.back();
+  if (!region.enable)
+    return video_encoder_set_osd_region(flow, &region) ? -RK_ERR_VENC_NOT_PERM
+                                                       : RK_ERR_SYS_OK;
+
+  const auto &crop = ch.venc_attr.param.stCropCfg;
+  RK_U32 width = crop.bEnable ? crop.stRect.u32Width : v.u32PicWidth;
+  RK_U32 height = crop.bEnable ? crop.stRect.u32Height : v.u32PicHeight;
+  if (jpeg && ch.venc_attr.bFullFunc && v.stAttrJpege.u32ZoomWidth) {
+    width = v.stAttrJpege.u32ZoomWidth;
+    height = v.stAttrJpege.u32ZoomHeight;
+  }
+  if (v.enRotation == VENC_ROTATION_90 || v.enRotation == VENC_ROTATION_270)
+    std::swap(width, height);
+
+  region.pos_x = info->u32PosX;
+  region.pos_y = info->u32PosY;
+  region.width = info->u32Width;
+  region.height = info->u32Height;
+  region.inverse = info->u8Inverse;
+  const unsigned alignment = direct ? 2 : 16;
+  const uint64_t count = uint64_t(region.width) * region.height;
+  const int planes = direct ? (kind == VencRegion::Bitmap ? 4 : 0) : 1;
+  if (!count || region.pos_x % alignment || region.pos_y % alignment ||
+      region.width % alignment || region.height % alignment ||
+      uint64_t(region.pos_x) + region.width > width ||
+      uint64_t(region.pos_y) + region.height > height ||
+      count > (INT_MAX - sizeof(region)) / std::max(planes, 1))
+    return -RK_ERR_VENC_ILLEGAL_PARAM;
+
+  std::unique_ptr<RK_U8, decltype(&free)> data(nullptr, free);
+  if (kind == VencRegion::Palette) {
+    if (!palette || !palette->pIdBuf || palette->u32Width != region.width ||
+        palette->u32Height != region.height)
+      return -RK_ERR_VENC_ILLEGAL_PARAM;
+    region.buffer = static_cast<RK_U8 *>(palette->pIdBuf);
+  } else {
+    if (kind == VencRegion::Bitmap) {
+      if (!bitmap || !bitmap->pData || !bitmap->u32Width ||
+          !bitmap->u32Height ||
+          uint64_t(bitmap->u32Width) * bitmap->u32Height >
+              SIZE_MAX / sizeof(RK_U32))
+        return -RK_ERR_VENC_ILLEGAL_PARAM;
+      if (bitmap->enPixelFormat != PIXEL_FORMAT_ARGB_8888)
+        return -RK_ERR_VENC_NOT_SUPPORT;
+      if (direct && (bitmap->u32Width != region.width ||
+                     bitmap->u32Height != region.height))
+        return -RK_ERR_VENC_ILLEGAL_PARAM;
+      region.buffer = static_cast<RK_U8 *>(bitmap->pData);
+    } else {
+      if (!cover)
+        return -RK_ERR_VENC_ILLEGAL_PARAM;
+      if (cover->enPixelFormat != PIXEL_FORMAT_ARGB_8888)
+        return -RK_ERR_VENC_NOT_SUPPORT;
+      region.cover_color = cover->u32Color;
+    }
+    if (!direct) {
+      data.reset(static_cast<RK_U8 *>(malloc(count)));
+      if (!data)
+        return -RK_ERR_VENC_NOMEM;
+      region.buffer = data.get();
+      if (kind == VencRegion::Bitmap) {
+        ConvertBitmap(ch, *bitmap, region);
       } else {
-        *(CanvasLineStart + j) = find_argb_color_tbl_by_order(
-            g_venc_chns[VeChn].u32ArgbColorTbl, PALETTE_TABLE_LEN, ColorValue);
+        const auto color = find_argb_color_tbl_by_order(
+            ch.u32ArgbColorTbl, PALETTE_TABLE_LEN, region.cover_color);
+        memset(region.buffer, color, count);
       }
     }
   }
+  return video_encoder_set_osd_region(flow, &region, planes)
+             ? -RK_ERR_VENC_NOT_PERM
+             : RK_ERR_SYS_OK;
 }
 
-RK_S32 RK_MPI_VENC_RGN_SetBitMap(VENC_CHN VeChn,
-                                 const OSD_REGION_INFO_S *pstRgnInfo,
-                                 const BITMAP_S *pstBitmap) {
-  RK_U8 *rkmedia_osd_data = NULL;
-  RK_S32 ret = RK_ERR_SYS_OK;
-
-  if ((VeChn < 0) || (VeChn >= VENC_MAX_CHN_NUM))
-    return -RK_ERR_VENC_INVALID_CHNID;
-
-  if ((g_venc_chns[VeChn].status < CHN_STATUS_OPEN) ||
-      (g_venc_chns[VeChn].bColorTblInit == RK_FALSE))
-    return -RK_ERR_VENC_NOTREADY;
-
-  RK_U8 u8Align = 16;
-  RK_BOOL bIsJpegLight = RK_FALSE;
-  RK_U8 u8PlaneCnt = 1; // for color palette buffer.
-  REGION_TYPE region_type = REGION_TYPE_OVERLAY;
-  CODEC_TYPE_E enCodecType =
-      g_venc_chns[VeChn].venc_attr.attr.stVencAttr.enType;
-  if (((enCodecType == RK_CODEC_TYPE_MJPEG) ||
-       (enCodecType == RK_CODEC_TYPE_JPEG))) {
-    bIsJpegLight = RK_TRUE;
-    u8Align = 2;
-    u8PlaneCnt = 4; // for argb8888.
-    region_type = REGION_TYPE_OVERLAY_EX;
-  }
-
-  if (pstRgnInfo && !pstRgnInfo->u8Enable) {
-    OsdRegionData rkmedia_osd_rgn;
-    memset(&rkmedia_osd_rgn, 0, sizeof(rkmedia_osd_rgn));
-    rkmedia_osd_rgn.region_id = pstRgnInfo->enRegionId;
-    rkmedia_osd_rgn.enable = pstRgnInfo->u8Enable;
-    rkmedia_osd_rgn.region_type = region_type;
-    ret = easymedia::video_encoder_set_osd_region(
-        g_venc_chns[VeChn].rkmedia_flow, &rkmedia_osd_rgn);
-    if (ret)
-      ret = -RK_ERR_VENC_NOT_PERM;
-    return ret;
-  }
-
-  if (!pstBitmap || !pstBitmap->pData || !pstBitmap->u32Width ||
-      !pstBitmap->u32Height)
-    return -RK_ERR_VENC_ILLEGAL_PARAM;
-
-  if (!pstRgnInfo || !pstRgnInfo->u32Width || !pstRgnInfo->u32Height)
-    return -RK_ERR_VENC_ILLEGAL_PARAM;
-
-  if ((pstRgnInfo->u32PosX % u8Align) || (pstRgnInfo->u32PosY % u8Align) ||
-      (pstRgnInfo->u32Width % u8Align) || (pstRgnInfo->u32Height % u8Align)) {
-    RKMEDIA_LOGE("<x, y, w, h> = <%d, %d, %d, %d> must be %u aligned!\n",
-                 pstRgnInfo->u32PosX, pstRgnInfo->u32PosY, pstRgnInfo->u32Width,
-                 pstRgnInfo->u32Height, u8Align);
-    return -RK_ERR_VENC_ILLEGAL_PARAM;
-  }
-
-  if (!bIsJpegLight) {
-    RK_U32 total_pix_num = pstRgnInfo->u32Width * pstRgnInfo->u32Height;
-    rkmedia_osd_data = (RK_U8 *)malloc(total_pix_num);
-    if (!rkmedia_osd_data) {
-      RKMEDIA_LOGE("No space left! RgnInfo pixels(%d)\n", total_pix_num);
-      return -RK_ERR_VENC_NOMEM;
-    }
-
-    switch (pstBitmap->enPixelFormat) {
-    case PIXEL_FORMAT_ARGB_8888:
-      Argb8888_To_Region_Data(VeChn, pstBitmap, rkmedia_osd_data,
-                              pstRgnInfo->u32Width, pstRgnInfo->u32Height);
-      break;
-    default:
-      RKMEDIA_LOGE("Not support bitmap pixel format:%d\n",
-                   pstBitmap->enPixelFormat);
-      ret = -RK_ERR_VENC_NOT_SUPPORT;
-      break;
-    }
-  } else {
-    if ((pstBitmap->u32Width != pstRgnInfo->u32Width) ||
-        (pstBitmap->u32Height != pstRgnInfo->u32Height)) {
-      RKMEDIA_LOGE(
-          "JpegLight:RgnInfo<%ux%u> should be equal to BitMap<%ux%u>\n",
-          pstRgnInfo->u32Width, pstRgnInfo->u32Height, pstBitmap->u32Width,
-          pstBitmap->u32Height);
-      return -RK_ERR_VENC_ILLEGAL_PARAM;
-    }
-    rkmedia_osd_data = (RK_U8 *)pstBitmap->pData;
-  }
-
-  OsdRegionData rkmedia_osd_rgn;
-  rkmedia_osd_rgn.buffer = rkmedia_osd_data;
-  rkmedia_osd_rgn.region_id = pstRgnInfo->enRegionId;
-  rkmedia_osd_rgn.pos_x = pstRgnInfo->u32PosX;
-  rkmedia_osd_rgn.pos_y = pstRgnInfo->u32PosY;
-  rkmedia_osd_rgn.width = pstRgnInfo->u32Width;
-  rkmedia_osd_rgn.height = pstRgnInfo->u32Height;
-  rkmedia_osd_rgn.inverse = pstRgnInfo->u8Inverse;
-  rkmedia_osd_rgn.enable = pstRgnInfo->u8Enable;
-  rkmedia_osd_rgn.region_type = region_type;
-  ret = easymedia::video_encoder_set_osd_region(g_venc_chns[VeChn].rkmedia_flow,
-                                                &rkmedia_osd_rgn, u8PlaneCnt);
-  if (ret)
-    ret = -RK_ERR_VENC_NOT_PERM;
-
-  if (!bIsJpegLight && rkmedia_osd_data)
-    free(rkmedia_osd_data);
-
-  return ret;
+RK_S32 RK_MPI_VENC_RGN_SetBitMap(VENC_CHN id, const OSD_REGION_INFO_S *info,
+                                 const BITMAP_S *bitmap) {
+  return SetVencRegion(id, info, VencRegion::Bitmap, bitmap, nullptr, nullptr);
 }
 
-RK_S32 RK_MPI_VENC_RGN_SetCover(VENC_CHN VeChn,
-                                const OSD_REGION_INFO_S *pstRgnInfo,
-                                const COVER_INFO_S *pstCoverInfo) {
-  RK_U8 *rkmedia_cover_data = NULL;
-  RK_U32 total_pix_num = 0;
-  RK_S32 ret = RK_ERR_SYS_OK;
-  RK_U8 color_id = 0xFF;
-
-  if ((VeChn < 0) || (VeChn >= VENC_MAX_CHN_NUM))
-    return -RK_ERR_VENC_INVALID_CHNID;
-
-  if ((g_venc_chns[VeChn].status < CHN_STATUS_OPEN) ||
-      (g_venc_chns[VeChn].bColorTblInit == RK_FALSE))
-    return -RK_ERR_VENC_NOTREADY;
-
-  RK_U8 u8Align = 16;
-  RK_U8 u8PlaneCnt = 1;
-  RK_BOOL bIsJpegLight = RK_FALSE;
-  REGION_TYPE region_type = REGION_TYPE_OVERLAY;
-  CODEC_TYPE_E enCodecType =
-      g_venc_chns[VeChn].venc_attr.attr.stVencAttr.enType;
-  if (((enCodecType == RK_CODEC_TYPE_MJPEG) ||
-       (enCodecType == RK_CODEC_TYPE_JPEG)) &&
-      (!g_venc_chns[VeChn].venc_attr.bFullFunc)) {
-    bIsJpegLight = RK_TRUE;
-    u8Align = 2;
-    u8PlaneCnt = 0;
-    region_type = REGION_TYPE_COVER_EX;
-  }
-
-  if (pstRgnInfo && !pstRgnInfo->u8Enable) {
-    OsdRegionData rkmedia_osd_rgn;
-    memset(&rkmedia_osd_rgn, 0, sizeof(rkmedia_osd_rgn));
-    rkmedia_osd_rgn.region_id = pstRgnInfo->enRegionId;
-    rkmedia_osd_rgn.enable = pstRgnInfo->u8Enable;
-    rkmedia_osd_rgn.region_type = region_type;
-    ret = easymedia::video_encoder_set_osd_region(
-        g_venc_chns[VeChn].rkmedia_flow, &rkmedia_osd_rgn);
-    if (ret)
-      ret = -RK_ERR_VENC_NOT_PERM;
-    return ret;
-  }
-
-  if (!pstCoverInfo)
-    return -RK_ERR_VENC_ILLEGAL_PARAM;
-
-  if (!pstRgnInfo || !pstRgnInfo->u32Width || !pstRgnInfo->u32Height)
-    return -RK_ERR_VENC_ILLEGAL_PARAM;
-
-  if ((pstRgnInfo->u32PosX % u8Align) || (pstRgnInfo->u32PosY % u8Align) ||
-      (pstRgnInfo->u32Width % u8Align) || (pstRgnInfo->u32Height % u8Align)) {
-    RKMEDIA_LOGE("<x, y, w, h> = <%d, %d, %d, %d> must be %d aligned!\n",
-                 pstRgnInfo->u32PosX, pstRgnInfo->u32PosY, pstRgnInfo->u32Width,
-                 pstRgnInfo->u32Height, u8Align);
-    return -RK_ERR_VENC_ILLEGAL_PARAM;
-  }
-
-  if (pstCoverInfo->enPixelFormat != PIXEL_FORMAT_ARGB_8888) {
-    RKMEDIA_LOGE("Not support cover pixel format:%d\n",
-                 pstCoverInfo->enPixelFormat);
-    return -RK_ERR_VENC_NOT_SUPPORT;
-  }
-
-  if (!bIsJpegLight) {
-    total_pix_num = pstRgnInfo->u32Width * pstRgnInfo->u32Height;
-    rkmedia_cover_data = (RK_U8 *)malloc(total_pix_num);
-    if (!rkmedia_cover_data) {
-      RKMEDIA_LOGE("No space left! RgnInfo pixels(%d)\n", total_pix_num);
-      return -RK_ERR_VENC_NOMEM;
-    }
-
-    // find and fill color
-    color_id =
-        find_argb_color_tbl_by_order(g_venc_chns[VeChn].u32ArgbColorTbl,
-                                     PALETTE_TABLE_LEN, pstCoverInfo->u32Color);
-    memset(rkmedia_cover_data, color_id, total_pix_num);
-  }
-
-  OsdRegionData rkmedia_osd_rgn;
-  rkmedia_osd_rgn.buffer = rkmedia_cover_data;
-  rkmedia_osd_rgn.region_id = pstRgnInfo->enRegionId;
-  rkmedia_osd_rgn.pos_x = pstRgnInfo->u32PosX;
-  rkmedia_osd_rgn.pos_y = pstRgnInfo->u32PosY;
-  rkmedia_osd_rgn.width = pstRgnInfo->u32Width;
-  rkmedia_osd_rgn.height = pstRgnInfo->u32Height;
-  rkmedia_osd_rgn.inverse = pstRgnInfo->u8Inverse;
-  rkmedia_osd_rgn.enable = pstRgnInfo->u8Enable;
-  rkmedia_osd_rgn.region_type = region_type;
-  rkmedia_osd_rgn.cover_color = pstCoverInfo->u32Color;
-  ret = easymedia::video_encoder_set_osd_region(g_venc_chns[VeChn].rkmedia_flow,
-                                                &rkmedia_osd_rgn, u8PlaneCnt);
-  if (ret)
-    ret = -RK_ERR_VENC_NOT_PERM;
-
-  if (rkmedia_cover_data)
-    free(rkmedia_cover_data);
-
-  return ret;
+RK_S32 RK_MPI_VENC_RGN_SetCover(VENC_CHN id, const OSD_REGION_INFO_S *info,
+                                const COVER_INFO_S *cover) {
+  return SetVencRegion(id, info, VencRegion::Cover, nullptr, cover, nullptr);
 }
 
-RK_S32 RK_MPI_VENC_RGN_SetCoverEx(VENC_CHN VeChn,
-                                  const OSD_REGION_INFO_S *pstRgnInfo,
-                                  const COVER_INFO_S *pstCoverInfo) {
-  RK_S32 ret = RK_ERR_SYS_OK;
-
-  if ((VeChn < 0) || (VeChn >= VENC_MAX_CHN_NUM))
-    return -RK_ERR_VENC_INVALID_CHNID;
-
-  if (g_venc_chns[VeChn].status < CHN_STATUS_OPEN)
-    return -RK_ERR_VENC_NOTREADY;
-
-  if (pstRgnInfo && !pstRgnInfo->u8Enable) {
-    OsdRegionData rkmedia_osd_rgn;
-    memset(&rkmedia_osd_rgn, 0, sizeof(rkmedia_osd_rgn));
-    rkmedia_osd_rgn.region_id = pstRgnInfo->enRegionId;
-    rkmedia_osd_rgn.enable = pstRgnInfo->u8Enable;
-    rkmedia_osd_rgn.region_type = REGION_TYPE_COVER_EX;
-    ret = easymedia::video_encoder_set_osd_region(
-        g_venc_chns[VeChn].rkmedia_flow, &rkmedia_osd_rgn);
-    if (ret)
-      ret = -RK_ERR_VENC_NOT_PERM;
-    return ret;
-  }
-
-  if (!pstCoverInfo)
-    return -RK_ERR_VENC_ILLEGAL_PARAM;
-
-  if (!pstRgnInfo || !pstRgnInfo->u32Width || !pstRgnInfo->u32Height)
-    return -RK_ERR_VENC_ILLEGAL_PARAM;
-
-  RK_U8 u8Align = 2;
-  RK_U8 u8PlaneCnt = 0;
-  if ((pstRgnInfo->u32PosX % u8Align) || (pstRgnInfo->u32PosY % u8Align) ||
-      (pstRgnInfo->u32Width % u8Align) || (pstRgnInfo->u32Height % u8Align)) {
-    RKMEDIA_LOGE("<x, y, w, h> = <%d, %d, %d, %d> must be %d aligned!\n",
-                 pstRgnInfo->u32PosX, pstRgnInfo->u32PosY, pstRgnInfo->u32Width,
-                 pstRgnInfo->u32Height, u8Align);
-    return -RK_ERR_VENC_ILLEGAL_PARAM;
-  }
-
-  if (pstCoverInfo->enPixelFormat != PIXEL_FORMAT_ARGB_8888) {
-    RKMEDIA_LOGE("Not support cover pixel format:%d\n",
-                 pstCoverInfo->enPixelFormat);
-    return -RK_ERR_VENC_NOT_SUPPORT;
-  }
-
-  OsdRegionData rkmedia_osd_rgn;
-  rkmedia_osd_rgn.buffer = NULL;
-  rkmedia_osd_rgn.region_id = pstRgnInfo->enRegionId;
-  rkmedia_osd_rgn.pos_x = pstRgnInfo->u32PosX;
-  rkmedia_osd_rgn.pos_y = pstRgnInfo->u32PosY;
-  rkmedia_osd_rgn.width = pstRgnInfo->u32Width;
-  rkmedia_osd_rgn.height = pstRgnInfo->u32Height;
-  rkmedia_osd_rgn.inverse = pstRgnInfo->u8Inverse;
-  rkmedia_osd_rgn.enable = pstRgnInfo->u8Enable;
-  rkmedia_osd_rgn.region_type = REGION_TYPE_COVER_EX;
-  rkmedia_osd_rgn.cover_color = pstCoverInfo->u32Color;
-  ret = easymedia::video_encoder_set_osd_region(g_venc_chns[VeChn].rkmedia_flow,
-                                                &rkmedia_osd_rgn, u8PlaneCnt);
-  if (ret)
-    ret = -RK_ERR_VENC_NOT_PERM;
-
-  return ret;
+RK_S32 RK_MPI_VENC_RGN_SetCoverEx(VENC_CHN id, const OSD_REGION_INFO_S *info,
+                                  const COVER_INFO_S *cover) {
+  return SetVencRegion(id, info, VencRegion::CoverEx, nullptr, cover, nullptr);
 }
 
-RK_S32
-RK_MPI_VENC_RGN_SetPaletteId(VENC_CHN VeChn,
-                             const OSD_REGION_INFO_S *pstRgnInfo,
-                             const OSD_COLOR_PALETTE_BUF_S *pstColPalBuf) {
-  RK_S32 ret = RK_ERR_SYS_OK;
-
-  if ((VeChn < 0) || (VeChn >= VENC_MAX_CHN_NUM))
-    return -RK_ERR_VENC_INVALID_CHNID;
-
-  if ((g_venc_chns[VeChn].status < CHN_STATUS_OPEN) ||
-      (g_venc_chns[VeChn].bColorTblInit == RK_FALSE))
-    return -RK_ERR_VENC_NOTREADY;
-
-  CODEC_TYPE_E enCodecType =
-      g_venc_chns[VeChn].venc_attr.attr.stVencAttr.enType;
-  if (((enCodecType == RK_CODEC_TYPE_MJPEG) ||
-       (enCodecType == RK_CODEC_TYPE_JPEG)) &&
-      (!g_venc_chns[VeChn].venc_attr.bFullFunc)) {
-    RKMEDIA_LOGE("Jpeg lt don't support SetPaletteId!\n");
-    return -RK_ERR_VENC_NOT_PERM;
-  }
-
-  if (pstRgnInfo && !pstRgnInfo->u8Enable) {
-    OsdRegionData rkmedia_osd_rgn;
-    memset(&rkmedia_osd_rgn, 0, sizeof(rkmedia_osd_rgn));
-    rkmedia_osd_rgn.region_id = pstRgnInfo->enRegionId;
-    rkmedia_osd_rgn.enable = pstRgnInfo->u8Enable;
-    rkmedia_osd_rgn.region_type = REGION_TYPE_OVERLAY;
-    ret = easymedia::video_encoder_set_osd_region(
-        g_venc_chns[VeChn].rkmedia_flow, &rkmedia_osd_rgn);
-    if (ret)
-      ret = -RK_ERR_VENC_NOT_PERM;
-    return ret;
-  }
-
-  if (!pstColPalBuf || !pstColPalBuf->pIdBuf)
-    return -RK_ERR_VENC_ILLEGAL_PARAM;
-
-  if (!pstRgnInfo || !pstRgnInfo->u32Width || !pstRgnInfo->u32Height)
-    return -RK_ERR_VENC_ILLEGAL_PARAM;
-
-  if ((pstRgnInfo->u32PosX % 16) || (pstRgnInfo->u32PosY % 16) ||
-      (pstRgnInfo->u32Width % 16) || (pstRgnInfo->u32Height % 16)) {
-    RKMEDIA_LOGE("<x, y, w, h> = <%d, %d, %d, %d> must be 16 aligned!\n",
-                 pstRgnInfo->u32PosX, pstRgnInfo->u32PosY, pstRgnInfo->u32Width,
-                 pstRgnInfo->u32Height);
-    return -RK_ERR_VENC_ILLEGAL_PARAM;
-  }
-
-  if ((pstRgnInfo->u32Width != pstColPalBuf->u32Width) ||
-      (pstRgnInfo->u32Height != pstColPalBuf->u32Height)) {
-    RKMEDIA_LOGE("RgnInfo:%dx%d and ColorPaletteBuf:%dx%d not equal!\n",
-                 pstRgnInfo->u32Width, pstRgnInfo->u32Height,
-                 pstColPalBuf->u32Width, pstColPalBuf->u32Height);
-    return -RK_ERR_VENC_ILLEGAL_PARAM;
-  }
-
-  OsdRegionData rkmedia_osd_rgn;
-  rkmedia_osd_rgn.buffer = (RK_U8 *)pstColPalBuf->pIdBuf;
-  rkmedia_osd_rgn.region_id = pstRgnInfo->enRegionId;
-  rkmedia_osd_rgn.pos_x = pstRgnInfo->u32PosX;
-  rkmedia_osd_rgn.pos_y = pstRgnInfo->u32PosY;
-  rkmedia_osd_rgn.width = pstRgnInfo->u32Width;
-  rkmedia_osd_rgn.height = pstRgnInfo->u32Height;
-  rkmedia_osd_rgn.inverse = pstRgnInfo->u8Inverse;
-  rkmedia_osd_rgn.enable = pstRgnInfo->u8Enable;
-  rkmedia_osd_rgn.region_type = REGION_TYPE_OVERLAY;
-  ret = easymedia::video_encoder_set_osd_region(g_venc_chns[VeChn].rkmedia_flow,
-                                                &rkmedia_osd_rgn);
-  if (ret)
-    ret = -RK_ERR_VENC_NOT_PERM;
-
-  return ret;
+RK_S32 RK_MPI_VENC_RGN_SetPaletteId(VENC_CHN id, const OSD_REGION_INFO_S *info,
+                                    const OSD_COLOR_PALETTE_BUF_S *palette) {
+  return SetVencRegion(id, info, VencRegion::Palette, nullptr, nullptr,
+                       palette);
 }
 
 RK_S32 RK_MPI_VENC_StartRecvFrame(VENC_CHN VeChn,
                                   const VENC_RECV_PIC_PARAM_S *pstRecvParam) {
   if ((VeChn < 0) || (VeChn >= VENC_MAX_CHN_NUM))
     return -RK_ERR_VENC_INVALID_CHNID;
+  std::lock_guard<std::mutex> guard(g_venc_mtx);
 
   if (!pstRecvParam)
     return -RK_ERR_VENC_ILLEGAL_PARAM;
@@ -4728,6 +3831,7 @@ RK_S32 RK_MPI_VENC_SetSuperFrameStrategy(
     VENC_CHN VeChn, const VENC_SUPERFRAME_CFG_S *pstSuperFrmParam) {
   if ((VeChn < 0) || (VeChn >= VENC_MAX_CHN_NUM))
     return -RK_ERR_VENC_INVALID_CHNID;
+  std::lock_guard<std::mutex> guard(g_venc_mtx);
 
   if (!pstSuperFrmParam)
     return -RK_ERR_VENC_ILLEGAL_PARAM;
@@ -4769,7 +3873,8 @@ RK_S32 RK_MPI_VENC_SetSuperFrameStrategy(
   int ret = easymedia::video_encoder_set_super_frame(
       g_venc_chns[VeChn].rkmedia_flow, &rkmedia_super_frm_cfg);
   if (ret)
-    ret = -RK_ERR_VENC_ILLEGAL_PARAM;
+    return -RK_ERR_VENC_ILLEGAL_PARAM;
+  g_venc_chns[VeChn].venc_attr.super_frame = *pstSuperFrmParam;
 
   return RK_ERR_SYS_OK;
 }
@@ -4779,17 +3884,18 @@ RK_MPI_VENC_GetSuperFrameStrategy(VENC_CHN VeChn,
                                   VENC_SUPERFRAME_CFG_S *pstSuperFrmParam) {
   if ((VeChn < 0) || (VeChn >= VENC_MAX_CHN_NUM))
     return -RK_ERR_VENC_INVALID_CHNID;
+  std::lock_guard<std::mutex> guard(g_venc_mtx);
 
   if (!pstSuperFrmParam)
     return -RK_ERR_VENC_ILLEGAL_PARAM;
 
-  if (g_venc_chns[VeChn].status != CHN_STATUS_OPEN)
+  if (g_venc_chns[VeChn].status < CHN_STATUS_OPEN)
     return -RK_ERR_VENC_NOTREADY;
 
   if (!g_venc_chns[VeChn].rkmedia_flow)
     return -RK_ERR_VENC_NOTREADY;
 
-  // ToDO....
+  *pstSuperFrmParam = g_venc_chns[VeChn].venc_attr.super_frame;
 
   return RK_ERR_SYS_OK;
 }

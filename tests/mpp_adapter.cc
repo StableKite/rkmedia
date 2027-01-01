@@ -59,6 +59,9 @@ void Balanced() {
 }
 } // namespace
 
+// With an MPP-enabled libavcodec, GNU ld also sees references from a
+// shared object while resolving --wrap. Only expose the test wrappers.
+#pragma GCC visibility push(default)
 extern "C" {
 MPP_RET __wrap_mpp_create(MppCtx *ctx, MppApi **mpi) {
   CHECK(!live);
@@ -107,6 +110,7 @@ MPP_RET __wrap_mpp_buffer_group_put(MppBufferGroup g) {
   return MPP_OK;
 }
 }
+#pragma GCC visibility pop
 
 int main() {
   const char *enc_params = KEY_OUTPUTDATATYPE "=" VIDEO_H264 "\n";

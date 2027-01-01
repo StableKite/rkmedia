@@ -350,6 +350,25 @@ padded NV12 source, first via a virtual address and then via DMA-BUF.
 Camera capture, inference with a board-specific SSD model and the complete
 RTSP pipeline require separate integration tests.
 
+## Video encoder channels
+
+The static host test `venc_control` provides a recording codec in builds
+without an MPP encoder. It uses the library's real C channels, encoder flow,
+queue and readiness descriptor. It covers rate control, ROI by index, crop,
+rotation, simultaneous attribute changes and callback teardown. The getters
+report the last accepted settings. Hardware can still reject a queued change
+when processing a later frame. Destroy a channel outside its own output
+callback. Attempting to join its worker from that callback returns
+`-RK_ERR_VENC_BUSY`.
+
+With hardware tests, MPP, FFmpeg and flows enabled, `venc_mpp` sends DMA
+images through the C API and checks the decoded output, timestamps and
+keyframe requests. Run `ctest -R '^(mpp|venc_mpp|video_decode)$' -V`.
+On a board with FFmpeg's Rockchip wrappers, set `RKMEDIA_TEST_H264_ENCODER`
+to `h264_rkmpp` and `RKMEDIA_TEST_HEVC_ENCODER` to `hevc_rkmpp`. The latter
+uses 320x240 with padded input. On the tested RK3588, 128x64 HEVC returned
+a HAL error with both NV12 and planar YUV420 in standalone FFmpeg.
+
 ## Extended RGA run
 
 Run `rkmedia_test_rga 86400 rga.csv` directly on Linux with a fresh log

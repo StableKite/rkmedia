@@ -3,9 +3,12 @@
 // found in the LICENSE file.
 
 #include "color_table.h"
-#include <math.h>
+#include <algorithm>
+#include <cstdlib>
 
 RK_S32 color_tbl_argb_to_avuy(const RK_U32 *pu32RgbaTbl, RK_U32 *pu32AvuyTbl) {
+  if (!pu32RgbaTbl || !pu32AvuyTbl)
+    return -1;
   unsigned char r, g, b, a;
   unsigned char y, u, v, alpha;
 
@@ -21,7 +24,7 @@ RK_S32 color_tbl_argb_to_avuy(const RK_U32 *pu32RgbaTbl, RK_U32 *pu32AvuyTbl) {
     v = 128 + 0.439 * r - 0.368 * g - 0.071 * b;
     alpha = a;
 
-    pu32AvuyTbl[i] = (alpha << 24) | (v << 16) | (u << 8) | y;
+    pu32AvuyTbl[i] = (RK_U32(alpha) << 24) | (v << 16) | (u << 8) | y;
     // printf("ARGB:0x%02x%02x%02x%02x --> AVUY:0x%02x%02x%02x%02x\n",
     //	a, r, g, b, alpha, v, u, y);
   }
@@ -32,6 +35,8 @@ RK_S32 color_tbl_argb_to_avuy(const RK_U32 *pu32RgbaTbl, RK_U32 *pu32AvuyTbl) {
 /* Match an RGB value to a particular palette index */
 RK_U8 find_argb_color_tbl_by_order(const RK_U32 *pal, RK_U32 len,
                                    RK_U32 u32ArgbColor) {
+  if (!pal || !len || len > PALETTE_TABLE_LEN)
+    return 0;
   RK_U8 a, r, g, b;
   RK_U32 i = 0;
   RK_U8 pixel = 0;
@@ -68,29 +73,15 @@ RK_U8 find_argb_color_tbl_by_order(const RK_U32 *pal, RK_U32 len,
 
 RK_U8 find_argb_color_tbl_by_dichotomy(const RK_U32 *pal, RK_U32 len,
                                        RK_U32 u32ArgbColor) {
-  int start, mid, end;
-  start = 0;
-  end = len;
-  mid = 0;
-
-  while (start < end) {
-    mid = (start + end) / 2;
-    if (u32ArgbColor > pal[mid])
-      start = mid;
-    else
-      end = mid;
-
-    // not equal, but very close.
-    if (end - start <= 1) {
-      int delta0 = u32ArgbColor - pal[start];
-      int delta1 = pal[end] - u32ArgbColor;
-      if (abs(delta0) > abs(delta1))
-        mid = end;
-      else
-        mid = start;
-      break;
-    }
-  }
-
-  return mid;
+  if (!pal || !len || len > PALETTE_TABLE_LEN)
+    return 0;
+  const auto *upper = std::lower_bound(pal, pal + len, u32ArgbColor);
+  if (upper == pal)
+    return 0;
+  if (upper == pal + len)
+    return len - 1;
+  // Both differences are nonnegative, including at the extremes of ARGB.
+  if (u32ArgbColor - upper[-1] <= *upper - u32ArgbColor)
+    --upper;
+  return static_cast<RK_U8>(upper - pal);
 }
