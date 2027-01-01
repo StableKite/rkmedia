@@ -15,17 +15,27 @@ The core tests cover pixel formats, buffer sizes and metadata, C channel
 validation, pool exhaustion, copies held past pool shutdown, and eight concurrent
 workers sharing four buffers. Checks remain active in Release builds.
 
+`buffer_extra` exercises concurrent pool shutdown, capture lifetime,
+independent metadata on zero-copy views and error reporting for DMA sync.
+The C API shares pixel or sample storage across views. Each handle controls
+its own size and timestamp. Release every handle exactly once. Closing a
+pool wakes blocked getters and preserves storage for existing views.
+Build with `-DTIMESTAMP_DEBUG=ON` to exercise the timestamp recorder.
+
 With Flow enabled, `encoder_config` checks video parameters and the results
 of control requests. It uses a test flow that deliberately rejects requests
 so callers can verify that the error is propagated. A successful request
 means the flow accepted it. Hardware can still reject the setting later.
-Static builds also parse fractional rates concurrently and check the crop
+Static builds also parse fractional rates on six threads with separate and
+shared input maps, check that absent keys stay absent, and verify the crop
 rectangle after serialization. The generic parser accepts positive rational
 frame rates, including 30000/1001. Codec and SoC limits still apply. The test
 of the default bitrate for 3840×2160 at 120 fps checks only the arithmetic.
 
 In static builds, `video_flow` uses a probe encoder to verify ROI requests,
-invalid setup, and configuration dumps during encoding. With the detection
+invalid setup, and configuration dumps during encoding. It checks the
+50-request limit, replacement of OSD updates per region and reentrant
+destruction of a queued owner. With the detection
 test headers and the vendor motion library disabled, it also exercises the
 motion adapter with a test algorithm. The public motion helper retains the
 detector until detachment and completion of outstanding requests. A null
@@ -50,6 +60,24 @@ The decoder leaves the input buffer intact. After -EAGAIN, fetch pending
 images and retry with the same input. A synchronous flow now forwards all
 frames emitted in one call to downstream consumers. Flow intervals accept
 decimal rates and positive fractions such as 30000/1001.
+
+The same test decodes independent HEVC and JPEG packets in alternating
+96×48 and 128×80 resolutions, including MJPEG. It compares luma, chroma,
+dimensions and timestamps through the C++ and C interfaces. It covers
+the last legal VDEC channel, frame and stream modes, queue depth, frame
+rate reduction and stopping and resuming reception. The depth limits
+outstanding handles, including queued packets. Lowering it preserves packets
+already accepted. A depth of zero suspends new reservations. Monitor the
+encoder descriptor with poll and dequeue with RK_MPI_SYS_GetMediaBuffer.
+Stopping reception clears the pending notification and queued packets.
+
+With Ogg and Vorbis development libraries installed, add
+`-DOGG=ON -DOGGVORBIS=ON -DOGGVORBIS_MUXER=ON -DOGGVORBIS_DEMUXER=ON`
+and enable `VORBIS_ENCODER` and `OGG_MUXER`. The `ogg` test encodes
+synthetic mono and stereo PCM, compares returned pages with stream and
+callback output, and decodes seekable and forward-only input. It measures
+sample counts and signal error and tests short writes, malformed headers,
+and the final packet containing both audio and the end marker.
 
 The `annexb` test covers mixed three- and four-byte prefixes, parameter sets,
 truncated units and H.264 and HEVC random-access frames. The combined getters

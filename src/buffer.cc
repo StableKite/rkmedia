@@ -6,7 +6,9 @@
 
 #include <algorithm>
 #include <assert.h>
+#include <cerrno>
 #include <fcntl.h>
+#include <new>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
@@ -45,16 +47,6 @@ static MediaBuffer alloc_common_memory(size_t size) {
   if (!buffer)
     return MediaBuffer();
   return MediaBuffer(buffer, size, -1, buffer, free_common_memory);
-}
-
-static MediaGroupBuffer *alloc_common_memory_group(size_t size) {
-  void *buffer = malloc(size);
-  if (!buffer)
-    return nullptr;
-  MediaGroupBuffer *mgb =
-      new MediaGroupBuffer(buffer, size, -1, buffer, free_common_memory);
-
-  return mgb;
 }
 
 #ifdef LIBION
@@ -130,7 +122,7 @@ static MediaBuffer alloc_ion_memory(size_t size) {
     close(fd);
     goto err;
   }
-  buffer = new IonBuffer(client, handle, fd, ptr, size);
+  buffer = new (std::nothrow) IonBuffer(client, handle, fd, ptr, size);
   if (!buffer) {
     ion_free(client, handle);
     ion_close(client);
@@ -277,9 +269,11 @@ public:
                    dmcb.height, dmcb.bpp);
       return;
     }
-    assert(dmcb.handle > 0);
-    assert(dmcb.size >= dmcb.width * dmcb.height * dmcb.bpp / 8);
     handle = dmcb.handle;
+    if (!handle || dmcb.size < len || dmcb.size > SIZE_MAX) {
+      RKMEDIA_LOGE("Invalid dumb buffer allocation for %zu bytes\n", len);
+      return;
+    }
     len = dmcb.size;
     ret = drmPrimeHandleToFD(dev->fd, dmcb.handle, DRM_CLOEXEC, &fd);
     if (ret) {
@@ -348,7 +342,7 @@ static MediaBuffer alloc_drm_memory(size_t size, unsigned int flag,
   do {
     if (!drm_dev || !drm_dev->Valid())
       break;
-    db = new DrmBuffer(drm_dev, size, flag);
+    db = new (std::nothrow) DrmBuffer(drm_dev, size, flag);
     if (!db || !db->Valid())
       break;
     if (map && !db->MapToVirtual())
@@ -358,30 +352,6 @@ static MediaBuffer alloc_drm_memory(size_t size, unsigned int flag,
   if (db)
     delete db;
   return MediaBuffer();
-}
-
-static MediaGroupBuffer *alloc_drm_memory_group(size_t size, unsigned int flag,
-                                                bool map = true) {
-  const static std::shared_ptr<DrmDevice> &drm_dev = DrmDevice::GetInstance();
-  DrmBuffer *db = nullptr;
-
-  do {
-    if (!drm_dev || !drm_dev->Valid())
-      break;
-    db = new DrmBuffer(drm_dev, size, flag);
-    if (!db || !db->Valid())
-      break;
-    if (map && !db->MapToVirtual())
-      break;
-    MediaGroupBuffer *mgb = nullptr;
-    mgb =
-        new MediaGroupBuffer(db->map_ptr, db->len, db->fd, db, free_drm_memory);
-    return mgb;
-  } while (false);
-  if (db)
-    delete db;
-
-  return nullptr;
 }
 
 #endif
@@ -396,6 +366,8 @@ std::shared_ptr<MediaBuffer> MediaBuffer::Alloc(size_t size, MemType type,
 
 MediaBuffer MediaBuffer::Alloc2(size_t size, MemType type, unsigned int flag) {
   (void)flag;
+  if (!size)
+    return MediaBuffer();
   switch (type) {
   case MemType::MEM_COMMON:
     return alloc_common_memory(size);
@@ -413,6 +385,8 @@ MediaBuffer MediaBuffer::Alloc2(size_t size, MemType type, unsigned int flag) {
   }
 }
 
+_LOCAL int SyncDmaBuffer(int fd, bool readonly, bool start);
+
 std::shared_ptr<MediaBuffer> MediaBuffer::Clone(MediaBuffer &src,
                                                 MemType dst_type) {
   size_t size = src.GetValidSize();
@@ -423,17 +397,29 @@ std::shared_ptr<MediaBuffer> MediaBuffer::Clone(MediaBuffer &src,
     LOG_NO_MEMORY();
     return nullptr;
   }
-  src.BeginCPUAccess(true);
-  new_buffer->BeginCPUAccess(false);
+  if (SyncDmaBuffer(src.GetFD(), true, true))
+    return nullptr;
+  if (SyncDmaBuffer(new_buffer->GetFD(), false, true)) {
+    SyncDmaBuffer(src.GetFD(), true, false);
+    return nullptr;
+  }
   memcpy(new_buffer->GetPtr(), src.GetPtr(), size);
-  new_buffer->EndCPUAccess(false);
-  src.EndCPUAccess(true);
+  const int dst_status = SyncDmaBuffer(new_buffer->GetFD(), false, false);
+  if (SyncDmaBuffer(src.GetFD(), true, false) || dst_status)
+    return nullptr;
   new_buffer->SetValidSize(size);
   new_buffer->CopyAttribute(src);
   return new_buffer;
 }
 
 void MediaBuffer::CopyAttribute(MediaBuffer &src_attr) {
+  for (size_t i = 0; i < NUM_DATA_POINTERS; ++i) {
+    const auto plane = src_attr.GetPtrArray(i);
+    const auto offset = reinterpret_cast<uintptr_t>(plane) -
+                        reinterpret_cast<uintptr_t>(src_attr.GetPtr());
+    if (plane && offset < valid_size)
+      ptrArray[i] = static_cast<unsigned char *>(ptr) + offset;
+  }
   type = src_attr.GetType();
   user_flag = src_attr.GetUserFlag();
   ustimestamp = src_attr.GetUSTimeStamp();
@@ -454,53 +440,40 @@ struct dma_buf_sync {
 #define DMA_BUF_BASE 'b'
 #define DMA_BUF_IOCTL_SYNC _IOW(DMA_BUF_BASE, 0, struct dma_buf_sync)
 
-void MediaBuffer::BeginCPUAccess(bool readonly) {
-  struct dma_buf_sync sync = {0};
-
+int SyncDmaBuffer(int fd, bool readonly, bool start) {
   if (fd < 0)
-    return;
-
-  if (readonly)
-    sync.flags = DMA_BUF_SYNC_READ | DMA_BUF_SYNC_START;
-  else
-    sync.flags = DMA_BUF_SYNC_RW | DMA_BUF_SYNC_START;
-
-  int ret = ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync);
+    return 0;
+  struct dma_buf_sync sync = {};
+  sync.flags = (readonly ? DMA_BUF_SYNC_READ : DMA_BUF_SYNC_RW) |
+               (start ? DMA_BUF_SYNC_START : DMA_BUF_SYNC_END);
+  int ret;
+  do {
+    ret = ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync);
+  } while (ret < 0 && (errno == EINTR || errno == EAGAIN));
   if (ret < 0)
     RKMEDIA_LOGI("%s: %s\n", __func__, strerror(errno));
+  return ret;
+}
+
+void MediaBuffer::BeginCPUAccess(bool readonly) {
+  SyncDmaBuffer(fd, readonly, true);
 }
 
 void MediaBuffer::EndCPUAccess(bool readonly) {
-  struct dma_buf_sync sync = {0};
-
-  if (fd < 0)
-    return;
-
-  if (readonly)
-    sync.flags = DMA_BUF_SYNC_READ | DMA_BUF_SYNC_END;
-  else
-    sync.flags = DMA_BUF_SYNC_RW | DMA_BUF_SYNC_END;
-
-  int ret = ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync);
-  if (ret < 0)
-    RKMEDIA_LOGI("%s: %s\n", __func__, strerror(errno));
+  SyncDmaBuffer(fd, readonly, false);
 }
 
 MediaGroupBuffer *MediaGroupBuffer::Alloc(size_t size,
                                           MediaBuffer::MemType type,
                                           unsigned int flag) {
-  (void)flag;
-  switch (type) {
-  case MediaBuffer::MemType::MEM_COMMON:
-    return alloc_common_memory_group(size);
-#ifdef LIBDRM
-  case MediaBuffer::MemType::MEM_HARD_WARE:
-    return alloc_drm_memory_group(size, flag);
-#endif
-  default:
-    RKMEDIA_LOGI("unknown memtype\n");
+  auto storage = MediaBuffer::Alloc2(size, type, flag);
+  if (!storage.GetSize())
     return nullptr;
-  }
+  auto *buffer = new (std::nothrow) MediaGroupBuffer(
+      storage.GetPtr(), storage.GetSize(), storage.GetFD());
+  if (buffer)
+    buffer->userdata = storage.GetUserData();
+  return buffer;
 }
 
 // A returned MediaBuffer can be copied into an ImageBuffer. Keep its backing
@@ -551,16 +524,28 @@ BufferPool::BufferPool(int cnt, int size, MediaBuffer::MemType type,
   state = std::move(pending);
 }
 
-bool BufferPool::IsValid() const { return state != nullptr; }
+bool BufferPool::IsValid() const {
+  if (!state)
+    return false;
+  std::lock_guard<std::mutex> lock(state->mutex);
+  return !state->closed;
+}
 
-BufferPool::~BufferPool() {
+BufferPool::~BufferPool() { Close(); }
+
+void BufferPool::Close() {
   if (!state)
     return;
-  std::lock_guard<std::mutex> lock(state->mutex);
-  state->closed = true;
-  state->ready.clear();
-  for (const auto &buffer : state->busy)
-    buffer->SetBufferPool(nullptr);
+  State::Buffers released;
+  {
+    std::lock_guard<std::mutex> lock(state->mutex);
+    if (state->closed)
+      return;
+    state->closed = true;
+    released.swap(state->ready);
+    for (const auto &buffer : state->busy)
+      buffer->SetBufferPool(nullptr);
+  }
   state->available.notify_all();
 }
 

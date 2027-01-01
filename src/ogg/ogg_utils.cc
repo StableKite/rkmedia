@@ -4,7 +4,7 @@
 
 #include "ogg_utils.h"
 
-#include <assert.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "utils.h"
@@ -14,8 +14,13 @@ namespace easymedia {
 std::shared_ptr<MediaBuffer>
 PackOggPackets(const std::list<ogg_packet> &ogg_packets) {
   size_t total_size = 0;
-  for (const ogg_packet &packet : ogg_packets)
+  for (const ogg_packet &packet : ogg_packets) {
+    if (!packet.packet || packet.bytes <= 0 ||
+        total_size > SIZE_MAX - sizeof(packet) ||
+        static_cast<size_t>(packet.bytes) > SIZE_MAX - sizeof(packet) - total_size)
+      return nullptr;
     total_size += (sizeof(ogg_packet) + packet.bytes);
+  }
   if (total_size == 0)
     return nullptr;
   auto out = MediaBuffer::Alloc(total_size);
@@ -42,18 +47,29 @@ bool UnpackOggData(void *in_buffer, size_t in_size,
   if (!in_buffer || in_size < sizeof(ogg_packet))
     return false;
   unsigned char *buffer = (unsigned char *)in_buffer;
-  size_t offset = 0;
-  while (offset < in_size) {
-    ogg_packet packet = *((ogg_packet *)(buffer + offset));
-    assert(packet.packet == buffer + offset + sizeof(ogg_packet));
-    offset += (sizeof(ogg_packet) + packet.bytes);
-    ogg_packets.push_back(std::move(packet));
+  std::list<ogg_packet> packets;
+  while (in_size) {
+    // Payloads have arbitrary lengths. The next header may be unaligned and
+    // the packed data may have been copied to another allocation.
+    ogg_packet packet;
+    if (in_size < sizeof(packet))
+      return false;
+    memcpy(&packet, buffer, sizeof(packet));
+    buffer += sizeof(packet);
+    in_size -= sizeof(packet);
+    if (packet.bytes <= 0 || static_cast<size_t>(packet.bytes) > in_size)
+      return false;
+    packet.packet = buffer;
+    packets.push_back(packet);
+    buffer += packet.bytes;
+    in_size -= packet.bytes;
   }
+  ogg_packets.splice(ogg_packets.end(), packets);
   return true;
 }
 
 ogg_packet *ogg_packet_clone(const ogg_packet &orig) {
-  if (orig.bytes <= 0)
+  if (!orig.packet || orig.bytes <= 0)
     return nullptr;
   ogg_packet *new_packet = (ogg_packet *)malloc(sizeof(ogg_packet));
   if (!new_packet)

@@ -56,10 +56,13 @@ bool encode(Flow *f, MediaBufferVector &input_vector) {
       return false;
     bool produced = false;
     while (auto dst = af->enc->FetchOutput()) {
-      if (dst->IsEOF() || !dst->IsValid())
+      // Vorbis carries the last samples and the EOS marker in one packet.
+      if (!dst->IsValid())
         return true;
       if (!af->SetOutput(dst, 0))
         return false;
+      if (dst->IsEOF())
+        return true;
       produced = true;
     }
     if (ret == -EAGAIN) {

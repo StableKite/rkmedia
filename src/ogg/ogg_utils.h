@@ -17,6 +17,7 @@ namespace easymedia {
 
 std::shared_ptr<MediaBuffer>
 PackOggPackets(const std::list<ogg_packet> &ogg_packets);
+// The returned payloads borrow in_buffer. On failure the output is unchanged.
 bool UnpackOggData(void *in_buffer, size_t in_size,
                    std::list<ogg_packet> &ogg_packets);
 

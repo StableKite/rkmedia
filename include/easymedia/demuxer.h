@@ -35,9 +35,13 @@ public:
 
   // Indicate whether the demuxer do internally decoding
   virtual bool IncludeDecoder() { return false; }
-  // Demuxer set the value of MediaConfig
+  // Ogg/Vorbis retains the input until destruction. A null input selects
+  // the file supplied by KEY_PATH. The configuration is set on success.
   virtual bool Init(std::shared_ptr<Stream> input, MediaConfig *out_cfg) = 0;
+  // Borrowed from the current logical stream.
   virtual char **GetComment() { return nullptr; }
+  // request_size is a byte limit. Zero chooses a default. A null result
+  // signals an error, a buffer marked EOF signals the end of the stream.
   virtual std::shared_ptr<MediaBuffer> Read(size_t request_size = 0) = 0;
 
 public:

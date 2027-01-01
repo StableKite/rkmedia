@@ -10,42 +10,27 @@
 #include "buffer.h"
 #include "flow.h"
 
-#include "rkmedia_common.h"
+#include "rkmedia_buffer.h"
+
+namespace easymedia {
+_LOCAL int SyncDmaBuffer(int fd, bool readonly, bool start);
+}
 
 typedef struct _rkMEDIA_BUFFER_S {
   // Only original callback handles count against the channel depth.
   std::atomic<RK_U32> *outstanding = nullptr;
-  MB_TYPE_E type;
-  void *ptr;         // Virtual address of buffer
-  int fd;            // dma buffer fd
-  size_t size;       // The size of the buffer
-  MOD_ID_E mode_id;  // The module to which the buffer belongs
-  RK_U16 chn_id;     // The channel to which the buffer belongs
-  RK_U64 timestamp;  // buffer timesatmp
-  RK_U32 flag;       // buffer flag
-  RK_U32 tsvc_level; // buffer level
+  MB_TYPE_E type = MB_TYPE_COMMON;
+  bool is_view = false;
+  void *ptr = nullptr;
+  int fd = -1;
+  size_t size = 0;
+  MOD_ID_E mode_id = RK_ID_UNKNOW;
+  RK_U16 chn_id = 0;
+  RK_U64 timestamp = 0;
+  RK_U32 flag = 0;
+  RK_U32 tsvc_level = 0;
   std::shared_ptr<easymedia::MediaBuffer> rkmedia_mb;
-  union {
-    MB_IMAGE_INFO_S stImageInfo;
-  };
-
+  MB_IMAGE_INFO_S stImageInfo = {};
 } MEDIA_BUFFER_IMPLE;
-
-typedef struct _rkMEDIA_BUFFER_POOL_S {
-  MB_TYPE_E enType;
-  RK_U32 u32Cnt;
-  RK_U32 u32Size;
-  // media buffer pool from c++ code.
-  std::shared_ptr<easymedia::BufferPool> rkmedia_mbp;
-  // Store double information to avoid frequent conversion
-  // between c structure and c++ structure.
-  union {
-    MB_IMAGE_INFO_S stImageInfo;
-  };
-  union {
-    ImageInfo rkmediaImgInfo;
-  };
-
-} MEDIA_BUFFER_POOL_IMPLE;
 
 #endif // __RK_BUFFER_IMPL_

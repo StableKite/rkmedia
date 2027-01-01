@@ -13,6 +13,7 @@
 #include <list>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "image.h"
@@ -42,7 +43,8 @@ enum drm_rockchip_gem_mem_type {
 #ifdef RKMEDIA_TIMESTAMP_DEBUG
 class TimeStampNode {
 public:
-  TimeStampNode(std::string name, int64_t ts) : NodeName(name), NodeTs(ts) {}
+  TimeStampNode(std::string name, int64_t ts)
+      : NodeName(std::move(name)), NodeTs(ts) {}
   TimeStampNode(const TimeStampNode &TsNode) {
     NodeName = TsNode.NodeName;
     NodeTs = TsNode.NodeTs;
@@ -64,34 +66,25 @@ public:
 
 class TimeStampRecorder {
 public:
-  TimeStampRecorder() { TsNodeList.clear(); }
-
-  ~TimeStampRecorder() { TsNodeList.clear(); }
-
   void Record(std::string name, int64_t ts) {
-    TsNodeListMtx.lock();
-    TsNodeList.push_back(TimeStampNode(name, ts));
-    TsNodeListMtx.unlock();
+    std::lock_guard<std::mutex> lock(TsNodeListMtx);
+    TsNodeList.emplace_back(std::move(name), ts);
   }
 
   void Reset() {
-    TsNodeListMtx.lock();
+    std::lock_guard<std::mutex> lock(TsNodeListMtx);
     TsNodeList.clear();
-    TsNodeListMtx.unlock();
   }
 
   void Dump() {
-    int64_t ts_pre = 0;
-    int64_t ts_cur = 0;
-    TsNodeListMtx.lock();
-    for (size_t i = 0; i < TsNodeList.size(); i++) {
-      ts_cur = TsNodeList[i].NodeTs;
+    std::lock_guard<std::mutex> lock(TsNodeListMtx);
+    long double previous = 0;
+    for (const auto &node : TsNodeList) {
       printf("#[%s]:[%" PRId64 "]: %0.3fms\n",
-             TsNodeList[i].NodeName.c_str(), TsNodeList[i].NodeTs,
-             (ts_cur - ts_pre) / 1000.0);
-      ts_pre = ts_cur;
+             node.NodeName.c_str(), node.NodeTs,
+             static_cast<double>((node.NodeTs - previous) / 1000));
+      previous = node.NodeTs;
     }
-    TsNodeListMtx.unlock();
   }
 
   std::vector<TimeStampNode> TsNodeList;
@@ -142,8 +135,13 @@ public:
   void *GetPtr() const { return ptr; }
   void SetPtr(void *addr) { ptr = addr; }
   void **GetPtrArrayBase() { return ptrArray; }
-  void *GetPtrArray(size_t index) const { return ptrArray[index]; }
-  void SetPtrArray(void *addr, size_t index) { ptrArray[index] = addr; }
+  void *GetPtrArray(size_t index) const {
+    return index < NUM_DATA_POINTERS ? ptrArray[index] : nullptr;
+  }
+  void SetPtrArray(void *addr, size_t index) {
+    if (index < NUM_DATA_POINTERS)
+      ptrArray[index] = addr;
+  }
   size_t GetSize() const { return size; }
   void SetSize(size_t s) { size = s; }
   size_t GetValidSize() const { return valid_size; }
@@ -164,7 +162,7 @@ public:
   }
   void SetUSTimeStamp(int64_t us) { ustimestamp = us; }
   void SetTimeVal(const struct timeval &val) {
-    ustimestamp = val.tv_sec * 1000000LL + val.tv_usec;
+    AssignTime(val, ustimestamp);
   }
   bool IsEOF() const { return eof; }
   void SetEOF(bool val) { eof = val; }
@@ -190,7 +188,7 @@ public:
   }
   void SetAtomicClock(int64_t us) { atomic_clock = us; }
   void SetAtomicTimeVal(const struct timeval &val) {
-    atomic_clock = val.tv_sec * 1000000LL + val.tv_usec;
+    AssignTime(val, atomic_clock);
   }
 
   void SetUserData(std::shared_ptr<void> user_data) { userdata = user_data; }
@@ -200,8 +198,8 @@ public:
     if (index < 0) {
       related_sptrs.push_back(rdata);
       return;
-    } else if (index >= (int)related_sptrs.size()) {
-      related_sptrs.resize(index + 1);
+    } else if (static_cast<size_t>(index) >= related_sptrs.size()) {
+      related_sptrs.resize(static_cast<size_t>(index) + 1);
     }
     related_sptrs[index] = rdata;
   }
@@ -243,6 +241,17 @@ public:
 #endif // RKMEDIA_TIMESTAMP_DEBUG
 
 private:
+  // Keep the last timestamp if a driver returns an unrepresentable timeval.
+  static void AssignTime(const struct timeval &val, int64_t &timestamp) {
+    if (val.tv_sec < INT64_MIN / 1000000 || val.tv_sec > INT64_MAX / 1000000)
+      return;
+    const int64_t seconds = val.tv_sec * 1000000LL;
+    if ((val.tv_usec > 0 && seconds > INT64_MAX - val.tv_usec) ||
+        (val.tv_usec < 0 && seconds < INT64_MIN - val.tv_usec))
+      return;
+    timestamp = seconds + val.tv_usec;
+  }
+
   // copy attributs except buffer
   void CopyAttribute(MediaBuffer &src_attr);
 
@@ -287,8 +296,11 @@ public:
   SampleInfo &GetSampleInfo() { return sample_info; }
   size_t GetSampleSize() const { return ::GetSampleSize(sample_info); }
   void SetSamples(int num) {
+    const auto stride = GetSampleSize();
+    if (num < 0 || !stride || static_cast<size_t>(num) > GetSize() / stride)
+      num = 0;
     sample_info.nb_samples = num;
-    SetValidSize(num * GetSampleSize());
+    SetValidSize(num * stride);
   }
   int GetSamples() const { return sample_info.nb_samples; }
   void SetChannels(int num) { sample_info.channels = num; }
@@ -316,7 +328,7 @@ public:
     // if set a valid info, set valid size
     size_t s = CalPixFmtSize(info);
     if (s > 0)
-      SetValidSize(s);
+      SetValidSize(s <= GetSize() ? s : 0);
   }
   virtual ~ImageBuffer() = default;
   virtual PixelFormat GetPixelFormat() const override {
@@ -394,6 +406,8 @@ public:
 
   void DumpInfo();
   bool IsValid() const;
+  // Stop acquisition and wake all blocked callers. Existing views remain valid.
+  void Close();
   BufferPool(const BufferPool &) = delete;
   BufferPool &operator=(const BufferPool &) = delete;
 

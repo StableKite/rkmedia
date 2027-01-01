@@ -31,7 +31,12 @@ FFMpegDecoder::FFMpegDecoder(const char *param)
 }
 
 bool FFMpegDecoder::Init() {
-  pkt = av_packet_alloc();
+  // The factory already calls Init. Explicit initialization by an application
+  // must not replace a live parser, its pending packet or its codec context.
+  if (ffmpeg_context)
+    return true;
+  if (!pkt)
+    pkt = av_packet_alloc();
   if (!pkt) {
     return false;
   }
@@ -41,7 +46,7 @@ bool FFMpegDecoder::Init() {
     return false;
   }
 
-  if (need_split) {
+  if (need_split && !parser) {
     parser = av_parser_init(codec->id);
     if (!parser) {
       RKMEDIA_LOGI("parser not found\n");
@@ -58,6 +63,7 @@ bool FFMpegDecoder::Init() {
   ffmpeg_context->pkt_timebase = AVRational{1, 1000000};
   if (avcodec_open2(ffmpeg_context, codec, NULL) < 0) {
     RKMEDIA_LOGI("Could not open codec\n");
+    avcodec_free_context(&ffmpeg_context);
     return false;
   }
   return true;
@@ -71,6 +77,8 @@ int FFMpegDecoder::Process(const std::shared_ptr<MediaBuffer> &input _UNUSED,
 }
 
 int FFMpegDecoder::SendInput(const std::shared_ptr<MediaBuffer> &input) {
+  if (!ffmpeg_context)
+    return -EINVAL;
   // Flow probes asynchronous support with a null input before the first frame.
   if (!input && !started)
     return 0;
@@ -123,9 +131,11 @@ int FFMpegDecoder::SendInput(const std::shared_ptr<MediaBuffer> &input) {
     if (parser) {
       int left = static_cast<int>(size - offset);
       const auto ts = offset ? AV_NOPTS_VALUE : pts;
+      // FFmpeg associates timestamps with byte offsets. Starting at -1
+      // loses the first packet's timestamp even for a frame-aligned stream.
       int used = av_parser_parse2(parser, ffmpeg_context, &pkt->data, &pkt->size,
                                   left ? padded.data() + offset : nullptr,
-                                  left, ts, ts, -1);
+                                  left, ts, ts, parser->cur_offset);
       if (used < 0 || used > left || (left && !used && !pkt->size))
         return finish(-EINVAL);
       offset += used;
@@ -152,6 +162,10 @@ int FFMpegDecoder::SendInput(const std::shared_ptr<MediaBuffer> &input) {
 }
 
 std::shared_ptr<MediaBuffer> FFMpegDecoder::FetchOutput() {
+  if (!ffmpeg_context) {
+    errno = EINVAL;
+    return nullptr;
+  }
   int ret, size;
   auto release = [](AVFrame *f) { av_frame_free(&f); };
   std::unique_ptr<AVFrame, decltype(release)> frame(av_frame_alloc(), release);
@@ -209,8 +223,11 @@ FFMpegDecoder::~FFMpegDecoder() {
 }
 DEFINE_VIDEO_DECODER_FACTORY(FFMpegDecoder)
 const char *FACTORY(FFMpegDecoder)::ExpectedInputDataType() {
-  return TYPENEAR(IMAGE_JPEG) TYPENEAR(VIDEO_H264) TYPENEAR(VIDEO_H265);
+  return TYPENEAR(IMAGE_JPEG) TYPENEAR(VIDEO_MJPEG) TYPENEAR(VIDEO_H264)
+      TYPENEAR(VIDEO_H265);
 }
-const char *FACTORY(FFMpegDecoder)::OutPutDataType() { return IMAGE_NV12; }
+const char *FACTORY(FFMpegDecoder)::OutPutDataType() {
+  return TYPENEAR(IMAGE_NV12) TYPENEAR(IMAGE_YUV420P);
+}
 
 } // namespace easymedia

@@ -64,7 +64,21 @@ static void check_audio(CODEC_TYPE_E codec) {
     CHECK(!RK_MPI_MB_ReleaseBuffer(pcm));
   }
   CHECK(!RK_MPI_MB_POOL_Destroy(pool));
+  // Stop must clear the readiness notification for a packet left unread.
+  MEDIA_BUFFER pending = RK_MPI_MB_CreateAudioBuffer(320, RK_FALSE);
+  CHECK(pending && RK_MPI_MB_GetPtr(pending));
+  memset(RK_MPI_MB_GetPtr(pending), 0, 320);
+  CHECK(!RK_MPI_MB_SetSize(pending, 320));
+  CHECK(!RK_MPI_MB_SetTimestamp(pending, 10000060000ULL));
+  CHECK(!RK_MPI_SYS_DevSendMediaBuffer(RK_ID_AENC, 0, 0, pending));
+  CHECK(!RK_MPI_MB_ReleaseBuffer(pending));
+  CHECK(poll(&fd, 1, 3000) == 1 && (fd.revents & POLLIN));
+  CHECK(!RK_MPI_SYS_StopGetMediaBuffer(RK_ID_AENC, 0));
+  CHECK(!poll(&fd, 1, 0));
+  CHECK(!RK_MPI_SYS_StartGetMediaBuffer(RK_ID_AENC, 0));
+  CHECK(!RK_MPI_SYS_GetMediaBuffer(RK_ID_AENC, 0, 0));
   CHECK(!RK_MPI_AENC_DestroyChn(0));
+  CHECK(RK_MPI_SYS_StopGetMediaBuffer(RK_ID_AENC, 0) < 0);
   CHECK(!RK_MPI_ADEC_DestroyChn(0));
   CHECK(RK_MPI_AENC_GetFd(0) < 0);
 }

@@ -4,7 +4,9 @@
 
 #include "encoder.h"
 
-#include <assert.h>
+#include <algorithm>
+#include <cerrno>
+#include <cmath>
 #include <deque>
 
 extern "C" {
@@ -17,7 +19,6 @@ extern "C" {
 
 namespace easymedia {
 
-// A encoder which call the libvorbisenc interface.
 class VorbisEncoder : public AudioEncoder {
 public:
   VorbisEncoder(const char *param);
@@ -35,6 +36,13 @@ public:
   virtual std::shared_ptr<MediaBuffer> FetchOutput() override;
 
 private:
+  int Encode(const uint8_t *pcm, int samples);
+  std::mutex mutex;
+  bool started = false;
+  bool ready = false;
+  bool drained = false;
+  bool have_origin = false;
+  int64_t origin = 0;
   vorbis_info vi;    /* struct that stores all the static vorbis bitstream
                         settings */
   vorbis_comment vc; /* struct that stores all the user comments */
@@ -67,10 +75,16 @@ static int __ogg_packet_free(void *p) {
 }
 
 bool VorbisEncoder::InitConfig(const MediaConfig &cfg) {
-  if (!vi.codec_setup)
+  std::lock_guard<std::mutex> lock(mutex);
+  if (started || !vi.codec_setup)
     return false;
   const AudioConfig &ac = cfg.aud_cfg;
   const SampleInfo &si = ac.sample_info;
+  if (si.fmt != SAMPLE_FMT_S16 || si.channels <= 0 || si.channels > 255 ||
+      si.sample_rate <= 0 || si.nb_samples < 0 || !std::isfinite(ac.quality) ||
+      ac.quality < -0.1f || ac.quality > 1.0f)
+    return false;
+  started = true;
   // set vbr
   int ret =
       vorbis_encode_init_vbr(&vi, si.channels, si.sample_rate, ac.quality);
@@ -110,70 +124,93 @@ bool VorbisEncoder::InitConfig(const MediaConfig &cfg) {
     RKMEDIA_LOGI("PackOggPackets failed\n");
     return false;
   }
-  return AudioEncoder::InitConfig(cfg);
+  ready = AudioEncoder::InitConfig(cfg);
+  return ready;
 }
 
 int VorbisEncoder::SendInput(const std::shared_ptr<MediaBuffer> &input) {
-  assert(input->GetType() == Type::Audio);
-  auto sample_buffer = std::static_pointer_cast<SampleBuffer>(input);
-  SampleInfo &info = sample_buffer->GetSampleInfo();
-  if (info.channels != 2 || info.fmt != SAMPLE_FMT_S16) {
-    RKMEDIA_LOGI("libvorbisenc only support s16 with 2ch\n");
-    return -1;
-  }
-
-  int ret;
-  int sample_num = sample_buffer->GetSamples();
-  if (sample_num == 0) {
-    if ((ret = vorbis_analysis_wrote(&vd, 0)) < 0) {
-      RKMEDIA_LOGI("vorbis_analysis_wrote 0 failed, ret = %d\n", ret);
-      return -1;
+  std::lock_guard<std::mutex> lock(mutex);
+  if (!ready)
+    return -EINVAL;
+  const bool empty = !input || !input->IsValid();
+  if (drained)
+    return empty ? 0 : -EPIPE;
+  if (input && (!empty || !input->IsEOF())) {
+    if (input->GetType() != Type::Audio ||
+        input->GetSampleFormat() != SAMPLE_FMT_S16)
+      return -EINVAL;
+    const SampleInfo &info =
+        std::static_pointer_cast<SampleBuffer>(input)->GetSampleInfo();
+    const size_t stride = vi.channels * 2;
+    const size_t bytes = input->GetValidSize();
+    if (info.channels != vi.channels || info.sample_rate != vi.rate ||
+        info.nb_samples < 0 || bytes > input->GetSize() || bytes % stride ||
+        bytes / stride != static_cast<size_t>(info.nb_samples) ||
+        (bytes && !input->GetPtr()))
+      return -EINVAL;
+    if (bytes && cached_ogg_packets.size() >= MAX_CACHED_SIZE)
+      return -EAGAIN;
+    if (bytes && !have_origin) {
+      origin = input->GetUSTimeStamp();
+      have_origin = true;
     }
-  } else {
-    if (cached_ogg_packets.size() > MAX_CACHED_SIZE) {
-      RKMEDIA_LOGI("cached packets must be page out first\n");
-      return -1;
-    }
-    int i;
-    signed char *readbuffer = (signed char *)sample_buffer->GetPtr();
-    float **buffer = vorbis_analysis_buffer(&vd, sample_num);
-    /* uninterleave samples */
-    for (i = 0; i < sample_num; i++) {
-      buffer[0][i] =
-          ((readbuffer[i * 4 + 1] << 8) | (0x00ff & (int)readbuffer[i * 4])) /
-          32768.f;
-      buffer[1][i] = ((readbuffer[i * 4 + 3] << 8) |
-                      (0x00ff & (int)readbuffer[i * 4 + 2])) /
-                     32768.f;
-    }
-
-    /* tell the library how much we actually submitted */
-    if ((ret = vorbis_analysis_wrote(&vd, i)) < 0) {
-      RKMEDIA_LOGI("vorbis_analysis_wrote %d failed, ret = %d\n", i, ret);
-      return -1;
+    const uint8_t *pcm = static_cast<const uint8_t *>(input->GetPtr());
+    for (int left = info.nb_samples; left > 0;) {
+      const int count = std::min(left, 4096);
+      int ret = Encode(pcm, count);
+      if (ret < 0) {
+        ready = false;
+        return ret;
+      }
+      pcm += count * stride;
+      left -= count;
     }
   }
+  if (!empty && !input->IsEOF())
+    return 0;
+  int ret = Encode(nullptr, 0);
+  drained = ret == 0;
+  ready = drained;
+  return ret;
+}
+
+int VorbisEncoder::Encode(const uint8_t *pcm, int samples) {
+  if (samples) {
+    float **channels = vorbis_analysis_buffer(&vd, samples);
+    if (!channels)
+      return -ENOMEM;
+    for (int i = 0; i < samples; ++i) {
+      for (int ch = 0; ch < vi.channels; ++ch, pcm += 2) {
+        // S16LE can be unaligned. Shift unsigned bytes, then sign-extend.
+        const int value = pcm[0] | (pcm[1] << 8);
+        channels[ch][i] = (value >= 32768 ? value - 65536 : value) / 32768.f;
+      }
+    }
+  }
+  int ret = vorbis_analysis_wrote(&vd, samples);
+  if (ret < 0)
+    return -EIO;
   ogg_packet op;
-  while ((ret = vorbis_analysis_blockout(&vd, &vb) == 1)) {
+  while ((ret = vorbis_analysis_blockout(&vd, &vb)) == 1) {
     if ((ret = vorbis_analysis(&vb, NULL)) < 0)
       break;
     if ((ret = vorbis_bitrate_addblock(&vb)) < 0)
       break;
     while ((ret = vorbis_bitrate_flushpacket(&vd, &op)) == 1) {
+      if (op.granulepos < 0 || op.granulepos > INT64_MAX / 1000000)
+        return -EOVERFLOW;
+      const int64_t offset = op.granulepos * 1000000 / vi.rate;
+      if (origin > INT64_MAX - offset)
+        return -EOVERFLOW;
       ogg_packet *new_packet = ogg_packet_clone(op);
-      if (!new_packet) {
-        errno = ENOMEM;
-        return -1;
-      }
+      if (!new_packet)
+        return -ENOMEM;
       std::shared_ptr<MediaBuffer> buffer =
           std::make_shared<MediaBuffer>(new_packet->packet, new_packet->bytes,
                                         -1, new_packet, __ogg_packet_free);
-      if (!buffer) {
-        errno = ENOMEM;
-        return -1;
-      }
       buffer->SetValidSize(op.bytes);
-      buffer->SetUSTimeStamp(op.granulepos);
+      buffer->SetType(Type::Audio);
+      buffer->SetUSTimeStamp(origin + offset);
       buffer->SetEOF(op.e_o_s);
       buffer->SetUserFlag(gBufferFlag);
       cached_ogg_packets.push_back(buffer);
@@ -194,8 +231,11 @@ int VorbisEncoder::SendInput(const std::shared_ptr<MediaBuffer> &input) {
 
 // output: userdata is the ogg_packet while ptr is the ogg_packet.packet.
 std::shared_ptr<MediaBuffer> VorbisEncoder::FetchOutput() {
-  if (cached_ogg_packets.size() == 0)
+  std::lock_guard<std::mutex> lock(mutex);
+  if (cached_ogg_packets.empty()) {
+    errno = drained ? 0 : EAGAIN;
     return nullptr;
+  }
   auto buffer = cached_ogg_packets.front();
   cached_ogg_packets.pop_front();
   return buffer;

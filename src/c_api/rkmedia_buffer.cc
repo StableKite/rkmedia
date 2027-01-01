@@ -3,7 +3,8 @@
 // found in the LICENSE file.
 
 #include <limits.h>
-#include <stdlib.h>
+#include <new>
+#include <unordered_map>
 
 #include "rkmedia_buffer.h"
 #include "image.h"
@@ -75,152 +76,165 @@ RK_S32 RK_MPI_MB_ReleaseBuffer(MEDIA_BUFFER mb) {
   return RK_ERR_SYS_OK;
 }
 
-RK_S32 RK_MPI_MB_BeginCPUAccess(MEDIA_BUFFER mb, RK_BOOL bReadonly) {
-  MEDIA_BUFFER_IMPLE *mb_impl = (MEDIA_BUFFER_IMPLE *)mb;
+namespace {
+
+using easymedia::MediaBuffer;
+
+MediaBuffer::MemType MemoryType(RK_BOOL hardware) {
+  return hardware ? MediaBuffer::MemType::MEM_HARD_WARE
+                  : MediaBuffer::MemType::MEM_COMMON;
+}
+
+unsigned int MemoryFlags(RK_U16 flags) {
+  if (flags & MB_FLAG_PHY_ADDR_CONSECUTIVE)
+    return easymedia::ROCKCHIP_BO_CONTIG;
+  if (flags & MB_FLAG_NOCACHED)
+    return 0;
+  return easymedia::ROCKCHIP_BO_CACHABLE;
+}
+
+MEDIA_BUFFER_IMPLE *MakeHandle(std::shared_ptr<MediaBuffer> storage,
+                               MB_TYPE_E type) {
+  if (!storage)
+    return nullptr;
+  auto *mb = new (std::nothrow) MEDIA_BUFFER_IMPLE;
   if (!mb)
+    return nullptr;
+  mb->ptr = storage->GetPtr();
+  mb->fd = storage->GetFD();
+  mb->type = type;
+  if (type == MB_TYPE_AUDIO)
+    storage->SetType(Type::Audio);
+  mb->rkmedia_mb = std::move(storage);
+  return mb;
+}
+
+int ImageLayout(const MB_IMAGE_INFO_S *info, int alignment, ImageInfo &out) {
+  if (!info || !info->u32Width || !info->u32Height ||
+      info->u32HorStride < info->u32Width ||
+      info->u32VerStride < info->u32Height ||
+      info->u32HorStride > INT_MAX || info->u32VerStride > INT_MAX)
+    return 0;
+  const auto fmt = StringToPixFmt(ImageTypeToString(info->enImgType).c_str());
+  if (fmt == PIX_FMT_NONE)
+    return 0;
+  // Subsampled planes require complete chroma pairs, including padding.
+  const bool yuv420 = fmt == PIX_FMT_NV12 || fmt == PIX_FMT_NV21 ||
+                      fmt == PIX_FMT_YUV420P;
+  const bool yuv422 = fmt == PIX_FMT_NV16 || fmt == PIX_FMT_NV61 ||
+                      fmt == PIX_FMT_YUV422P || fmt == PIX_FMT_YUYV422 ||
+                      fmt == PIX_FMT_UYVY422;
+  if ((yuv420 && info->u32VerStride % 2) ||
+      ((yuv420 || yuv422) && info->u32HorStride % 2))
+    return 0;
+  out = {fmt, static_cast<int>(info->u32Width),
+         static_cast<int>(info->u32Height), static_cast<int>(info->u32HorStride),
+         static_cast<int>(info->u32VerStride)};
+  return CalPixFmtSize(out, alignment);
+}
+
+// A camera callback can own the capture lease in a derived destructor. Refer
+// to the original object once, even after repeated conversions. Preserve the
+// user pointer for clients that inspect the buffer's storage.
+void InstallView(MEDIA_BUFFER_IMPLE &mb, std::shared_ptr<MediaBuffer> view) {
+  if (mb.outstanding && !mb.is_view)
+    view->SetUserData(std::shared_ptr<void>(mb.rkmedia_mb,
+                                            mb.rkmedia_mb->GetUserData().get()));
+  mb.rkmedia_mb = std::move(view);
+  mb.is_view = true;
+}
+
+std::shared_ptr<MediaBuffer> CopyView(const MEDIA_BUFFER_IMPLE &mb) {
+  const auto &src = *mb.rkmedia_mb;
+  // C image handles and typed PCM outputs have the corresponding derived
+  // objects. Encoded audio and caller-supplied PCM may use a plain buffer.
+  if (mb.type == MB_TYPE_IMAGE)
+    return std::make_shared<easymedia::ImageBuffer>(
+        static_cast<const easymedia::ImageBuffer &>(src));
+  if (src.GetSampleFormat() != SAMPLE_FMT_NONE)
+    return std::make_shared<easymedia::SampleBuffer>(
+        static_cast<const easymedia::SampleBuffer &>(src));
+  return std::make_shared<MediaBuffer>(src);
+}
+
+// Output callbacks may share the same frame with downstream flows.
+void DetachOutput(MEDIA_BUFFER_IMPLE &mb) {
+  if (mb.outstanding && !mb.is_view)
+    InstallView(mb, CopyView(mb));
+}
+
+RK_S32 SyncBuffer(MEDIA_BUFFER handle, bool readonly, bool start) {
+  auto *mb = static_cast<MEDIA_BUFFER_IMPLE *>(handle);
+  if (!mb || !mb->rkmedia_mb)
     return -RK_ERR_SYS_ILLEGAL_PARAM;
+  return easymedia::SyncDmaBuffer(mb->rkmedia_mb->GetFD(), readonly, start)
+             ? -RK_ERR_SYS_ERR_STATUS
+             : RK_ERR_SYS_OK;
+}
 
-  if (mb_impl->rkmedia_mb)
-    mb_impl->rkmedia_mb->BeginCPUAccess(bReadonly);
+} // namespace
 
-  return RK_ERR_SYS_OK;
+RK_S32 RK_MPI_MB_BeginCPUAccess(MEDIA_BUFFER mb, RK_BOOL bReadonly) {
+  return SyncBuffer(mb, bReadonly, true);
 }
 
 RK_S32 RK_MPI_MB_EndCPUAccess(MEDIA_BUFFER mb, RK_BOOL bReadonly) {
-  MEDIA_BUFFER_IMPLE *mb_impl = (MEDIA_BUFFER_IMPLE *)mb;
-  if (!mb)
-    return -RK_ERR_SYS_ILLEGAL_PARAM;
-
-  if (mb_impl->rkmedia_mb)
-    mb_impl->rkmedia_mb->EndCPUAccess(bReadonly);
-
-  return RK_ERR_SYS_OK;
+  return SyncBuffer(mb, bReadonly, false);
 }
 
-MEDIA_BUFFER RK_MPI_MB_CreateAudioBuffer(RK_U32 u32BufferSize,
-                                         RK_BOOL boolHardWare) {
-  std::shared_ptr<easymedia::MediaBuffer> rkmedia_mb;
-  if (u32BufferSize == 0) {
-    rkmedia_mb = std::make_shared<easymedia::MediaBuffer>();
-  } else {
-    rkmedia_mb = easymedia::MediaBuffer::Alloc(
-        u32BufferSize, boolHardWare
-                           ? easymedia::MediaBuffer::MemType::MEM_HARD_WARE
-                           : easymedia::MediaBuffer::MemType::MEM_COMMON);
-  }
-  MEDIA_BUFFER_IMPLE *mb = new MEDIA_BUFFER_IMPLE;
-  if (!mb) {
-    RKMEDIA_LOGE("%s: no space left!\n", __func__);
-    return NULL;
-  }
+MEDIA_BUFFER RK_MPI_MB_CreateAudioBuffer(RK_U32 size, RK_BOOL hardware) try {
+  auto storage = size ? MediaBuffer::Alloc(size, MemoryType(hardware))
+                      : std::make_shared<MediaBuffer>();
+  return MakeHandle(std::move(storage), MB_TYPE_AUDIO);
+} catch (const std::bad_alloc &) {
+  return nullptr;
+}
 
-  if (!rkmedia_mb) {
-    delete mb;
-    RKMEDIA_LOGE("%s: no space left!\n", __func__);
-    return NULL;
-  }
-  mb->rkmedia_mb = rkmedia_mb;
-  mb->ptr = rkmedia_mb->GetPtr();
-  mb->fd = rkmedia_mb->GetFD();
-  mb->size = 0;
-  rkmedia_mb->SetType(Type::Audio);
-  mb->type = MB_TYPE_AUDIO;
-  mb->timestamp = 0;
-  mb->mode_id = RK_ID_UNKNOW;
-  mb->chn_id = 0;
-  mb->flag = 0;
-  mb->tsvc_level = 0;
-
+MEDIA_BUFFER RK_MPI_MB_CreateImageBuffer(MB_IMAGE_INFO_S *info, RK_BOOL hardware,
+                                         RK_U8 flags) try {
+  ImageInfo layout;
+  const auto size = ImageLayout(info, 16, layout);
+  if (!size)
+    return nullptr;
+  auto storage =
+      MediaBuffer::Alloc2(size, MemoryType(hardware), MemoryFlags(flags));
+  if (!storage.GetSize())
+    return nullptr;
+  auto *mb = MakeHandle(std::make_shared<easymedia::ImageBuffer>(storage, layout),
+                        MB_TYPE_IMAGE);
+  if (mb)
+    mb->stImageInfo = *info;
   return mb;
+} catch (const std::bad_alloc &) {
+  return nullptr;
 }
 
-static bool ValidImageGeometry(const MB_IMAGE_INFO_S *info) {
-  return info && info->u32Width && info->u32Height &&
-         info->u32HorStride >= info->u32Width &&
-         info->u32VerStride >= info->u32Height &&
-         info->u32HorStride <= INT_MAX && info->u32VerStride <= INT_MAX;
-}
-
-MEDIA_BUFFER RK_MPI_MB_CreateImageBuffer(MB_IMAGE_INFO_S *pstImageInfo,
-                                         RK_BOOL boolHardWare, RK_U8 u8Flag) {
-  if (!ValidImageGeometry(pstImageInfo))
-    return NULL;
-
-  std::string strPixFormat = ImageTypeToString(pstImageInfo->enImgType);
-  PixelFormat rkmediaPixFormat = StringToPixFmt(strPixFormat.c_str());
-  if (rkmediaPixFormat == PIX_FMT_NONE) {
-    RKMEDIA_LOGE("%s: unsupport pixformat!\n", __func__);
-    return NULL;
-  }
-  RK_U32 buf_size = CalPixFmtSize(rkmediaPixFormat, pstImageInfo->u32HorStride,
-                                  pstImageInfo->u32VerStride, 16);
-  if (buf_size == 0)
-    return NULL;
-
-  MEDIA_BUFFER_IMPLE *mb = new MEDIA_BUFFER_IMPLE;
-  if (!mb) {
-    RKMEDIA_LOGE("%s: no space left!\n", __func__);
-    return NULL;
-  }
-
-  RK_U32 u32RkmediaBufFlag = 2; // cached buffer type default
-  if (u8Flag == MB_FLAG_NOCACHED)
-    u32RkmediaBufFlag = 0;
-  else if (u8Flag == MB_FLAG_PHY_ADDR_CONSECUTIVE)
-    u32RkmediaBufFlag = 1;
-
-  auto &&rkmedia_mb = easymedia::MediaBuffer::Alloc(
-      buf_size,
-      boolHardWare ? easymedia::MediaBuffer::MemType::MEM_HARD_WARE
-                   : easymedia::MediaBuffer::MemType::MEM_COMMON,
-      u32RkmediaBufFlag);
-  if (!rkmedia_mb) {
-    delete mb;
-    RKMEDIA_LOGE("%s: no space left!\n", __func__);
-    return NULL;
-  }
-
-  ImageInfo rkmediaImageInfo = {rkmediaPixFormat, (int)pstImageInfo->u32Width,
-                                (int)pstImageInfo->u32Height,
-                                (int)pstImageInfo->u32HorStride,
-                                (int)pstImageInfo->u32VerStride};
-  mb->rkmedia_mb = std::make_shared<easymedia::ImageBuffer>(*(rkmedia_mb.get()),
-                                                            rkmediaImageInfo);
-  mb->ptr = mb->rkmedia_mb->GetPtr();
-  mb->fd = mb->rkmedia_mb->GetFD();
-  mb->size = 0;
-  mb->type = MB_TYPE_IMAGE;
-  mb->stImageInfo = *pstImageInfo;
-  mb->timestamp = 0;
-  mb->mode_id = RK_ID_UNKNOW;
-  mb->chn_id = 0;
-  mb->flag = 0;
-  mb->tsvc_level = 0;
-
-  return mb;
-}
-
-RK_S32 RK_MPI_MB_SetSize(MEDIA_BUFFER mb, RK_U32 size) {
+RK_S32 RK_MPI_MB_SetSize(MEDIA_BUFFER mb, RK_U32 size) try {
   MEDIA_BUFFER_IMPLE *mb_impl = (MEDIA_BUFFER_IMPLE *)mb;
   if (!mb_impl || !mb_impl->rkmedia_mb || size > mb_impl->rkmedia_mb->GetSize())
     return -RK_ERR_SYS_ILLEGAL_PARAM;
 
+  DetachOutput(*mb_impl);
   mb_impl->size = size;
   mb_impl->rkmedia_mb->SetValidSize(size);
 
   return RK_ERR_SYS_OK;
+} catch (const std::bad_alloc &) {
+  return -RK_ERR_SYS_NOMEM;
 }
 
-RK_S32 RK_MPI_MB_SetTimestamp(MEDIA_BUFFER mb, RK_U64 timestamp) {
-  if (!mb)
+RK_S32 RK_MPI_MB_SetTimestamp(MEDIA_BUFFER mb, RK_U64 timestamp) try {
+  auto *mb_impl = static_cast<MEDIA_BUFFER_IMPLE *>(mb);
+  if (!mb_impl || !mb_impl->rkmedia_mb)
     return -RK_ERR_SYS_ILLEGAL_PARAM;
 
-  MEDIA_BUFFER_IMPLE *mb_impl = (MEDIA_BUFFER_IMPLE *)mb;
+  DetachOutput(*mb_impl);
   mb_impl->timestamp = timestamp;
-  if (mb_impl->rkmedia_mb)
-    mb_impl->rkmedia_mb->SetUSTimeStamp(timestamp);
+  mb_impl->rkmedia_mb->SetUSTimeStamp(timestamp);
 
   return RK_ERR_SYS_OK;
+} catch (const std::bad_alloc &) {
+  return -RK_ERR_SYS_NOMEM;
 }
 
 RK_S32 RK_MPI_MB_GetFlag(MEDIA_BUFFER mb) {
@@ -255,109 +269,48 @@ RK_BOOL RK_MPI_MB_IsViFrame(MEDIA_BUFFER mb) {
   return RK_FALSE;
 }
 
-MEDIA_BUFFER RK_MPI_MB_CreateBuffer(RK_U32 u32Size, RK_BOOL boolHardWare,
-                                    RK_U8 u8Flag) {
-  if (!u32Size) {
-    RKMEDIA_LOGE("%s: Invalid buffer size!\n", __func__);
-    return NULL;
-  }
+MEDIA_BUFFER RK_MPI_MB_CreateBuffer(RK_U32 size, RK_BOOL hardware,
+                                    RK_U8 flags) try {
+  if (!size)
+    return nullptr;
+  return MakeHandle(MediaBuffer::Alloc(size, MemoryType(hardware),
+                                      MemoryFlags(flags)),
+                    MB_TYPE_COMMON);
+} catch (const std::bad_alloc &) {
+  return nullptr;
+}
 
-  MEDIA_BUFFER_IMPLE *mb = new MEDIA_BUFFER_IMPLE;
-  if (!mb) {
-    RKMEDIA_LOGE("%s: no space left!\n", __func__);
-    return NULL;
-  }
-
-  RK_U32 u32RkmediaBufFlag = 2; // cached buffer type default
-  if (u8Flag == MB_FLAG_NOCACHED)
-    u32RkmediaBufFlag = 0;
-  else if (u8Flag == MB_FLAG_PHY_ADDR_CONSECUTIVE)
-    u32RkmediaBufFlag = 1;
-
-  mb->rkmedia_mb = easymedia::MediaBuffer::Alloc(
-      u32Size,
-      boolHardWare ? easymedia::MediaBuffer::MemType::MEM_HARD_WARE
-                   : easymedia::MediaBuffer::MemType::MEM_COMMON,
-      u32RkmediaBufFlag);
-  if (!mb->rkmedia_mb) {
-    delete mb;
-    RKMEDIA_LOGE("%s: no space left!\n", __func__);
-    return NULL;
-  }
-
-  mb->ptr = mb->rkmedia_mb->GetPtr();
-  mb->fd = mb->rkmedia_mb->GetFD();
-  mb->size = 0;
-  mb->type = MB_TYPE_COMMON;
-  mb->timestamp = 0;
-  mb->mode_id = RK_ID_UNKNOW;
-  mb->chn_id = 0;
-  mb->flag = 0;
-  mb->tsvc_level = 0;
-
+MEDIA_BUFFER RK_MPI_MB_ConvertToImgBuffer(MEDIA_BUFFER handle,
+                                          MB_IMAGE_INFO_S *info) try {
+  auto *mb = static_cast<MEDIA_BUFFER_IMPLE *>(handle);
+  if (!mb || !mb->rkmedia_mb)
+    return nullptr;
+  ImageInfo layout;
+  const size_t size = ImageLayout(info, 1, layout);
+  if (!size || size > mb->rkmedia_mb->GetSize())
+    return nullptr;
+  InstallView(*mb, std::make_shared<easymedia::ImageBuffer>(*mb->rkmedia_mb,
+                                                            layout));
+  mb->type = MB_TYPE_IMAGE;
+  mb->stImageInfo = *info;
   return mb;
+} catch (const std::bad_alloc &) {
+  return nullptr;
 }
 
-MEDIA_BUFFER RK_MPI_MB_ConvertToImgBuffer(MEDIA_BUFFER mb,
-                                          MB_IMAGE_INFO_S *pstImageInfo) {
-  if (!mb || !ValidImageGeometry(pstImageInfo)) {
-    RKMEDIA_LOGE("%s: invalid args!\n", __func__);
-    return NULL;
-  }
-
-  MEDIA_BUFFER_IMPLE *mb_impl = (MEDIA_BUFFER_IMPLE *)mb;
-  if (!mb_impl->rkmedia_mb) {
-    RKMEDIA_LOGE("%s: mediabuffer not init yet!\n", __func__);
-    return NULL;
-  }
-
-  std::string strPixFormat = ImageTypeToString(pstImageInfo->enImgType);
-  PixelFormat rkmediaPixFormat = StringToPixFmt(strPixFormat.c_str());
-  if (rkmediaPixFormat == PIX_FMT_NONE) {
-    RKMEDIA_LOGE("%s: unsupport pixformat!\n", __func__);
-    return NULL;
-  }
-
-  RK_U32 buf_size = CalPixFmtSize(rkmediaPixFormat, pstImageInfo->u32HorStride,
-                                  pstImageInfo->u32VerStride, 1);
-  if (!buf_size || buf_size > mb_impl->rkmedia_mb->GetSize()) {
-    RKMEDIA_LOGE("%s: buffer size:%zu do not match imgInfo(%dx%d, %s)!\n",
-                 __func__, mb_impl->rkmedia_mb->GetSize(),
-                 pstImageInfo->u32HorStride, pstImageInfo->u32VerStride,
-                 strPixFormat.c_str());
-    return NULL;
-  }
-
-  ImageInfo rkmediaImageInfo = {rkmediaPixFormat, (int)pstImageInfo->u32Width,
-                                (int)pstImageInfo->u32Height,
-                                (int)pstImageInfo->u32HorStride,
-                                (int)pstImageInfo->u32VerStride};
-  mb_impl->rkmedia_mb = std::make_shared<easymedia::ImageBuffer>(
-      *(mb_impl->rkmedia_mb.get()), rkmediaImageInfo);
-  mb_impl->type = MB_TYPE_IMAGE;
-  mb_impl->stImageInfo = *pstImageInfo;
-  return mb_impl;
-}
-
-MEDIA_BUFFER RK_MPI_MB_ConvertToAudBuffer(MEDIA_BUFFER mb) {
-  if (!mb) {
-    RKMEDIA_LOGE("%s: invalid args!\n", __func__);
-    return NULL;
-  }
-  MEDIA_BUFFER_IMPLE *mb_impl = (MEDIA_BUFFER_IMPLE *)mb;
-  if (!mb_impl->rkmedia_mb) {
-    RKMEDIA_LOGE("%s: mediabuffer not init yet!\n", __func__);
-    return NULL;
-  }
-
-  if (mb_impl->rkmedia_mb->GetType() != Type::Audio) {
-    // Change only this view. A zero-copy sibling can still be an image.
-    auto view = std::make_shared<easymedia::MediaBuffer>(*mb_impl->rkmedia_mb);
+MEDIA_BUFFER RK_MPI_MB_ConvertToAudBuffer(MEDIA_BUFFER handle) try {
+  auto *mb = static_cast<MEDIA_BUFFER_IMPLE *>(handle);
+  if (!mb || !mb->rkmedia_mb)
+    return nullptr;
+  if (mb->rkmedia_mb->GetType() != Type::Audio) {
+    auto view = std::make_shared<MediaBuffer>(*mb->rkmedia_mb);
     view->SetType(Type::Audio);
-    mb_impl->rkmedia_mb = std::move(view);
+    InstallView(*mb, std::move(view));
   }
-  mb_impl->type = MB_TYPE_AUDIO;
-  return mb_impl;
+  mb->type = MB_TYPE_AUDIO;
+  return mb;
+} catch (const std::bad_alloc &) {
+  return nullptr;
 }
 
 RK_S32 RK_MPI_MB_GetImageInfo(MEDIA_BUFFER mb, MB_IMAGE_INFO_S *pstImageInfo) {
@@ -386,173 +339,128 @@ RK_S32 RK_MPI_MB_TsNodeDump(MEDIA_BUFFER mb) {
 #endif
 }
 
-MEDIA_BUFFER RK_MPI_MB_Copy(MEDIA_BUFFER mb, RK_BOOL bZeroCopy) {
-  if (!mb || !bZeroCopy)
-    return NULL;
-  auto *copy = new MEDIA_BUFFER_IMPLE(*static_cast<MEDIA_BUFFER_IMPLE *>(mb));
+MEDIA_BUFFER RK_MPI_MB_Copy(MEDIA_BUFFER handle, RK_BOOL zero_copy) try {
+  auto *src = static_cast<MEDIA_BUFFER_IMPLE *>(handle);
+  if (!src || !src->rkmedia_mb || !zero_copy)
+    return nullptr;
+  // Share the storage, never the mutable C++ metadata sent to the next flow.
+  auto view = CopyView(*src);
+  auto *copy = new MEDIA_BUFFER_IMPLE(*src);
+  InstallView(*copy, std::move(view));
   copy->outstanding = nullptr;
   return copy;
+} catch (const std::bad_alloc &) {
+  return nullptr;
 }
 
-/****************************************************
- * MBP: Media Buffer Pool
- * **************************************************/
-MEDIA_BUFFER_POOL RK_MPI_MB_POOL_Create(MB_POOL_PARAM_S *pstPoolParam) {
-  RK_U32 u32Cnt;
-  RK_U32 u32Size;
-  RK_BOOL bIsHardWare;
-  RK_U16 u16Flag;
-  MB_TYPE_E enMediaType;
-  MB_IMAGE_INFO_S stImageInfo;
-  // c++ api struct
-  PixelFormat rkmediaPixFormat;
+namespace {
 
-  if (!pstPoolParam) {
-    RKMEDIA_LOGE("%s: param is NULL!\n", __func__);
-    return NULL;
-  }
+struct Pool {
+  Pool(const MB_POOL_PARAM_S &params, int size, MB_TYPE_E media_type)
+      : buffers(params.u32Cnt, size, MemoryType(params.bHardWare),
+                MemoryFlags(params.u16Flag)),
+        type(media_type) {}
 
-  u32Cnt = pstPoolParam->u32Cnt;
-  u32Size = pstPoolParam->u32Size;
-  bIsHardWare = pstPoolParam->bHardWare;
-  u16Flag = pstPoolParam->u16Flag;
-  enMediaType = pstPoolParam->enMediaType;
+  easymedia::BufferPool buffers;
+  MB_TYPE_E type;
+  MB_IMAGE_INFO_S image = {};
+  ImageInfo layout = {};
+};
 
-  // Older clients (including the display example) use MB_TYPE_VIDEO for
-  // raw frames. Keep that convention alongside the documented MB_TYPE_IMAGE.
-  // Encoded types also used stImageInfo when no byte size was supplied.
-  const bool image = enMediaType == MB_TYPE_IMAGE ||
-                     enMediaType == MB_TYPE_VIDEO ||
-                     ((enMediaType & MB_TYPE_VIDEO_MASK) && !u32Size);
-  if (image) {
-    stImageInfo = pstPoolParam->stImageInfo;
-    if (!ValidImageGeometry(&stImageInfo)) {
-      RKMEDIA_LOGE("%s: Invalid param!\n", __func__);
-      return NULL;
-    }
+// A getter may be waiting for a slot when the owner destroys the pool.
+// Pin the full descriptor before waiting. Never hold this lock while calling
+// the pool or the allocator for buffers.
+struct PoolRegistry {
+  std::mutex mutex;
+  std::unordered_map<MEDIA_BUFFER_POOL, std::shared_ptr<Pool>> active;
+};
 
-    std::string strPixFormat = ImageTypeToString(stImageInfo.enImgType);
-    rkmediaPixFormat = StringToPixFmt(strPixFormat.c_str());
-    if (rkmediaPixFormat == PIX_FMT_NONE) {
-      RKMEDIA_LOGE("%s: unsupport pixformat!\n", __func__);
-      return NULL;
-    }
-
-    u32Size = CalPixFmtSize(rkmediaPixFormat, stImageInfo.u32HorStride,
-                            stImageInfo.u32VerStride, 16);
-  }
-
-  if (!u32Cnt || !u32Size || u32Cnt > INT_MAX || u32Size > INT_MAX) {
-    RKMEDIA_LOGE("%s: Invalid cnt(%d) or size(%d)!\n", __func__, u32Cnt,
-                 u32Size);
-    return NULL;
-  }
-
-  MEDIA_BUFFER_POOL_IMPLE *pstMBPImpl = new MEDIA_BUFFER_POOL_IMPLE;
-  if (!pstMBPImpl) {
-    RKMEDIA_LOGE("%s: No space left!\n", __func__);
-    return NULL;
-  }
-
-  RK_U32 u32RkmediaBufFlag = 2; // cached buffer type default
-  if (u16Flag == MB_FLAG_NOCACHED)
-    u32RkmediaBufFlag = 0;
-  else if (u16Flag == MB_FLAG_PHY_ADDR_CONSECUTIVE)
-    u32RkmediaBufFlag = 1;
-
-  pstMBPImpl->rkmedia_mbp = std::make_shared<easymedia::BufferPool>(
-      u32Cnt, u32Size,
-      bIsHardWare ? easymedia::MediaBuffer::MemType::MEM_HARD_WARE
-                  : easymedia::MediaBuffer::MemType::MEM_COMMON,
-      u32RkmediaBufFlag);
-
-  if (!pstMBPImpl->rkmedia_mbp->IsValid()) {
-    delete pstMBPImpl;
-    return NULL;
-  }
-  pstMBPImpl->enType = image ? MB_TYPE_IMAGE : enMediaType;
-  pstMBPImpl->u32Size = u32Size;
-  pstMBPImpl->u32Cnt = u32Cnt;
-  if (image) {
-    // save c api imgInfo
-    pstMBPImpl->stImageInfo = stImageInfo;
-    // convert to c++ api imgInfo type
-    pstMBPImpl->rkmediaImgInfo.pix_fmt = rkmediaPixFormat;
-    pstMBPImpl->rkmediaImgInfo.width = stImageInfo.u32Width;
-    pstMBPImpl->rkmediaImgInfo.height = stImageInfo.u32Height;
-    pstMBPImpl->rkmediaImgInfo.vir_width = stImageInfo.u32HorStride;
-    pstMBPImpl->rkmediaImgInfo.vir_height = stImageInfo.u32VerStride;
-  }
-
-  return (MEDIA_BUFFER_POOL)pstMBPImpl;
+PoolRegistry &Pools() {
+  static PoolRegistry registry;
+  return registry;
 }
 
-MEDIA_BUFFER RK_MPI_MB_POOL_GetBuffer(MEDIA_BUFFER_POOL MBPHandle,
-                                      RK_BOOL bIsBlock) {
-  if (!MBPHandle) {
-    RKMEDIA_LOGE("%s: handle is null!\n", __func__);
-    return NULL;
+std::shared_ptr<Pool> LookupPool(MEDIA_BUFFER_POOL handle, bool remove) {
+  auto &registry = Pools();
+  std::lock_guard<std::mutex> lock(registry.mutex);
+  auto it = registry.active.find(handle);
+  if (it == registry.active.end())
+    return nullptr;
+  auto pool = it->second;
+  if (remove)
+    registry.active.erase(it);
+  return pool;
+}
+
+} // namespace
+
+MEDIA_BUFFER_POOL RK_MPI_MB_POOL_Create(MB_POOL_PARAM_S *params) try {
+  if (!params || !params->u32Cnt || params->u32Cnt > INT_MAX)
+    return nullptr;
+  auto type = params->enMediaType;
+  auto size = params->u32Size;
+  // Legacy clients use VIDEO for raw frames and supply stImageInfo on
+  // encoded types without a byte size.
+  switch (type) {
+  case MB_TYPE_H264:
+  case MB_TYPE_H265:
+  case MB_TYPE_JPEG:
+  case MB_TYPE_MJPEG:
+    if (!size)
+      type = MB_TYPE_IMAGE;
+    break;
+  case MB_TYPE_VIDEO:
+    type = MB_TYPE_IMAGE;
+    break;
+  case MB_TYPE_IMAGE:
+  case MB_TYPE_AUDIO:
+  case MB_TYPE_COMMON:
+    break;
+  default:
+    return nullptr;
   }
-
-  MEDIA_BUFFER_POOL_IMPLE *pstMBPImpl;
-  pstMBPImpl = (MEDIA_BUFFER_POOL_IMPLE *)MBPHandle;
-
-  if (!pstMBPImpl->rkmedia_mbp) {
-    RKMEDIA_LOGE("%s: invalid handle!\n", __func__);
-    return NULL;
+  ImageInfo layout = {};
+  if (type == MB_TYPE_IMAGE)
+    size = ImageLayout(&params->stImageInfo, 16, layout);
+  if (!size || size > INT_MAX)
+    return nullptr;
+  auto pool = std::make_shared<Pool>(*params, size, type);
+  if (!pool->buffers.IsValid())
+    return nullptr;
+  if (type == MB_TYPE_IMAGE) {
+    pool->image = params->stImageInfo;
+    pool->layout = layout;
   }
+  auto &registry = Pools();
+  std::lock_guard<std::mutex> lock(registry.mutex);
+  registry.active.emplace(pool.get(), pool);
+  return pool.get();
+} catch (const std::bad_alloc &) {
+  return nullptr;
+}
 
-  bool boolBlock = (bIsBlock == RK_TRUE) ? true : false;
-  auto rkmedia_mb = pstMBPImpl->rkmedia_mbp->GetBuffer(boolBlock);
-  if (!rkmedia_mb) {
-    RKMEDIA_LOGW("%s: No buffer available!\n", __func__);
-    return NULL;
-  }
-
-  MEDIA_BUFFER_IMPLE *mb = new MEDIA_BUFFER_IMPLE;
-  if (!mb) {
-    RKMEDIA_LOGE("%s: no space left!\n", __func__);
-    return NULL;
-  }
-
-  if (pstMBPImpl->enType == MB_TYPE_IMAGE) {
-    // use c++ ImageInfo struct to convert img informations.
-    auto img_mb = std::make_shared<easymedia::ImageBuffer>(
-        *(rkmedia_mb.get()), pstMBPImpl->rkmediaImgInfo);
-    mb->type = pstMBPImpl->enType;
-    // use c MB_IMAGE_INFO_S struct to show this buffer's img info.
-    mb->stImageInfo = pstMBPImpl->stImageInfo;
-    mb->rkmedia_mb = img_mb;
-  } else {
-    mb->type = pstMBPImpl->enType;
-    if (mb->type == MB_TYPE_AUDIO)
-      rkmedia_mb->SetType(Type::Audio);
-    mb->rkmedia_mb = rkmedia_mb;
-  }
-  mb->ptr = mb->rkmedia_mb->GetPtr();
-  mb->fd = mb->rkmedia_mb->GetFD();
-  mb->size = 0;
-  mb->timestamp = 0;
-  mb->mode_id = RK_ID_UNKNOW;
-  mb->chn_id = 0;
-  mb->flag = 0;
-  mb->tsvc_level = 0;
-
+MEDIA_BUFFER RK_MPI_MB_POOL_GetBuffer(MEDIA_BUFFER_POOL handle,
+                                      RK_BOOL block) try {
+  auto pool = LookupPool(handle, false);
+  if (!pool)
+    return nullptr;
+  auto storage = pool->buffers.GetBuffer(block == RK_TRUE);
+  if (!storage)
+    return nullptr;
+  if (pool->type == MB_TYPE_IMAGE)
+    storage = std::make_shared<easymedia::ImageBuffer>(*storage, pool->layout);
+  auto *mb = MakeHandle(std::move(storage), pool->type);
+  if (mb && pool->type == MB_TYPE_IMAGE)
+    mb->stImageInfo = pool->image;
   return mb;
+} catch (const std::bad_alloc &) {
+  return nullptr;
 }
 
-RK_S32 RK_MPI_MB_POOL_Destroy(MEDIA_BUFFER_POOL MBPHandle) {
-  if (!MBPHandle)
+RK_S32 RK_MPI_MB_POOL_Destroy(MEDIA_BUFFER_POOL handle) {
+  auto pool = LookupPool(handle, true);
+  if (!pool)
     return -RK_ERR_SYS_ILLEGAL_PARAM;
-
-  MEDIA_BUFFER_POOL_IMPLE *pstMBPImpl;
-  pstMBPImpl = (MEDIA_BUFFER_POOL_IMPLE *)MBPHandle;
-
-  if (pstMBPImpl->rkmedia_mbp) {
-    pstMBPImpl->rkmedia_mbp.reset();
-  }
-
-  delete pstMBPImpl;
-
+  pool->buffers.Close();
   return RK_ERR_SYS_OK;
 }
