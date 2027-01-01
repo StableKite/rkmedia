@@ -20,30 +20,39 @@ bool Encoder::InitConfig(const MediaConfig &cfg) {
 
 void VideoEncoder::RequestChange(uint32_t change,
                                  std::shared_ptr<ParameterBuffer> value) {
-  change_mtx.lock();
-  if (VideoEncoder::kOSDDataChange == change) {
-    OsdRegionData *osd = (OsdRegionData *)value->GetPtr();
-    for (auto it = change_list.begin(); it != change_list.end();) {
-      auto p = *it;
-      if (VideoEncoder::kOSDDataChange == p.first) {
-        auto v = p.second;
-        OsdRegionData *d = (OsdRegionData *)v->GetPtr();
-        if (osd->region_id == d->region_id)
-          it = change_list.erase(it);
-        else
-          ++it;
-      } else {
-        ++it;
+  if (!value && change == kForceIdrFrame)
+    value = std::make_shared<ParameterBuffer>();
+  if (!value || (change == kOSDDataChange &&
+                 (!value->GetPtr() || value->GetSize() < sizeof(OsdRegionData))))
+    return;
+
+  // An owner released by eviction may re-enter the encoder. Allocate the new
+  // node and destroy retired requests outside the critical section.
+  decltype(change_list) pending, retired;
+  pending.emplace_back(change, std::move(value));
+  bool overflow;
+  {
+    std::lock_guard<std::mutex> guard(change_mtx);
+    if (change == kOSDDataChange) {
+      auto region = [](const std::shared_ptr<ParameterBuffer> &p) {
+        return static_cast<const OsdRegionData *>(p->GetPtr())->region_id;
+      };
+      const auto id = region(pending.front().second);
+      for (auto it = change_list.begin(); it != change_list.end(); ++it) {
+        if (it->first == kOSDDataChange && region(it->second) == id) {
+          retired.splice(retired.end(), change_list, it);
+          break;
+        }
       }
     }
+    overflow = change_list.size() >= VIDEO_ENC_CHANGE_MAX;
+    if (overflow)
+      retired.splice(retired.end(), change_list, change_list.begin());
+    change_list.splice(change_list.end(), pending);
   }
-  if (change_list.size() > VIDEO_ENC_CHANGE_MAX) {
+  if (overflow)
     RKMEDIA_LOGW("Video Encoder: change list reached max cnt:%d. Drop front!\n",
                  VIDEO_ENC_CHANGE_MAX);
-    change_list.pop_front();
-  }
-  change_list.emplace_back(change, std::move(value));
-  change_mtx.unlock();
 }
 
 void VideoEncoder::QueryChange(uint32_t change, void *value, int32_t size) {
@@ -56,12 +65,9 @@ void VideoEncoder::QueryChange(uint32_t change, void *value, int32_t size) {
 std::pair<uint32_t, std::shared_ptr<ParameterBuffer>>
 VideoEncoder::PeekChange() {
   std::lock_guard<std::mutex> _lg(change_mtx);
-  if (change_list.empty()) {
-    static auto empty =
-        std::pair<uint32_t, std::shared_ptr<ParameterBuffer>>(0, nullptr);
-    return empty;
-  }
-  std::pair<uint32_t, std::shared_ptr<ParameterBuffer>> p = change_list.front();
+  if (change_list.empty())
+    return {};
+  auto p = std::move(change_list.front());
   change_list.pop_front();
   return p;
 }

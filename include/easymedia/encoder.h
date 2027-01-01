@@ -35,7 +35,7 @@ public:
 // self define by user
 class ParameterBuffer {
 public:
-  ParameterBuffer(size_t st = sizeof(int)) : size(st), ptr(nullptr) {
+  ParameterBuffer(size_t st = sizeof(int)) : size(st), value(0), ptr(nullptr) {
     if (sizeof(int) != st && st != 0) {
       ptr = malloc(st);
       if (!ptr)
@@ -88,10 +88,12 @@ public:
   static const uint32_t kSuperFrmChange = (1 << 16);
   static const uint32_t kRotationChange = (1 << 17);
   // enable fps/bps statistics.
-  static const uint32_t kEnableStatistics = (1 << 31);
+  static const uint32_t kEnableStatistics = (1u << 31);
 
   VideoEncoder() : codec_type(CODEC_TYPE_NONE) {}
   virtual ~VideoEncoder() = default;
+  // The queued request shares ownership. Do not modify its payload after
+  // submission. The last update for each OSD region replaces previous ones.
   void RequestChange(uint32_t change, std::shared_ptr<ParameterBuffer> value);
   virtual void QueryChange(uint32_t change, void *value, int32_t size);
 

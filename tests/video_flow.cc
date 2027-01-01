@@ -24,6 +24,8 @@ namespace easymedia {
 class ProbeEncoder final : public VideoEncoder {
 public:
   explicit ProbeEncoder(const char *) {}
+  using VideoEncoder::HasChangeReq;
+  using VideoEncoder::PeekChange;
   static const char *GetCodecName() { return "video_probe"; }
   bool Init() override { return true; }
   int SendInput(const Buffer &) override { return -ENOSYS; }
@@ -152,7 +154,59 @@ static std::shared_ptr<Flow> Motion(Buffer image) {
 }
 #endif
 
+static void TestChangeQueue() {
+  ProbeEncoder encoder(nullptr);
+  using Param = std::shared_ptr<ParameterBuffer>;
+  auto region = [](uint32_t id) {
+    auto p = std::make_shared<ParameterBuffer>(sizeof(OsdRegionData));
+    auto data = static_cast<OsdRegionData *>(p->GetPtr());
+    CHECK(data);
+    *data = {};
+    data->region_id = id;
+    return p;
+  };
+  // Replacing an OSD can release an owner which calls back into the queue.
+  bool released = false;
+  auto old = region(0);
+  auto alias = old.get();
+  Param owner(alias, [&, old](ParameterBuffer *ptr) {
+    CHECK(ptr == old.get());
+    CHECK(encoder.HasChangeReq());
+    released = true;
+  });
+  encoder.RequestChange(VideoEncoder::kOSDDataChange, std::move(owner));
+  auto other = region(1);
+  auto latest = region(0);
+  encoder.RequestChange(VideoEncoder::kOSDDataChange, other);
+  encoder.RequestChange(VideoEncoder::kOSDDataChange, latest);
+  CHECK(released);
+  CHECK(encoder.PeekChange().second == other);
+  CHECK(encoder.PeekChange().second == latest);
+  CHECK(!encoder.HasChangeReq());
+  encoder.RequestChange(VideoEncoder::kForceIdrFrame, nullptr);
+  auto force = encoder.PeekChange();
+  CHECK(force.first == VideoEncoder::kForceIdrFrame);
+  CHECK(force.second && !force.second->GetValue());
+
+  for (int i = 0; i < 53; ++i) {
+    auto p = std::make_shared<ParameterBuffer>();
+    p->SetValue(i);
+    encoder.RequestChange(VideoEncoder::kGopChange, p);
+  }
+  for (int i = 3; i < 53; ++i) {
+    auto p = encoder.PeekChange();
+    CHECK(p.first == VideoEncoder::kGopChange);
+    CHECK(p.second && p.second->GetValue() == i);
+  }
+  CHECK(!encoder.PeekChange().second);
+  encoder.RequestChange(VideoEncoder::kOSDDataChange, nullptr);
+  encoder.RequestChange(VideoEncoder::kOSDDataChange,
+                        std::make_shared<ParameterBuffer>(1));
+  CHECK(!encoder.HasChangeReq());
+}
+
 int main() {
+  TestChangeQueue();
   Output result;
   auto enc = Create("0", "(0,0,16,16,0,-2,0,1,1)(16,0,16,16,0,0,0,1,1)");
   CHECK(enc);
