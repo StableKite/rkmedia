@@ -163,8 +163,13 @@ if(STREAM)
   add_subdirectory(stream)
 endif()
 
-if(FILTER)
+# V4L2 overlays, VI user pictures and MPP OSD also use RGA when the
+# optional filter collection is disabled.
+if(RKRGA)
   add_subdirectory(rkrga)
+endif()
+
+if(FILTER)
   add_subdirectory(guard)
   add_subdirectory(filter)
   add_subdirectory(rknn)

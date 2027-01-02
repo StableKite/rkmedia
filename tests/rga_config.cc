@@ -14,6 +14,39 @@
 
 using namespace easymedia;
 
+static void TestInvalidGeometry() {
+  constexpr int pixels = 128 * 64;
+  auto yuv = MediaBuffer::Alloc(pixels * 3 / 2);
+  auto rgba = MediaBuffer::Alloc(pixels * 4);
+  CHECK(yuv && yuv->GetPtr() && rgba && rgba->GetPtr());
+  auto src = std::make_shared<ImageBuffer>(
+      *yuv, ImageInfo{PIX_FMT_NV12, 128, 64, 128, 64});
+  auto dst = std::make_shared<ImageBuffer>(
+      *rgba, ImageInfo{PIX_FMT_ABGR8888, 128, 64, 128, 64});
+  std::shared_ptr<MediaBuffer> output = dst;
+  auto bytes = static_cast<unsigned char *>(dst->GetPtr());
+  memset(bytes, 0x5a, pixels * 4);
+  dst->SetUSTimeStamp(17);
+  RgaFilter filter("rect=(0,0,128,64)->(0,0,128,64)\n");
+  auto reject = [&] {
+    CHECK(filter.Process(src, output) == -EINVAL);
+    CHECK(output == dst && output->GetUSTimeStamp() == 17);
+    CHECK(output->GetValidSize() == pixels * 4);
+    for (int i = 0; i < pixels * 4; ++i)
+      CHECK(bytes[i] == 0x5a);
+  };
+  src->GetImageInfo().vir_width = 127;
+  reject();
+  src->GetImageInfo().vir_width = 128;
+  dst->GetImageInfo().vir_width = 127;
+  reject();
+  dst->GetImageInfo().vir_width = 128;
+  src->SetValidSize(pixels * 3 / 2 - 1);
+  reject();
+  src->SetValidSize(yuv->GetSize() + 1);
+  reject();
+}
+
 static void TestDirectControls() {
   RgaFilter filter("rect=(0,0,128,64)->(0,0,64,96)\n");
   RgaConfig config = {};
@@ -149,6 +182,7 @@ static void TestMixerControls() {
 }
 
 int main() {
+  TestInvalidGeometry();
   TestDirectControls();
   TestMixerControls();
   const std::string args = "rect=(0,0,128,64)->(0,0,64,96)\n";

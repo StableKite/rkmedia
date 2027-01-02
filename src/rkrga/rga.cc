@@ -711,7 +711,8 @@ static void dummp_rga_info(rga_info_t info, std::string name) {
 }
 #endif
 
-static bool ValidImage(const std::shared_ptr<ImageBuffer> &buffer) {
+static bool ValidImage(const std::shared_ptr<ImageBuffer> &buffer,
+                       bool reading = false) {
   if (!buffer || !buffer->IsValid() || buffer->GetWidth() <= 0 ||
       buffer->GetHeight() <= 0 || buffer->GetWidth() > buffer->GetVirWidth() ||
       buffer->GetHeight() > buffer->GetVirHeight() ||
@@ -719,7 +720,9 @@ static bool ValidImage(const std::shared_ptr<ImageBuffer> &buffer) {
       get_rga_format(buffer->GetPixelFormat()) < 0)
     return false;
   const int bytes = CalPixFmtSize(buffer->GetImageInfo());
-  return bytes > 0 && size_t(bytes) <= buffer->GetSize();
+  return bytes > 0 && size_t(bytes) <= buffer->GetSize() &&
+         buffer->GetValidSize() <= buffer->GetSize() &&
+         (!reading || size_t(bytes) <= buffer->GetValidSize());
 }
 
 int DrawRegions(const std::shared_ptr<ImageBuffer> &dst,
@@ -805,7 +808,7 @@ int rga_blit(std::shared_ptr<ImageBuffer> src, std::shared_ptr<ImageBuffer> dst,
              std::vector<ImageBorder> &lines, std::map<int, OsdInfo> osds,
              ImageRegionLuma *region_luma, ImageRect *src_rect,
              ImageRect *dst_rect, int rotate, FlipEnum flip, int hide) {
-  if (!ValidImage(src) || !ValidImage(dst))
+  if (!ValidImage(src, true) || !ValidImage(dst))
     return -EINVAL;
   if ((src_rect && rga_rect_check(src_rect, src->GetVirWidth(), src->GetVirHeight())) ||
       (dst_rect && rga_rect_check(dst_rect, dst->GetVirWidth(), dst->GetVirHeight())) ||
