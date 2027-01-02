@@ -7,15 +7,24 @@
 
 #include <assert.h>
 #include <errno.h>
-#include <fcntl.h>
+#include <climits>
 #include <time.h>
 #include <unistd.h>
 
 #include <memory>
 #include <new>
+#ifdef RKMEDIA_MPP_HAS_ROI2
+#include "vepu580_roi.h"
+#endif
+#if defined(RKMEDIA_MPP_HAS_ROI2) || \
+    (defined(RGA_OSD_ENABLE) && defined(RKMEDIA_RGA_HAS_IM2D))
+#include <fstream>
+#endif
 
 #ifdef RGA_OSD_ENABLE
 #include "rga_c_api.h"
+#include "../rkrga/regions.h"
+#include "rga_filter.h"
 #endif // RGA_OSD_ENABLE
 
 #include "buffer.h"
@@ -28,22 +37,74 @@
 
 namespace easymedia {
 
-#if defined(MPP_SUPPORT_HW_OSD) && !defined(NDEBUG)
-static bool WriteDebugFileFully(int fd, const void *buffer, size_t size) {
-  const uint8_t *ptr = static_cast<const uint8_t *>(buffer);
-  while (size > 0) {
-    const ssize_t written = write(fd, ptr, size);
-    if (written > 0) {
-      ptr += static_cast<size_t>(written);
-      size -= static_cast<size_t>(written);
-      continue;
-    }
-    if (written < 0 && errno == EINTR)
-      continue;
-    return false;
-  }
-  return true;
+static void GetRoiDimensions(const VideoConfig &cfg, int &width, int &height) {
+  const auto &image = cfg.image_cfg;
+  width = image.rect_info.w ? image.rect_info.w : image.image_info.width;
+  height = image.rect_info.h ? image.rect_info.h : image.image_info.height;
+  if (cfg.rotation == 90 || cfg.rotation == 270)
+    std::swap(width, height);
 }
+
+#if defined(RKMEDIA_MPP_HAS_ROI2) || \
+    (defined(RGA_OSD_ENABLE) && defined(RKMEDIA_RGA_HAS_IM2D))
+static bool IsRk3588() {
+  static const bool match = [] {
+    std::ifstream file("/proc/device-tree/compatible", std::ios::binary);
+    std::string soc;
+    while (std::getline(file, soc, '\0'))
+      if (soc == "rockchip,rk3588" || soc == "rockchip,rk3588s")
+        return true;
+    return false;
+  }();
+  return match;
+}
+
+#endif
+
+#ifdef RKMEDIA_MPP_HAS_ROI2
+// KEY_ROI_DATA2 describes hardware-specific maps. Other encoders and older
+// MPP releases continue to receive the original list of pixel rectangles.
+class EncoderRoiMap {
+public:
+  EncoderRoiMap(int w, int h, bool hevc) : width(w), height(h), h265(hevc) {}
+  EncoderRoiMap(const EncoderRoiMap &) = delete;
+  EncoderRoiMap &operator=(const EncoderRoiMap &) = delete;
+  ~EncoderRoiMap() {
+    if (config.base_cfg_buf)
+      mpp_buffer_put(config.base_cfg_buf);
+    if (config.qp_cfg_buf)
+      mpp_buffer_put(config.qp_cfg_buf);
+  }
+
+  int Init(const MppEncROICfg &regions) {
+    vepu580::RoiLayout layout(width, height, h265);
+    auto &base = config.base_cfg_buf;
+    auto &qp = config.qp_cfg_buf;
+    if (mpp_buffer_get(nullptr, &base, layout.BaseSize()) || !base ||
+        mpp_buffer_get(nullptr, &qp, layout.QpSize()) || !qp)
+      return -ENOMEM;
+    if (mpp_buffer_get_size(base) < layout.BaseSize() ||
+        mpp_buffer_get_size(qp) < layout.QpSize())
+      return -EIO;
+    auto b = static_cast<uint8_t *>(mpp_buffer_get_ptr(base));
+    auto q = static_cast<uint8_t *>(mpp_buffer_get_ptr(qp));
+    if (!b || !q)
+      return -EIO;
+    MediaBuffer flags(b, layout.BaseSize(), mpp_buffer_get_fd(base));
+    MediaBuffer values(q, layout.QpSize(), mpp_buffer_get_fd(qp));
+    flags.BeginCPUAccess(false);
+    values.BeginCPUAccess(false);
+    layout.Write(regions, b, q);
+    values.EndCPUAccess(false);
+    flags.EndCPUAccess(false);
+    config.roi_qp_en = 1;
+    return 0;
+  }
+
+  const int width, height;
+  const bool h265;
+  MppEncROICfg2 config = {};
+};
 #endif
 
 MPPEncoder::MPPEncoder()
@@ -194,6 +255,8 @@ int MPPEncoder::PrepareMppFrame(const std::shared_ptr<MediaBuffer> &input,
   mpp_frame_set_ver_stride(frame, hw_buffer->GetVirHeight());
 
   MppMeta meta = mpp_frame_get_meta(frame);
+  if (!meta)
+    return -ENOMEM;
   mdinfo = GetMotionResult(*input);
   if (mdinfo) {
     RKMEDIA_LOGD("MPP Encoder: set mdinfo(%p, %zuBytes) to frame\n",
@@ -212,25 +275,57 @@ int MPPEncoder::PrepareMppFrame(const std::shared_ptr<MediaBuffer> &input,
   if (roi_cfg.number && roi_cfg.regions) {
     RKMEDIA_LOGD("MPP Encoder: set roi cfg(cnt:%d,%p) to frame\n",
                  roi_cfg.number, roi_cfg.regions);
-    mpp_meta_set_ptr(meta, KEY_ROI_DATA, &roi_cfg);
+    int width, height;
+    GetRoiDimensions(GetConfig().vid_cfg, width, height);
+    // Geometry can change after the last ROI request.
+    for (unsigned i = 0; i < roi_cfg.number; ++i) {
+      const auto &region = roi_cfg.regions[i];
+      if (region.x + region.w > width || region.y + region.h > height)
+        return -EINVAL;
+    }
+#ifdef RKMEDIA_MPP_HAS_ROI2
+    const bool hevc = coding_type == MPP_VIDEO_CodingHEVC;
+    if ((hevc || coding_type == MPP_VIDEO_CodingAVC) && IsRk3588()) {
+      if (width <= 0 || height <= 0 || width > 8192 || height > 8192)
+        return -EINVAL;
+      auto &map = mpp_ctx->roi_map;
+      if (!map || map->width != width || map->height != height ||
+          map->h265 != hevc) {
+        auto next = std::make_shared<EncoderRoiMap>(width, height, hevc);
+        const int ret = next->Init(roi_cfg);
+        if (ret)
+          return ret;
+        map = std::move(next);
+      }
+      if (mpp_meta_set_ptr(meta, KEY_ROI_DATA2, &map->config))
+        return -EIO;
+    } else
+#endif
+    if (mpp_meta_set_ptr(meta, KEY_ROI_DATA, &roi_cfg))
+      return -EIO;
   }
 
 #ifdef MPP_SUPPORT_HW_OSD
   if (osd_data.num_region && osd_data.buf) {
     RKMEDIA_LOGD("MPP Encoder: set osd data(%d regions) to frame\n",
                  osd_data.num_region);
-    mpp_meta_set_ptr(meta, KEY_OSD_DATA, (void *)&osd_data);
+    if (mpp_meta_set_ptr(meta, KEY_OSD_DATA, &osd_data))
+      return -EIO;
   }
   if (osd_data2.num_region) {
     RKMEDIA_LOGD("MPP Encoder: set osd data2(%d regions) to frame\n",
                  osd_data2.num_region);
-    mpp_meta_set_ptr(meta, KEY_OSD_DATA2, (void *)&osd_data2);
+    if (mpp_meta_set_ptr(meta, KEY_OSD_DATA2, &osd_data2))
+      return -EIO;
   }
 #endif // MPP_SUPPORT_HW_OSD
 
 #ifdef RGA_OSD_ENABLE
-  if (rga_osd_cnt > 0)
-    RgaOsdRegionProcess(hw_buffer);
+  if (rga_osd_cnt > 0) {
+    const int status = RgaOsdRegionProcess(hw_buffer);
+    if (status)
+      return status;
+  }
 #endif
 
   int ud_idx = 0;
@@ -653,62 +748,6 @@ int MPPEncoder::get_statistics_fps() {
 
 #ifdef MPP_SUPPORT_HW_OSD
 
-#define OSD_PTL_SIZE 1024 // Bytes.
-
-#ifndef NDEBUG
-static void OsdDummpRegions(OsdRegionData *rdata) {
-  if (!rdata)
-    return;
-
-  RKMEDIA_LOGD("#RegionData:%p:\n", rdata->buffer);
-  RKMEDIA_LOGI("\t enable:%u\n", rdata->enable);
-  RKMEDIA_LOGI("\t region_id:%u\n", rdata->region_id);
-  RKMEDIA_LOGI("\t inverse:%u\n", rdata->inverse);
-  RKMEDIA_LOGI("\t pos_x:%u\n", rdata->pos_x);
-  RKMEDIA_LOGI("\t pos_y:%u\n", rdata->pos_y);
-  RKMEDIA_LOGI("\t width:%u\n", rdata->width);
-  RKMEDIA_LOGI("\t height:%u\n", rdata->height);
-  RKMEDIA_LOGI("\t region_type:%u\n", rdata->region_type);
-  RKMEDIA_LOGI("\t cover_color:%u\n", rdata->cover_color);
-}
-
-static void OsdDummpMppOsd(MppEncOSDData *osd) {
-  RKMEDIA_LOGD("#MPP OsdData: cnt:%d buff:%p, bufSize:%zu\n", osd->num_region,
-               osd->buf, mpp_buffer_get_size(osd->buf));
-  for (int i = 0; i < OSD_REGIONS_CNT; i++) {
-    RKMEDIA_LOGD("#MPP OsdData[%d]:\n", i);
-    RKMEDIA_LOGI("\t enable:%u\n", osd->region[i].enable);
-    RKMEDIA_LOGI("\t inverse:%u\n", osd->region[i].inverse);
-    RKMEDIA_LOGI("\t pos_x:%u\n", osd->region[i].start_mb_x * 16);
-    RKMEDIA_LOGI("\t pos_y:%u\n", osd->region[i].start_mb_y * 16);
-    RKMEDIA_LOGI("\t width:%u\n", osd->region[i].num_mb_x * 16);
-    RKMEDIA_LOGI("\t height:%u\n", osd->region[i].num_mb_y * 16);
-    RKMEDIA_LOGI("\t buf_offset:%u\n", osd->region[i].buf_offset);
-  }
-}
-
-static void SaveOsdImg(MppEncOSDData *_data, int index) {
-  if (!_data->buf)
-    return;
-
-  char _path[64] = {0};
-  sprintf(_path, "/tmp/osd_img%d", index);
-  RKMEDIA_LOGD("MPP Encoder: save osd img to %s\n", _path);
-  int fd = open(_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-  if (fd <= 0)
-    return;
-
-  int size = _data->region[index].num_mb_x * 16;
-  size *= _data->region[index].num_mb_y * 16;
-  uint8_t *ptr = (uint8_t *)mpp_buffer_get_ptr(_data->buf);
-  ptr += _data->region[index].buf_offset;
-  if (ptr && size && !WriteDebugFileFully(fd, ptr, static_cast<size_t>(size)))
-    RKMEDIA_LOGE("MPP Encoder: failed to save OSD debug image %s: %s\n",
-                 _path, strerror(errno));
-  close(fd);
-}
-#endif // NDEBUG
-
 int MPPEncoder::OsdPaletteSet(uint32_t *ptl_data) {
   if (!ptl_data)
     return -1;
@@ -716,7 +755,7 @@ int MPPEncoder::OsdPaletteSet(uint32_t *ptl_data) {
   RKMEDIA_LOGD("MPP Encoder: setting yuva palette...\n");
   MppCtx ctx = mpp_ctx->ctx;
   MppApi *mpi = mpp_ctx->mpi;
-  MppEncOSDPltCfg osd_plt_cfg;
+  MppEncOSDPltCfg osd_plt_cfg = {};
   MppEncOSDPlt osd_plt;
 
   // TODO rgba plt to yuva plt.
@@ -734,476 +773,253 @@ int MPPEncoder::OsdPaletteSet(uint32_t *ptl_data) {
   return ret;
 }
 
-static int OsdUpdateRegionInfo2(MppEncOSDData2 *osd, OsdRegionData *region_data,
-                                MppBufferGroup buf_grp) {
-  uint32_t new_size = 0;
-  uint32_t old_size = 0;
-  uint8_t rid = region_data->region_id;
-  uint8_t *region_src = NULL;
-  uint8_t *region_dst = NULL;
-  if (!region_data->enable) {
-    osd->region[rid].enable = 0;
-    osd->num_region = 0;
-    for (int i = 0; i < OSD_REGIONS_CNT; i++) {
-      if (osd->region[i].enable) {
-        osd->num_region = i + 1;
+int MPPEncoder::OsdRegionSet(OsdRegionData *rdata) {
+  if (!rdata || rdata->region_id >= OSD_REGIONS_CNT)
+    return -EINVAL;
+  auto &slot = osd_data2.region[rdata->region_id];
+  auto next = slot;
+  if (!rdata->enable) {
+    next = {};
+  } else {
+    // MPP consumes one palette index per pixel in complete 16x16 blocks.
+    // Rounding up dimensions would read past the caller's bitmap.
+    const auto &r = *rdata;
+    if (!r.buffer || !r.width || !r.height || r.width % 16 || r.height % 16 ||
+        r.width > 4096 || r.height > 4096 || r.pos_x > 4096 || r.pos_y > 4096)
+      return -EINVAL;
+    int width, height;
+    GetRoiDimensions(GetConfig().vid_cfg, width, height);
+    const uint32_t x = UPALIGNTO16(r.pos_x);
+    const uint32_t y = UPALIGNTO16(r.pos_y);
+    if (width <= 0 || height <= 0 ||
+        x + r.width > uint32_t(width) || y + r.height > uint32_t(height))
+      return -EINVAL;
+    next.enable = 1;
+    next.inverse = r.inverse;
+    next.start_mb_x = x / 16;
+    next.start_mb_y = y / 16;
+    next.num_mb_x = r.width / 16;
+    next.num_mb_y = r.height / 16;
+    next.buf_offset = 0;
+    const size_t size = size_t(r.width) * r.height;
+    if (!slot.buf || mpp_buffer_get_size(slot.buf) < size) {
+      next.buf = nullptr;
+      if (mpp_buffer_get(osd_buf_grp, &next.buf, size) || !next.buf) {
+        if (next.buf)
+          mpp_buffer_put(next.buf);
+        return -ENOMEM;
       }
     }
-    assert(osd->num_region <= 8);
-    return 0;
+    void *ptr = mpp_buffer_get_ptr(next.buf);
+    if (!ptr || mpp_buffer_get_size(next.buf) < size) {
+      if (slot.buf != next.buf)
+        mpp_buffer_put(next.buf);
+      return -EIO;
+    }
+    MediaBuffer pixels(ptr, size, mpp_buffer_get_fd(next.buf));
+    pixels.BeginCPUAccess(false);
+    memmove(ptr, r.buffer, size);
+    pixels.EndCPUAccess(false);
   }
 
-  // get buffer size to compare.
-  new_size = region_data->width * region_data->height;
-  // If there is enough space, reuse the previous buffer.
-  // However, the current area must be active, so as to
-  // avoid opening up too large a buffer at the beginning,
-  // and it will not be reduced later.
-  if (osd->region[rid].enable)
-    old_size = osd->region[rid].num_mb_x * osd->region[rid].num_mb_y * 256;
-
-  // update region info.
-  osd->region[rid].enable = 1;
-  osd->region[rid].inverse = region_data->inverse;
-  osd->region[rid].start_mb_x = region_data->pos_x / 16;
-  osd->region[rid].start_mb_y = region_data->pos_y / 16;
-  osd->region[rid].num_mb_x = region_data->width / 16;
-  osd->region[rid].num_mb_y = region_data->height / 16;
-  osd->num_region = 0;
-  for (int i = 0; i < OSD_REGIONS_CNT; i++) {
-    if (osd->region[i].enable) {
-      osd->num_region = i + 1;
-    }
-  }
-  assert(osd->num_region <= 8);
-
-  // 256 * 16 => 4096 is enough for osd.
-  assert(osd->region[rid].start_mb_x <= 256);
-  assert(osd->region[rid].start_mb_y <= 256);
-  assert(osd->region[rid].num_mb_x <= 256);
-  assert(osd->region[rid].num_mb_y <= 256);
-
-  // region[rid] buffer size is enough, copy data directly.
-  if (old_size >= new_size) {
-    RKMEDIA_LOGD("MPP Encoder: Region[%d] reuse old buff:%u, new_size:%u\n",
-                 rid, old_size, new_size);
-    region_src = region_data->buffer;
-    region_dst = (uint8_t *)mpp_buffer_get_ptr(osd->region[rid].buf);
-    memcpy(region_dst, region_src, new_size);
-  } else {
-    // region[rid] buffer size too small, resize buffer.
-    MppBuffer new_buff = NULL;
-    MppBuffer old_buff = NULL;
-    old_buff = osd->region[rid].buf;
-    int ret = mpp_buffer_get(buf_grp, &new_buff, new_size);
-    if (ret) {
-      RKMEDIA_LOGE("MPP Encoder: get osd %dBytes buffer failed(%d)\n", new_size,
-                   ret);
-      // reset target region.
-      osd->region[rid].enable = 0;
-      osd->region[rid].start_mb_x = 0;
-      osd->region[rid].start_mb_y = 0;
-      osd->region[rid].buf_offset = 0;
-      return -1;
-    }
-    region_src = region_data->buffer;
-    region_dst = (uint8_t *)mpp_buffer_get_ptr(new_buff);
-    memcpy(region_dst, region_src, new_size);
-    osd->region[rid].buf = new_buff;
-    if (old_buff) {
-      mpp_buffer_put(old_buff);
-      old_buff = NULL;
-    }
-  }
+  // Publish only after allocation and mapping have succeeded.
+  MppBuffer old = slot.buf;
+  slot = next;
+  if (old && old != slot.buf)
+    mpp_buffer_put(old);
+  osd_data2.num_region = 0;
+  for (int i = 0; i < OSD_REGIONS_CNT; ++i)
+    if (osd_data2.region[i].enable)
+      osd_data2.num_region = i + 1;
   return 0;
-}
-
-static int OsdUpdateRegionInfo(MppEncOSDData *osd, OsdRegionData *region_data,
-                               MppBufferGroup buf_grp) {
-  uint32_t new_size = 0;
-  uint32_t old_size = 0;
-  uint8_t rid = region_data->region_id;
-  uint8_t *region_src = NULL;
-  uint8_t *region_dst = NULL;
-
-  if (!region_data->enable) {
-    osd->region[rid].enable = 0;
-    osd->num_region = 0;
-    for (int i = 0; i < OSD_REGIONS_CNT; i++) {
-      if (osd->region[i].enable)
-        osd->num_region = i + 1;
-    }
-    assert(osd->num_region <= 8);
-    return 0;
-  }
-
-  // get buffer size to compare.
-  new_size = region_data->width * region_data->height;
-  // If there is enough space, reuse the previous buffer.
-  // However, the current area must be active, so as to
-  // avoid opening up too large a buffer at the beginning,
-  // and it will not be reduced later.
-  if (osd->region[rid].enable)
-    old_size = osd->region[rid].num_mb_x * osd->region[rid].num_mb_y * 256;
-
-  // update region info.
-  osd->region[rid].enable = 1;
-  osd->region[rid].inverse = region_data->inverse;
-  osd->region[rid].start_mb_x = region_data->pos_x / 16;
-  osd->region[rid].start_mb_y = region_data->pos_y / 16;
-  osd->region[rid].num_mb_x = region_data->width / 16;
-  osd->region[rid].num_mb_y = region_data->height / 16;
-
-  // 256 * 16 => 4096 is enough for osd.
-  assert(osd->region[rid].start_mb_x <= 256);
-  assert(osd->region[rid].start_mb_y <= 256);
-  assert(osd->region[rid].num_mb_x <= 256);
-  assert(osd->region[rid].num_mb_y <= 256);
-
-  // region[rid] buffer size is enough, copy data directly.
-  if (old_size >= new_size) {
-    RKMEDIA_LOGD("MPP Encoder: Region[%d] reuse old buff:%u, new_size:%u\n",
-                 rid, old_size, new_size);
-    region_src = region_data->buffer;
-    region_dst = (uint8_t *)mpp_buffer_get_ptr(osd->buf);
-    region_dst += osd->region[rid].buf_offset;
-    memcpy(region_dst, region_src, new_size);
-#ifndef NDEBUG
-    SaveOsdImg(osd, rid);
-#endif
-    return 0;
-  }
-
-  // region[rid] buffer size too small, resize buffer.
-  MppBuffer new_buff = NULL;
-  MppBuffer old_buff = NULL;
-  uint32_t old_offset[OSD_REGIONS_CNT] = {0};
-  uint32_t total_size = 0;
-  uint32_t current_size = 0;
-
-  osd->num_region = 0;
-  for (int i = 0; i < OSD_REGIONS_CNT; i++) {
-    if (osd->region[i].enable) {
-      old_offset[i] = osd->region[i].buf_offset;
-      osd->region[i].buf_offset = total_size;
-      total_size += osd->region[i].num_mb_x * osd->region[i].num_mb_y * 256;
-      osd->num_region = i + 1;
-    } else {
-      osd->region[i].start_mb_x = 0;
-      osd->region[i].start_mb_y = 0;
-      osd->region[i].buf_offset = 0;
-      osd->region[i].num_mb_x = 0;
-      osd->region[i].num_mb_y = 0;
-    }
-  }
-
-  old_buff = osd->buf;
-  int ret = mpp_buffer_get(buf_grp, &new_buff, total_size);
-  if (ret) {
-    RKMEDIA_LOGE("MPP Encoder: get osd %dBytes buffer failed(%d)\n", total_size,
-                 ret);
-    // reset target region.
-    osd->region[rid].enable = 0;
-    osd->region[rid].start_mb_x = 0;
-    osd->region[rid].start_mb_y = 0;
-    osd->region[rid].buf_offset = 0;
-    return -1;
-  }
-
-  for (int i = 0; i < OSD_REGIONS_CNT; i++) {
-    if (!osd->region[i].enable)
-      continue;
-
-    if (i != rid) {
-      // copy other region data to new buffer.
-      region_src = (uint8_t *)mpp_buffer_get_ptr(old_buff);
-      region_src += old_offset[i];
-      region_dst = (uint8_t *)mpp_buffer_get_ptr(new_buff);
-      region_dst += osd->region[i].buf_offset;
-      current_size = osd->region[i].num_mb_x * osd->region[i].num_mb_y * 256;
-    } else {
-      // copy current region data to new buffer.
-      region_src = region_data->buffer;
-      region_dst = (uint8_t *)mpp_buffer_get_ptr(new_buff);
-      region_dst += osd->region[i].buf_offset;
-      current_size = new_size;
-    }
-
-    assert(region_src);
-    assert(region_dst);
-    memcpy(region_dst, region_src, current_size);
-#ifndef NDEBUG
-    SaveOsdImg(osd, i);
-#endif
-  }
-
-  // replace old buff with new buff.
-  osd->buf = new_buff;
-  if (old_buff)
-    mpp_buffer_put(old_buff);
-
-  return 0;
-}
-
-int MPPEncoder::OsdRegionSet(OsdRegionData *rdata) {
-  if (!rdata)
-    return -EINVAL;
-
-  RKMEDIA_LOGD("MPP Encoder: setting osd regions...\n");
-  if ((rdata->region_id >= OSD_REGIONS_CNT)) {
-    RKMEDIA_LOGE("MPP Encoder: invalid region id(%d), should be [0, %d).\n",
-                 rdata->region_id, OSD_REGIONS_CNT);
-    return -EINVAL;
-  }
-
-  if (rdata->enable && !rdata->buffer) {
-    RKMEDIA_LOGE("MPP Encoder: invalid region data");
-    return -EINVAL;
-  }
-
-  if ((rdata->width % 16) || (rdata->height % 16) || (rdata->pos_x % 16) ||
-      (rdata->pos_y % 16)) {
-    RKMEDIA_LOGW("MPP Encoder: osd size must be 16 aligned\n");
-    rdata->width = UPALIGNTO16(rdata->width);
-    rdata->height = UPALIGNTO16(rdata->height);
-    rdata->pos_x = UPALIGNTO16(rdata->pos_x);
-    rdata->pos_y = UPALIGNTO16(rdata->pos_y);
-  }
-#ifndef NDEBUG
-  OsdDummpRegions(rdata);
-#endif
-  int ret;
-  if (1) {
-    ret = OsdUpdateRegionInfo2(&osd_data2, rdata, osd_buf_grp);
-  } else {
-    ret = OsdUpdateRegionInfo(&osd_data, rdata, osd_buf_grp);
-  }
-
-#ifndef NDEBUG
-  OsdDummpMppOsd(&osd_data);
-#endif
-
-  return ret;
 }
 
 int MPPEncoder::OsdRegionGet(OsdRegionData *rdata) {
-  RKMEDIA_LOGI("ToDo...%p\n", rdata);
+  if (!rdata || rdata->region_id >= OSD_REGIONS_CNT)
+    return -EINVAL;
+  const auto id = rdata->region_id;
+  const auto &slot = osd_data2.region[id];
+  OsdRegionData result = {};
+  result.region_id = id;
+  result.region_type = REGION_TYPE_OVERLAY;
+  if (slot.enable) {
+    result.enable = 1;
+    result.inverse = slot.inverse;
+    result.pos_x = slot.start_mb_x * 16;
+    result.pos_y = slot.start_mb_y * 16;
+    result.width = slot.num_mb_x * 16;
+    result.height = slot.num_mb_y * 16;
+    if (rdata->buffer) {
+      const size_t size = size_t(result.width) * result.height;
+      if (uint64_t(rdata->width) * rdata->height < size)
+        return -ENOSPC;
+      void *ptr = mpp_buffer_get_ptr(slot.buf);
+      if (!ptr || mpp_buffer_get_size(slot.buf) < size)
+        return -EIO;
+      MediaBuffer pixels(ptr, size, mpp_buffer_get_fd(slot.buf));
+      pixels.BeginCPUAccess(true);
+      memmove(rdata->buffer, ptr, size);
+      pixels.EndCPUAccess(true);
+      result.buffer = rdata->buffer;
+    }
+  }
+  *rdata = result;
   return 0;
 }
 #endif // MPP_SUPPORT_HW_OSD
 
 #ifdef RGA_OSD_ENABLE
-#if 0
-static void OsdDummpRgaRegions(OsdRegionData *rdata) {
-  if (!rdata)
-    return;
+#ifdef RKMEDIA_RGA_HAS_IM2D
+// RGA3 cannot fill NV12 directly and has a minimum input width. Prepare
+// the mask once per configuration change, including transparent padding.
+// The hardware still blends each frame, preserving pixels outside the ROI.
+static int PrepareEncoderTile(const OsdRegionData &r, int rotation,
+                              int frame_width, RgaOsdData &tile) {
+  const uint32_t width = std::max<uint32_t>(tile.width, kRga3TileWidth);
+  if (width > uint32_t(frame_width) ||
+      uint64_t(width) * tile.height > INT_MAX / 4)
+    return -EINVAL;
+  const uint32_t x = std::min(tile.pos_x, frame_width - width);
+  const size_t size = size_t(width) * tile.height * 4;
+  tile.data = MediaBuffer::Alloc(size, MediaBuffer::MemType::MEM_HARD_WARE);
+  if (!tile.data || !tile.data->GetPtr() || !tile.data->IsHwBuffer() ||
+      tile.data->GetSize() < size)
+    return -ENOMEM;
 
-  RKMEDIA_LOGD("#RegionData:%p:\n", rdata->buffer);
-  RKMEDIA_LOGI("\t enable:%u\n", rdata->enable);
-  RKMEDIA_LOGI("\t region_id:%u\n", rdata->region_id);
-  RKMEDIA_LOGI("\t inverse:%u\n", rdata->inverse);
-  RKMEDIA_LOGI("\t pos_x:%u\n", rdata->pos_x);
-  RKMEDIA_LOGI("\t pos_y:%u\n", rdata->pos_y);
-  RKMEDIA_LOGI("\t width:%u\n", rdata->width);
-  RKMEDIA_LOGI("\t height:%u\n", rdata->height);
-}
-
-static void OsdDummpRgaOsd(RgaOsdData *osd, int valid_cnt) {
-  RKMEDIA_LOGD("#OSD-EX OsdData: cnt:%d\n", valid_cnt);
-  for (int i = 0; i < OSD_REGIONS_CNT; i++) {
-    printf("#OSD-EX OsdData[%d]:\n", i);
-    printf("\t enable:%u\n", osd[i].enable);
-    printf("\t inverse:%u\n", osd[i].inverse);
-    printf("\t pos_x:%u\n", osd[i].pos_x);
-    printf("\t pos_y:%u\n", osd[i].pos_y);
-    printf("\t width:%u\n", osd[i].width);
-    printf("\t height:%u\n", osd[i].height);
-    if (osd[i].data) {
-      printf("\t buf ptr:%p\n", osd[i].data->GetPtr());
-      printf("\t buf size:%zuBytes\n", osd[i].data->GetValidSize());
+  tile.data->BeginCPUAccess(false);
+  auto dst = static_cast<uint32_t *>(tile.data->GetPtr());
+  if (width != tile.width)
+    memset(dst, 0, size);
+  for (uint32_t j = 0; j < tile.height; ++j) {
+    auto line = dst + size_t(j) * width + (tile.pos_x - x);
+    if (r.region_type == REGION_TYPE_COVER_EX) {
+      std::fill_n(line, tile.width, r.cover_color | 0xff000000u);
+    } else if (!rotation) {
+      memcpy(line, r.buffer + size_t(j) * r.width * 4, size_t(r.width) * 4);
+    } else {
+      // A narrow source or target also cannot be submitted to imrotate.
+      for (uint32_t i = 0; i < tile.width; ++i) {
+        const uint32_t u = rotation == 90 ? r.width - 1 - j
+                         : rotation == 180 ? r.width - 1 - i : j;
+        const uint32_t v = rotation == 90 ? i
+                         : rotation == 180 ? r.height - 1 - j
+                                           : r.height - 1 - i;
+        memcpy(line + i, r.buffer + (size_t(v) * r.width + u) * 4, 4);
+      }
     }
   }
+  tile.data->EndCPUAccess(false);
+  tile.data->SetValidSize(size);
+  tile.pos_x = x;
+  tile.width = width;
+  tile.region_type = REGION_TYPE_OVERLAY_EX;
+  return 0;
 }
-
-static void OsdExSaveImg(RgaOsdData *osdRgn, int index) {
-  if (!osdRgn || !osdRgn->data)
-    return;
-
-  char _path[64] = {0};
-  sprintf(_path, "/tmp/osd_img%d", index);
-  RKMEDIA_LOGD("MPP Encoder: save osd img to %s\n", _path);
-  int fd = open(_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-  if (fd <= 0)
-    return;
-
-  int size = osdRgn->data->GetValidSize();
-  uint8_t *ptr = (uint8_t *)osdRgn->data->GetPtr();
-  if (ptr && size && !WriteDebugFileFully(fd, ptr, static_cast<size_t>(size)))
-    RKMEDIA_LOGE("MPP Encoder: failed to save OSD EX debug image %s: %s\n",
-                 _path, strerror(errno));
-  close(fd);
-}
-#endif // #ifndef NDEBUG
+#endif
 
 int MPPEncoder::RgaOsdRegionSet(OsdRegionData *rdata, VideoConfig &vfg) {
-  if (!rdata)
+  if (!rdata || rdata->region_id >= OSD_REGIONS_CNT)
     return -EINVAL;
-
-  RKMEDIA_LOGD("MPP Encoder[OSD EX]: setting osd regions...\n");
-  if ((rdata->region_id >= OSD_REGIONS_CNT)) {
-    RKMEDIA_LOGE(
-        "MPP Encoder[OSD EX]: invalid region id(%d), should be [0, %d).\n",
-        rdata->region_id, OSD_REGIONS_CNT);
-    return -EINVAL;
-  }
-
-  if (rdata->enable && rdata->region_type == REGION_TYPE_OVERLAY_EX &&
-      !rdata->buffer) {
-    RKMEDIA_LOGE("MPP Encoder[OSD EX]: invalid region data");
-    return -EINVAL;
-  }
-
-  int rid = rdata->region_id;
+  auto &slot = rga_osd_data[rdata->region_id];
   if (!rdata->enable) {
-    if (rga_osd_data[rid].enable)
-      rga_osd_cnt--;
-    if (rga_osd_cnt < 0) {
-      RKMEDIA_LOGW("MPP Encoder[OSD EX]: osd cnt incorrect!\n");
-      rga_osd_cnt = 0;
-    }
-    rga_osd_data[rid].enable = 0;
-    rga_osd_data[rid].data.reset();
+    if (slot.enable)
+      --rga_osd_cnt;
+    slot = {};
     return 0;
   }
+  const auto &r = *rdata;
+  const auto &image = vfg.image_cfg.image_info;
+  const auto &crop = vfg.image_cfg.rect_info;
+  const int width = crop.w ? crop.w : image.width;
+  const int height = crop.h ? crop.h : image.height;
+  const bool quarter_turn = vfg.rotation == 90 || vfg.rotation == 270;
+  if (image.width <= 0 || image.height <= 0 || width <= 0 || height <= 0 ||
+      crop.x < 0 || crop.y < 0 ||
+      crop.x > image.width - width || crop.y > image.height - height ||
+      !r.width || !r.height ||
+      uint64_t(r.pos_x) + r.width > uint32_t(quarter_turn ? height : width) ||
+      uint64_t(r.pos_y) + r.height > uint32_t(quarter_turn ? width : height))
+    return -EINVAL;
 
-  int img_width = vfg.image_cfg.image_info.width;
-  int img_height = vfg.image_cfg.image_info.height;
+  RgaOsdData next = {};
+  next.width = quarter_turn ? r.height : r.width;
+  next.height = quarter_turn ? r.width : r.height;
+  next.enable = 1;
+  next.inverse = r.inverse;
+  next.region_type = r.region_type;
+  next.cover_color = r.cover_color;
 
-  if (rdata->region_type == REGION_TYPE_OVERLAY_EX) {
-    int total_size = rdata->width * rdata->height * 4; // rgab8888
-    rga_osd_data[rid].data =
-        MediaBuffer::Alloc(total_size, MediaBuffer::MemType::MEM_HARD_WARE);
-    if (!rga_osd_data[rid].data) {
-      RKMEDIA_LOGW("MPP Encoder[OSD EX]: no space left!\n");
-      return -ENOMEM;
-    }
-
-    if (vfg.rotation == 0) {
-      rga_osd_data[rid].data->BeginCPUAccess(true);
-      memcpy(rga_osd_data[rid].data->GetPtr(), rdata->buffer, total_size);
-      rga_osd_data[rid].data->EndCPUAccess(true);
-      rga_osd_data[rid].data->SetValidSize(total_size);
-    } else {
-      IM_STATUS STATUS;
-      IM_USAGE usage;
-      rga_buffer_t src, dst;
-      int src_w, src_h;
-      int dst_w, dst_h;
-      memset(&src, 0, sizeof(src));
-      memset(&dst, 0, sizeof(dst));
-      src_w = rdata->width;
-      src_h = rdata->height;
-      switch (vfg.rotation) {
-      case 90:
-        dst_w = src_h;
-        dst_h = src_w;
-        usage = IM_HAL_TRANSFORM_ROT_270;
-        break;
-      case 180:
-        dst_w = src_w;
-        dst_h = src_h;
-        usage = IM_HAL_TRANSFORM_ROT_180;
-        break;
-      case 270:
-        dst_w = src_h;
-        dst_h = src_w;
-        usage = IM_HAL_TRANSFORM_ROT_90;
-        break;
-      default:
-        return -EINVAL;
-      }
-      src = wrapbuffer_virtualaddr(rdata->buffer, src_w, src_h,
-                                   RK_FORMAT_BGRA_8888);
-      dst = wrapbuffer_fd(rga_osd_data[rid].data->GetFD(), dst_w, dst_h,
-                          RK_FORMAT_BGRA_8888);
-      STATUS = imrotate(src, dst, usage);
-      if (STATUS != IM_STATUS_SUCCESS) {
-        RKMEDIA_LOGE("MPP Encoder[OSD EX]: osd rotate failed!\n");
-        return -EBUSY;
-      }
-    }
-  }
-  if (!rga_osd_data[rid].enable)
-    rga_osd_cnt++;
-  if (rga_osd_cnt > OSD_REGIONS_CNT) {
-    RKMEDIA_LOGW("MPP Encoder[OSD EX]: osd cnt > OSD_REGIONS_CNT\n");
-    rga_osd_cnt = OSD_REGIONS_CNT;
-  }
+  // Map output coordinates back to the unrotated source crop.
+  IM_USAGE usage = {};
   switch (vfg.rotation) {
   case 0:
-    rga_osd_data[rid].pos_x = rdata->pos_x;
-    rga_osd_data[rid].pos_y = rdata->pos_y;
-    rga_osd_data[rid].width = rdata->width;
-    rga_osd_data[rid].height = rdata->height;
+    next.pos_x = r.pos_x;
+    next.pos_y = r.pos_y;
     break;
   case 90:
-    rga_osd_data[rid].pos_x = rdata->pos_y;
-    rga_osd_data[rid].pos_y = img_height - rdata->width - rdata->pos_x;
-    rga_osd_data[rid].width = rdata->height;
-    rga_osd_data[rid].height = rdata->width;
+    next.pos_x = r.pos_y;
+    next.pos_y = height - r.width - r.pos_x;
+    usage = IM_HAL_TRANSFORM_ROT_270;
     break;
   case 180:
-    rga_osd_data[rid].pos_x = img_width - rdata->width - rdata->pos_x;
-    rga_osd_data[rid].pos_y = img_height - rdata->height - rdata->pos_y;
-    rga_osd_data[rid].width = rdata->width;
-    rga_osd_data[rid].height = rdata->height;
+    next.pos_x = width - r.width - r.pos_x;
+    next.pos_y = height - r.height - r.pos_y;
+    usage = IM_HAL_TRANSFORM_ROT_180;
     break;
   case 270:
-    rga_osd_data[rid].pos_x = img_width - rdata->height - rdata->pos_y;
-    rga_osd_data[rid].pos_y = rdata->pos_x;
-    rga_osd_data[rid].width = rdata->height;
-    rga_osd_data[rid].height = rdata->width;
+    next.pos_x = width - r.height - r.pos_y;
+    next.pos_y = r.pos_x;
+    usage = IM_HAL_TRANSFORM_ROT_90;
     break;
   default:
     return -EINVAL;
   }
-  rga_osd_data[rid].enable = rdata->enable;
-  rga_osd_data[rid].inverse = rdata->inverse;
-  rga_osd_data[rid].region_type = rdata->region_type;
-  rga_osd_data[rid].cover_color = rdata->cover_color;
-
+  next.pos_x += crop.x;
+  next.pos_y += crop.y;
+#ifdef RKMEDIA_RGA_HAS_IM2D
+  if (IsRk3588() && image.pix_fmt == PIX_FMT_NV12 &&
+      image.width >= kRga3TileWidth &&
+      (r.region_type == REGION_TYPE_COVER_EX ||
+       (r.region_type == REGION_TYPE_OVERLAY_EX && r.buffer &&
+        (next.width < kRga3TileWidth || r.width < kRga3TileWidth)))) {
+    const int ret = PrepareEncoderTile(r, vfg.rotation, image.width, next);
+    if (ret)
+      return ret;
+  } else
+#endif
+  if (r.region_type == REGION_TYPE_OVERLAY_EX) {
+    if (!r.buffer || uint64_t(r.width) * r.height > INT_MAX / 4)
+      return -EINVAL;
+    const size_t size = size_t(r.width) * r.height * 4;
+    next.data = MediaBuffer::Alloc(size, MediaBuffer::MemType::MEM_HARD_WARE);
+    if (!next.data || !next.data->GetPtr() || !next.data->IsHwBuffer() ||
+        next.data->GetSize() < size)
+      return -ENOMEM;
+    if (!vfg.rotation) {
+      next.data->BeginCPUAccess(false);
+      memcpy(next.data->GetPtr(), r.buffer, size);
+      next.data->EndCPUAccess(false);
+    } else {
+      auto src = wrapbuffer_virtualaddr(r.buffer, r.width, r.height,
+                                        RK_FORMAT_BGRA_8888);
+      auto dst = wrapbuffer_fd(next.data->GetFD(), next.width, next.height,
+                               RK_FORMAT_BGRA_8888);
+      if (imrotate(src, dst, usage) != IM_STATUS_SUCCESS)
+        return -EIO;
+    }
+    next.data->SetValidSize(size);
+  } else if (r.region_type != REGION_TYPE_COVER_EX) {
+    return -EINVAL;
+  }
+  if (!slot.enable)
+    ++rga_osd_cnt;
+  slot = std::move(next);
   return 0;
 }
 
-static int ARGBTOABGR(int color) {
-  uint8_t transBlue = (uint8_t)(color >> 16);
-  color &= 0xFF00FFFF;
-  color |= (color << 16 & 0x00FF0000);
-  color &= 0xFFFFFF00;
-  color |= (transBlue & 0x000000FF);
-  return color;
-}
-
-static int get_rga_format(PixelFormat f) {
-  static std::map<PixelFormat, int> rga_format_map = {
-      {PIX_FMT_YUV420P, RK_FORMAT_YCbCr_420_P},
-      {PIX_FMT_NV12, RK_FORMAT_YCbCr_420_SP},
-      {PIX_FMT_NV21, RK_FORMAT_YCrCb_420_SP},
-      {PIX_FMT_YUV422P, RK_FORMAT_YCbCr_422_P},
-      {PIX_FMT_NV16, RK_FORMAT_YCbCr_422_SP},
-      {PIX_FMT_NV61, RK_FORMAT_YCrCb_422_SP},
-      {PIX_FMT_YUYV422, RK_FORMAT_YUYV_422},
-      {PIX_FMT_UYVY422, RK_FORMAT_UYVY_422},
-      {PIX_FMT_RGB565, RK_FORMAT_RGB_565},
-      {PIX_FMT_BGR565, -1},
-      {PIX_FMT_RGB888, RK_FORMAT_BGR_888},
-      {PIX_FMT_BGR888, RK_FORMAT_RGB_888},
-      {PIX_FMT_ARGB8888, RK_FORMAT_BGRA_8888},
-      {PIX_FMT_ABGR8888, RK_FORMAT_RGBA_8888}};
-  auto it = rga_format_map.find(f);
-  if (it != rga_format_map.end())
-    return it->second;
-  return -1;
+static uint32_t ARGBTOABGR(uint32_t color) {
+  return (color & 0xff00ff00u) | ((color & 0xffu) << 16) |
+         ((color >> 16) & 0xffu);
 }
 
 int MPPEncoder::RgaOsdRegionProcess(ImageBuffer *hw_buffer) {
@@ -1212,16 +1028,49 @@ int MPPEncoder::RgaOsdRegionProcess(ImageBuffer *hw_buffer) {
   IM_STATUS STATUS;
 
   if (!hw_buffer)
-    return 0;
-
-  ImageInfo imgInfo = hw_buffer->GetImageInfo();
-  // ToDo: fmt check and convert
-
-  src = wrapbuffer_fd(hw_buffer->GetFD(), imgInfo.width, imgInfo.height,
-                      get_rga_format(hw_buffer->GetPixelFormat()));
+    return -EINVAL;
+  const auto &image = hw_buffer->GetImageInfo();
+  const int fmt = get_rga_format(image.pix_fmt);
+  const int size = CalPixFmtSize(image);
+  if (fmt < 0 || size <= 0 || image.width <= 0 || image.height <= 0 ||
+      image.width > image.vir_width || image.height > image.vir_height ||
+      size_t(size) > hw_buffer->GetValidSize() ||
+      hw_buffer->GetValidSize() > hw_buffer->GetSize() ||
+      (!hw_buffer->IsHwBuffer() && !hw_buffer->GetPtr()))
+    return -EINVAL;
+  // The resolution may have changed since the regions were configured.
+  // Validate all regions before the first write.
+  for (const auto &region : rga_osd_data) {
+    if (region.enable &&
+        (uint64_t(region.pos_x) + region.width > uint32_t(image.width) ||
+         uint64_t(region.pos_y) + region.height > uint32_t(image.height) ||
+         (region.region_type == REGION_TYPE_OVERLAY_EX && !region.data)))
+      return -EINVAL;
+  }
+  src = hw_buffer->IsHwBuffer()
+            ? wrapbuffer_fd_t(hw_buffer->GetFD(), image.width, image.height,
+                              image.vir_width, image.vir_height, fmt)
+            : wrapbuffer_virtualaddr_t(hw_buffer->GetPtr(), image.width,
+                                       image.height, image.vir_width,
+                                       image.vir_height, fmt);
   for (int i = 0; i < OSD_REGIONS_CNT; i++) {
     if (!rga_osd_data[i].enable)
       continue;
+#ifdef RKMEDIA_RGA_HAS_IM2D
+    const auto &region = rga_osd_data[i];
+    if (IsRk3588() && image.pix_fmt == PIX_FMT_NV12 &&
+        region.region_type == REGION_TYPE_OVERLAY_EX) {
+      const ImageRect area = {int(region.pos_x), int(region.pos_y),
+                              int(region.width), int(region.height)};
+      const OsdInfo overlay = {0, 0, area.w, area.h, region.data->GetPtr(),
+                               PIX_FMT_ARGB8888, 1};
+      const int ret = DrawRegion(hw_buffer, area, 0, &overlay, false,
+                                 region.data->GetFD());
+      if (ret)
+        return ret;
+      continue;
+    }
+#endif
     im_rect src_rect = {(int)rga_osd_data[i].pos_x, (int)rga_osd_data[i].pos_y,
                         (int)rga_osd_data[i].width,
                         (int)rga_osd_data[i].height};
@@ -1235,13 +1084,13 @@ int MPPEncoder::RgaOsdRegionProcess(ImageBuffer *hw_buffer) {
                          IM_ALPHA_BLEND_DST_OVER);
       if (STATUS != IM_STATUS_SUCCESS) {
         RKMEDIA_LOGE("MPP Encoder[OSD EX]: do overlay failed!\n");
-        break;
+        return -EIO;
       }
     } else if (rga_osd_data[i].region_type == REGION_TYPE_COVER_EX) {
       STATUS = imfill(src, src_rect, ARGBTOABGR(rga_osd_data[i].cover_color));
       if (STATUS != IM_STATUS_SUCCESS) {
         RKMEDIA_LOGE("MPP Encoder[OSD EX]: do cover failed!\n");
-        break;
+        return -EIO;
       }
     }
   }
@@ -1251,76 +1100,43 @@ int MPPEncoder::RgaOsdRegionProcess(ImageBuffer *hw_buffer) {
 #endif // RGA_OSD_ENABLE
 
 int MPPEncoder::RoiUpdateRegions(EncROIRegion *regions, int region_cnt) {
-  if (!regions || region_cnt == 0) {
-    roi_cfg.number = 0;
-    if (roi_cfg.regions) {
-      free(roi_cfg.regions);
-      roi_cfg.regions = NULL;
+  if (region_cnt < 0 || region_cnt > 8 || (!regions && region_cnt))
+    return -EINVAL;
+  int width, height;
+  GetRoiDimensions(GetConfig().vid_cfg, width, height);
+
+  MppEncROIRegion *next = nullptr;
+  if (region_cnt) {
+    for (int i = 0; i < region_cnt; ++i) {
+      const auto &r = regions[i];
+      if (!r.w || !r.h || r.x + r.w > width || r.y + r.h > height ||
+          r.intra > 1 || r.abs_qp_en > 1 || r.qp_area_idx > 7 ||
+          r.area_map_en > 1 || r.quality < (r.abs_qp_en ? 0 : -51) ||
+          r.quality > 51)
+        return -EINVAL;
     }
-    RKMEDIA_LOGI("MPP Encoder: disable roi function.\n");
-    return 0;
-  }
-
-  int msize = region_cnt * sizeof(MppEncROIRegion);
-  MppEncROIRegion *region = (MppEncROIRegion *)malloc(msize);
-  if (!region) {
-    LOG_NO_MEMORY();
-    return -ENOMEM;
-  }
-
-  for (int i = 0; i < region_cnt; i++) {
-    if ((regions[i].x % 16) || (regions[i].y % 16) || (regions[i].w % 16) ||
-        (regions[i].h % 16)) {
-      RKMEDIA_LOGW(
-          "MPP Encoder: region parameter should be an integer multiple "
-          "of 16\n");
-      RKMEDIA_LOGW("MPP Encoder: reset region[%d] frome <%d,%d,%d,%d> to "
-                   "<%d,%d,%d,%d>\n",
-                   i, regions[i].x, regions[i].y, regions[i].w, regions[i].h,
-                   UPALIGNTO16(regions[i].x), UPALIGNTO16(regions[i].y),
-                   UPALIGNTO16(regions[i].w), UPALIGNTO16(regions[i].h));
-      regions[i].x = UPALIGNTO16(regions[i].x);
-      regions[i].y = UPALIGNTO16(regions[i].y);
-      regions[i].w = UPALIGNTO16(regions[i].w);
-      regions[i].h = UPALIGNTO16(regions[i].h);
+    next = static_cast<MppEncROIRegion *>(calloc(region_cnt, sizeof(*next)));
+    if (!next)
+      return -ENOMEM;
+    for (int i = 0; i < region_cnt; ++i) {
+      // Preserve pixel coordinates until the backend maps them to blocks.
+      const auto &r = regions[i];
+      next[i].x = r.x;
+      next[i].y = r.y;
+      next[i].w = r.w;
+      next[i].h = r.h;
+      next[i].intra = r.intra;
+      next[i].quality = r.quality;
+      next[i].abs_qp_en = r.abs_qp_en;
+      next[i].qp_area_idx = r.qp_area_idx;
+      next[i].area_map_en = r.area_map_en;
     }
-    RKMEDIA_LOGD("MPP Encoder: roi region[%d]:<%d,%d,%d,%d>\n", i, regions[i].x,
-                 regions[i].y, regions[i].w, regions[i].h);
-    RKMEDIA_LOGD("MPP Encoder: roi region[%d].intra=%d,\n", i,
-                 regions[i].intra);
-    RKMEDIA_LOGD("MPP Encoder: roi region[%d].quality=%d,\n", i,
-                 regions[i].quality);
-    RKMEDIA_LOGD("MPP Encoder: roi region[%d].abs_qp_en=%d,\n", i,
-                 regions[i].abs_qp_en);
-    RKMEDIA_LOGD("MPP Encoder: roi region[%d].qp_area_idx=%d,\n", i,
-                 regions[i].qp_area_idx);
-    RKMEDIA_LOGD("MPP Encoder: roi region[%d].area_map_en=%d,\n", i,
-                 regions[i].area_map_en);
-    assert(regions[i].x < 8192);
-    assert(regions[i].y < 8192);
-    assert(regions[i].w < 8192);
-    assert(regions[i].h < 8192);
-    assert(regions[i].x < 8192);
-    assert(regions[i].intra <= 1);
-    assert(regions[i].abs_qp_en <= 1);
-    assert(regions[i].qp_area_idx <= 7);
-    assert(regions[i].area_map_en <= 1);
-    VALUE_SCOPE_CHECK(regions[i].quality, -48, 51);
-
-    region[i].x = regions[i].x;
-    region[i].y = regions[i].y;
-    region[i].w = regions[i].w;
-    region[i].h = regions[i].h;
-    region[i].intra = regions[i].intra;
-    region[i].quality = regions[i].quality;
-    region[i].abs_qp_en = regions[i].abs_qp_en;
-    region[i].qp_area_idx = regions[i].qp_area_idx;
-    region[i].area_map_en = regions[i].area_map_en;
   }
+  free(roi_cfg.regions);
+  roi_cfg.regions = next;
   roi_cfg.number = region_cnt;
-  if (roi_cfg.regions)
-    free(roi_cfg.regions);
-  roi_cfg.regions = region;
+  if (mpp_ctx)
+    mpp_ctx->roi_map.reset();
   return 0;
 }
 

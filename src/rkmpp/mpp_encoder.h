@@ -55,6 +55,8 @@ public:
 #ifdef MPP_SUPPORT_HW_OSD
   int OsdPaletteSet(uint32_t *ptl_data);
   int OsdRegionSet(OsdRegionData *region_data);
+  // Query by ID. With buffer != nullptr, width*height is the caller's
+  // capacity for palette indices. Otherwise return only the metadata.
   int OsdRegionGet(OsdRegionData *region_data);
 #endif
 

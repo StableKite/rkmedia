@@ -92,7 +92,7 @@ typedef struct {
   uint32_t width;
   uint32_t height;
   uint32_t inverse;
-  uint32_t region_id; // max = 8.
+  uint32_t region_id; // 0 through OSD_REGIONS_CNT - 1
   uint8_t enable;
   REGION_TYPE region_type;
   uint32_t cover_color; // for REGION_TYPE_COVER
@@ -227,11 +227,18 @@ _API int video_encoder_set_fps(std::shared_ptr<Flow> &enc_flow, uint8_t out_num,
                                uint8_t in_den = 0);
 _API int video_encoder_set_osd_plt(std::shared_ptr<Flow> &enc_flow,
                                    const uint32_t *yuv_plt);
+// plane_cnt is bytes per pixel. Supply width * height palette indices for
+// MPP (1), or a packed BGRA bitmap for OVERLAY_EX (4). COVER_EX uses only
+// cover_color. The request owns a snapshot of the pixels after this call.
 _API int video_encoder_set_osd_region(std::shared_ptr<Flow> &enc_flow,
                                       OsdRegionData *region_data,
                                       int plane_cnt = 1);
 _API int video_encoder_set_move_detection(std::shared_ptr<Flow> &enc_flow,
                                           std::shared_ptr<Flow> &md_flow);
+// MPP takes up to eight regions in output pixel coordinates. Pass nullptr
+// and count zero to disable. Absolute QP ranges from 0 to 51, relative
+// offsets from -51 to 51. RK3588 maps intersecting 16x16 blocks when the
+// MPP SDK supports KEY_ROI_DATA2. Later regions take precedence.
 _API int video_encoder_set_roi_regions(std::shared_ptr<Flow> &enc_flow,
                                        EncROIRegion *regions, int region_cnt);
 _API int video_encoder_set_roi_regions(std::shared_ptr<Flow> &enc_flow,

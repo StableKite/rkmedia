@@ -1290,13 +1290,12 @@ bool MPPCommonConfig::CheckConfigChange(MPPEncoder &mpp_enc, uint32_t change,
     vconfig.qp_max_i = qps->qp_max_i;
     vconfig.qp_min_i = qps->qp_min_i;
   } else if (change & VideoEncoder::kROICfgChange) {
-    EncROIRegion *regions = (EncROIRegion *)val->GetPtr();
-    if (val->GetSize() && (val->GetSize() < sizeof(EncROIRegion))) {
-      RKMEDIA_LOGE("MPP Encoder: ParameterBuffer size is invalid!\n");
+    if (val->GetSize() % sizeof(EncROIRegion) ||
+        val->GetSize() / sizeof(EncROIRegion) > 8)
       return false;
-    }
-    int region_cnt = val->GetSize() / sizeof(EncROIRegion);
-    mpp_enc.RoiUpdateRegions(regions, region_cnt);
+    auto regions = static_cast<EncROIRegion *>(val->GetPtr());
+    if (mpp_enc.RoiUpdateRegions(regions, val->GetSize() / sizeof(EncROIRegion)))
+      return false;
   } else if (change & VideoEncoder::kForceIdrFrame) {
     RKMEDIA_LOGI("MPP Encoder: force idr frame...\n");
     if (mpp_enc.EncodeControl(MPP_ENC_SET_IDR_FRAME, nullptr) != 0) {
@@ -1439,46 +1438,26 @@ bool MPPCommonConfig::CheckConfigChange(MPPEncoder &mpp_enc, uint32_t change,
       return false;
     }
   } else if (change & VideoEncoder::kOSDDataChange) {
-    // type: OsdRegionData*
-    RKMEDIA_LOGD("MPP Encoder: config osd regions\n");
-    if (val->GetSize() < sizeof(OsdRegionData)) {
-      RKMEDIA_LOGE("MPP Encoder: palette buff should be OsdRegionData type\n");
-      return false;
-    }
-    if (!val->GetPtr()) {
-      RKMEDIA_LOGE("MPP Encoder: osd data is nullptr\n");
-      return false;
-    }
+#if defined(MPP_SUPPORT_HW_OSD) || defined(RGA_OSD_ENABLE)
+    auto *region = static_cast<OsdRegionData *>(val->GetPtr());
 #ifdef MPP_SUPPORT_HW_OSD
-    OsdRegionData *param = (OsdRegionData *)val->GetPtr();
-    if (param->region_type == REGION_TYPE_OVERLAY ||
-        param->region_type == REGION_TYPE_COVER ||
-        param->region_type == REGION_TYPE_MOSAIC) {
-      if (mpp_enc.OsdRegionSet(param)) {
-        RKMEDIA_LOGE("MPP Encoder: set osd regions error!\n");
-        return false;
-      }
-    }
+    if (region->region_type == REGION_TYPE_OVERLAY ||
+        region->region_type == REGION_TYPE_COVER ||
+        region->region_type == REGION_TYPE_MOSAIC)
+      return mpp_enc.OsdRegionSet(region) == 0;
 #endif
 #ifdef RGA_OSD_ENABLE
-    OsdRegionData *newRegion = (OsdRegionData *)val->GetPtr();
-    if (newRegion->region_type == REGION_TYPE_OVERLAY_EX ||
-        newRegion->region_type == REGION_TYPE_COVER_EX) {
-      if (mpp_enc.RgaOsdRegionSet(newRegion, vconfig)) {
-        RKMEDIA_LOGE("MPP Encoder: set rga osd regions error!\n");
-        return false;
-      }
-    }
+    if (region->region_type == REGION_TYPE_OVERLAY_EX ||
+        region->region_type == REGION_TYPE_COVER_EX)
+      return mpp_enc.RgaOsdRegionSet(region, vconfig) == 0;
 #endif
+#endif
+    return false;
   }
 #ifdef MPP_SUPPORT_HW_OSD
   else if (change & VideoEncoder::kOSDPltChange) {
-    // type: 265 * U32 array.
-    RKMEDIA_LOGI("MPP Encoder: config osd palette\n");
-    if (val->GetSize() < (sizeof(int) * 4)) {
-      RKMEDIA_LOGE("MPP Encoder: palette buff should be U32 * 256\n");
+    if (val->GetSize() < sizeof(uint32_t) * 256)
       return false;
-    }
     uint32_t *param = (uint32_t *)val->GetPtr();
     if (mpp_enc.OsdPaletteSet(param)) {
       RKMEDIA_LOGE("MPP Encoder: set Palette error!\n");
@@ -1716,22 +1695,35 @@ bool MPPFinalEncoder::InitConfig(const MediaConfig &cfg) {
 
 bool MPPFinalEncoder::CheckConfigChange(
     std::pair<uint32_t, std::shared_ptr<ParameterBuffer>> change_pair) {
-  // common ConfigChange process
-  if (change_pair.first & VideoEncoder::kEnableStatistics) {
-    bool value = (change_pair.second->GetValue()) ? true : false;
-    set_statistics_switch(value);
-    return true;
-  }
-
-  if (!mpp_config || !change_pair.second)
-    return false;
   const auto change = change_pair.first;
   const auto &param = change_pair.second;
+  // Each request carries exactly one payload, with a command-specific type.
+  if (!param || !change || (change & (change - 1)))
+    return false;
+  if (change == kEnableStatistics) {
+    set_statistics_switch(param->GetValue() != 0);
+    return true;
+  }
+  if (!mpp_config)
+    return false;
   if (!param->GetPtr() && change != kForceIdrFrame && change != kGopChange &&
       change != kMoveDetectionFlow &&
       !(change == kROICfgChange && !param->GetSize()) &&
       !(change == kQPChange && coding_type == MPP_VIDEO_CodingMJPEG))
     return false;
+  if (change == kOSDDataChange) {
+    if (param->GetSize() < sizeof(OsdRegionData))
+      return false;
+    const auto *r = static_cast<const OsdRegionData *>(param->GetPtr());
+    if (r->enable && r->region_type != REGION_TYPE_COVER_EX) {
+      const size_t bytes = r->region_type == REGION_TYPE_OVERLAY_EX ? 4 : 1;
+      if (r->buffer != reinterpret_cast<const uint8_t *>(r + 1) ||
+          !r->width || !r->height ||
+          uint64_t(r->width) * r->height >
+              (param->GetSize() - sizeof(*r)) / bytes)
+        return false;
+    }
+  }
   return mpp_config->CheckConfigChange(*this, change_pair.first,
                                        change_pair.second);
 }

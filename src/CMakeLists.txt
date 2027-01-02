@@ -92,6 +92,16 @@ if(RKMPP)
     "#include <rk_mpi.h>
 int main() { MppMetaKey k = KEY_MV_LIST; (void)k; return 0; }"
     RKMEDIA_MPP_HAS_KEY_MV_LIST)
+  if(RKMPP_ENCODER)
+    check_cxx_source_compiles(
+      "#include <rk_mpi.h>
+int main() { MppEncROICfg2 cfg = {}; cfg.roi_qp_en = 1;
+  MppMetaKey key = KEY_ROI_DATA2; (void)key; (void)cfg; return 0; }"
+      RKMEDIA_MPP_HAS_ROI2)
+    if(RKMEDIA_MPP_HAS_ROI2)
+      add_definitions(-DRKMEDIA_MPP_HAS_ROI2=1)
+    endif()
+  endif()
   if(RKMPP_DECODER)
     check_cxx_source_compiles(
       "#include <rk_mpi.h>

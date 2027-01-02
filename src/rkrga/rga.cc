@@ -389,8 +389,6 @@ static int rga_blit_im2d(const std::shared_ptr<ImageBuffer> &src,
   return -EINVAL;
 }
 
-constexpr int kRga3TileWidth = 80;
-
 static bool PreferPaddedTile(const ImageBuffer &dst, int width) {
   // Narrow DMA fills and blends can fail on RGA3 even with valid rectangles.
   const auto fmt = dst.GetPixelFormat();
@@ -399,9 +397,8 @@ static bool PreferPaddedTile(const ImageBuffer &dst, int width) {
          (fmt == PIX_FMT_RGB888 || fmt == PIX_FMT_BGR888);
 }
 
-static int DrawRegion(const std::shared_ptr<ImageBuffer> &dst,
-                      const ImageRect &rect, int color, const OsdInfo *overlay,
-                      bool tile_first = false) {
+int DrawRegion(ImageBuffer *dst, const ImageRect &rect, int color,
+               const OsdInfo *overlay, bool tile_first, int overlay_fd) {
   const int format = get_rga_format(dst->GetPixelFormat());
   if (format < 0 || !dst->GetSize() || dst->GetSize() > INT_MAX)
     return -EINVAL;
@@ -454,7 +451,9 @@ static int DrawRegion(const std::shared_ptr<ImageBuffer> &dst,
     }
     void *data = overlay && !padded ? overlay->data : tile.get();
     if (bytes > 0 && pixel_format >= 0 && data) {
-      auto source = importbuffer_virtualaddr(data, bytes);
+      auto source = overlay_fd >= 0 && !padded
+                        ? importbuffer_fd(overlay_fd, bytes)
+                        : importbuffer_virtualaddr(data, bytes);
       if (source) {
         const auto input = wrapbuffer_handle(source, width, rect.h, pixel_format);
         im_rect src = {0, 0, width, rect.h};
@@ -805,7 +804,7 @@ int DrawRegions(const std::shared_ptr<ImageBuffer> &dst,
     int x = dx + line.x, y = dy + line.y, w = line.w, h = line.h;
 #ifdef RKMEDIA_RGA_HAS_IM2D
     if (PreferPaddedTile(*dst, w) &&
-        !DrawRegion(dst, {x, y, w, h}, line.color, nullptr, true))
+        !DrawRegion(dst.get(), {x, y, w, h}, line.color, nullptr, true))
       continue;
 #endif
     dst_info.color = line.color;
@@ -813,7 +812,7 @@ int DrawRegions(const std::shared_ptr<ImageBuffer> &dst,
                  dst->GetVirHeight(), get_rga_format(dst->GetPixelFormat()));
     if (RgaFilter::gRkRga.RkRgaCollorFill(&dst_info)) {
 #ifdef RKMEDIA_RGA_HAS_IM2D
-      if (!DrawRegion(dst, {x,y,w,h}, line.color, nullptr))
+      if (!DrawRegion(dst.get(), {x,y,w,h}, line.color, nullptr))
         continue;
 #endif
       RKMEDIA_LOGE("RGA failed to fill region %d\n", line.id);
@@ -834,7 +833,7 @@ int DrawRegions(const std::shared_ptr<ImageBuffer> &dst,
     const bool tried_tile = PreferPaddedTile(*dst, area.w) &&
                             (info.fmt == PIX_FMT_ARGB8888 ||
                              info.fmt == PIX_FMT_ABGR8888);
-    if (tried_tile && !DrawRegion(dst, area, 0, &info))
+    if (tried_tile && !DrawRegion(dst.get(), area, 0, &info))
       continue;
 #endif
     memcpy(&src_info, &dst_info, sizeof(rga_info_t));
@@ -849,7 +848,7 @@ int DrawRegions(const std::shared_ptr<ImageBuffer> &dst,
                  osd.second.h, get_rga_format(osd.second.fmt));
     if (RgaFilter::gRkRga.RkRgaBlit(&src_info, &src_info, &pat_info)) {
 #ifdef RKMEDIA_RGA_HAS_IM2D
-      if (!tried_tile && !DrawRegion(dst, area, 0, &info))
+      if (!tried_tile && !DrawRegion(dst.get(), area, 0, &info))
         continue;
 #endif
       RKMEDIA_LOGE("RGA failed to blend region %d\n", osd.first);
@@ -1109,7 +1108,7 @@ int BlitJob::Hardware() const {
 #endif
   if (ret && retry_import) {
     ImageRect area = {0, 0, dst->GetWidth(), dst->GetHeight()};
-    ret = hide ? DrawRegion(dst, dst_rect ? *dst_rect : area, 0, nullptr)
+    ret = hide ? DrawRegion(dst.get(), dst_rect ? *dst_rect : area, 0, nullptr)
                : rga_blit_im2d(src, dst, src_rect, dst_rect, rotate, flip);
   }
 #endif

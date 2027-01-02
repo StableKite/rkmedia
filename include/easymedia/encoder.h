@@ -131,6 +131,9 @@ public:
   virtual ~VideoEncoder() = default;
   // The queued request shares ownership. Do not modify its payload after
   // submission. The last update for each OSD region replaces previous ones.
+  // Supply one change per request. For MPP kOSDDataChange, keep bitmap
+  // bytes immediately after OsdRegionData in the same ParameterBuffer and
+  // point buffer at them, as video_encoder_set_osd_region does.
   void RequestChange(uint32_t change, std::shared_ptr<ParameterBuffer> value);
   virtual void QueryChange(uint32_t change, void *value, int32_t size);
 

@@ -465,7 +465,8 @@ int video_encoder_set_gop_size(std::shared_ptr<Flow> &enc_flow, int gop) {
 
 int video_encoder_set_osd_region(std::shared_ptr<Flow> &enc_flow,
                                  OsdRegionData *region_data, int plane_cnt) {
-  if (!enc_flow || !region_data || plane_cnt < 0)
+  if (!enc_flow || !region_data || plane_cnt < 0 ||
+      region_data->region_id >= OSD_REGIONS_CNT)
     return -EINVAL;
 
   size_t bytes = 0;
@@ -476,7 +477,9 @@ int video_encoder_set_osd_region(std::shared_ptr<Flow> &enc_flow,
       return -EINVAL;
     // Cover regions carry color in the descriptor and have no bitmap.
     if (region_data->region_type != REGION_TYPE_COVER_EX) {
-      if (!plane_cnt || !region_data->buffer ||
+      const int bytes_per_pixel =
+          region_data->region_type == REGION_TYPE_OVERLAY_EX ? 4 : 1;
+      if (plane_cnt != bytes_per_pixel || !region_data->buffer ||
           uint64_t{width} * height >
               (INT_MAX - sizeof(OsdRegionData)) / plane_cnt)
         return -EINVAL;
@@ -511,11 +514,12 @@ int video_encoder_set_move_detection(std::shared_ptr<Flow> &enc_flow,
     std::shared_ptr<Flow> detector;
   };
   std::shared_ptr<ParameterBuffer> param = std::make_shared<Attachment>(md_flow);
-  auto data = static_cast<Flow **>(malloc(sizeof(Flow *)));
+  constexpr size_t payload_size = sizeof(Flow *);
+  auto data = static_cast<Flow **>(malloc(payload_size));
   if (!data)
     return -ENOMEM;
   *data = md_flow.get();
-  param->SetPtr(data, sizeof(*data));
+  param->SetPtr(data, payload_size);
   return enc_flow->Control(VideoEncoder::kMoveDetectionFlow, &param);
 }
 

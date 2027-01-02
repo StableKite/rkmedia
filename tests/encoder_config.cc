@@ -199,6 +199,13 @@ static void Controls() {
   int before = sink->calls;
   CHECK(video_encoder_set_osd_plt(flow, nullptr) == -EINVAL);
   CHECK(video_encoder_set_osd_region(flow, &osd, -1) == -EINVAL);
+  osd.region_type = REGION_TYPE_OVERLAY_EX;
+  CHECK(video_encoder_set_osd_region(flow, &osd, 1) == -EINVAL);
+  osd.region_type = REGION_TYPE_OVERLAY;
+  CHECK(video_encoder_set_osd_region(flow, &osd, 4) == -EINVAL);
+  osd.region_id = OSD_REGIONS_CNT;
+  CHECK(video_encoder_set_osd_region(flow, &osd) == -EINVAL);
+  osd.region_id = 0;
   osd.width = osd.height = 65536;
   CHECK(video_encoder_set_osd_region(flow, &osd, 4) == -EINVAL);
   osd.width = osd.height = 2;

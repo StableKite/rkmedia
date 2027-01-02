@@ -31,6 +31,7 @@ struct MPPContext {
   MppCtx ctx;
   MppApi *mpi;
   MppBufferGroup frame_group;
+  std::shared_ptr<class EncoderRoiMap> roi_map;
 };
 
 // no time-consuming, init a mppbuffer with MediaBuffer
