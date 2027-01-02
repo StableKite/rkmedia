@@ -20,7 +20,7 @@ static const struct SampleFormatEntry {
     {SAMPLE_FMT_U8P, AUDIO_PCM_U8P},   {SAMPLE_FMT_S16P, AUDIO_PCM_S16P},
     {SAMPLE_FMT_S32P, AUDIO_PCM_S32P}, {SAMPLE_FMT_FLTP, AUDIO_PCM_FLTP},
     {SAMPLE_FMT_G711A, AUDIO_G711A},   {SAMPLE_FMT_G711U, AUDIO_G711U},
-    {SAMPLE_FMT_FLTP, AUDIO_AAC},
+    {SAMPLE_FMT_FLTP, AUDIO_AAC},     {SAMPLE_FMT_G711U, "audio:g711u"},
 };
 
 const char *SampleFmtToString(SampleFormat fmt) {

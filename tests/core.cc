@@ -1,12 +1,69 @@
 #include "buffer.h"
 #include "check.h"
 #include "decoder.h"
+#include "media_type.h"
+#ifdef TEST_INTERNAL_FORMATS
+#include "../src/c_api/rkmedia_utils.h"
+#endif
 
 #include <cerrno>
 #include <climits>
 #include <thread>
 
 using namespace easymedia;
+
+static void TestMediaTypes() {
+  CHECK(StringToDataType(nullptr) == Type::None);
+  CHECK(StringToDataType("") == Type::None);
+  CHECK(StringToDataType("ximage:nv12") == Type::None);
+  CHECK(StringToDataType("text:log") == Type::Text);
+  CHECK(StringToDataType(IMAGE_GRAY8) == Type::Image);
+  CHECK(StringToDataType(IMAGE_GRAY16) == Type::Image);
+  CHECK(StringToDataType("image:gray8") == Type::Image);
+  CHECK(StringToDataType("image:gray16") == Type::Image);
+  CHECK(StringToDataType("imamge:gray8-extra") == Type::None);
+  CHECK(StringToCodecType(nullptr) == CODEC_TYPE_NONE);
+  CHECK(StringToCodecType("") == CODEC_TYPE_NONE);
+  CHECK(!CodecTypeToString(CODEC_TYPE_NONE));
+  CHECK(!CodecTypeToString(CODEC_TYPE_NB));
+  CHECK(StringToCodecType(IMAGE_JPEG) == CODEC_TYPE_JPEG);
+  CHECK(!strcmp(CodecTypeToString(CODEC_TYPE_JPEG), VIDEO_MJPEG));
+  CHECK(!strcmp(CodecTypeToString(CODEC_TYPE_G711U), "audio:g711U"));
+  CHECK(StringToCodecType("audio:g711u") == CODEC_TYPE_G711U);
+  CHECK(StringToSampleFmt("audio:g711u") == SAMPLE_FMT_G711U);
+  for (int i = 0; i < CODEC_TYPE_NB; ++i) {
+    auto fmt = static_cast<CodecType>(i);
+    auto name = CodecTypeToString(fmt);
+    CHECK(name && StringToCodecType(name) == fmt);
+    CHECK(StringToDataType(name) == (fmt < CODEC_TYPE_H264 ? Type::Audio
+                                                          : Type::Video));
+  }
+#ifdef TEST_INTERNAL_FORMATS
+  for (int i = IMAGE_TYPE_GRAY8; i < IMAGE_TYPE_BUTT; ++i) {
+    auto fmt = static_cast<IMAGE_TYPE_E>(i);
+    auto name = ImageTypeToString(fmt);
+    CHECK(!name.empty() && StringToImageType(name) == fmt);
+    CHECK(StringToDataType(name.c_str()) == Type::Image);
+  }
+  CHECK(StringToImageType("image:gray8") == IMAGE_TYPE_GRAY8);
+  CHECK(StringToImageType("image:gray16") == IMAGE_TYPE_GRAY16);
+  for (int i = 0; i < RK_CODEC_TYPE_NB; ++i) {
+    auto name = CodecToString(static_cast<CODEC_TYPE_E>(i));
+    const auto fmt = i == RK_CODEC_TYPE_MJPEG ? CODEC_TYPE_JPEG
+                                               : static_cast<CodecType>(i);
+    CHECK(!name.empty() && StringToCodecType(name.c_str()) == fmt);
+  }
+  for (int i = 0; i < RK_SAMPLE_FMT_NB; ++i) {
+    auto name = SampleFormatToString(static_cast<SAMPLE_FORMAT_E>(i));
+    CHECK(!name.empty() &&
+          StringToSampleFmt(name.c_str()) == static_cast<SampleFormat>(i));
+  }
+  for (int i = 0; i < RK_ID_BUTT; ++i) {
+    const auto tag = ModIdToString(static_cast<MOD_ID_E>(i));
+    CHECK(tag && *tag);
+  }
+#endif
+}
 
 static void TestFormats() {
   for (int i = 0; i < PIX_FMT_NB; ++i) {
@@ -122,6 +179,7 @@ int main() {
   CHECK(status == -ENOSYS);
 #endif
   CHECK(result.error == status && !result.backend && !result.bytes);
+  TestMediaTypes();
   TestAudioFormats();
   TestFormats();
   TestClone();

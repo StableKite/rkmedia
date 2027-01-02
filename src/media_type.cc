@@ -16,6 +16,7 @@ static const struct CodecTypeEntry {
     {CODEC_TYPE_G711U, AUDIO_G711U},   {CODEC_TYPE_G726, AUDIO_G726},
     {CODEC_TYPE_H264, VIDEO_H264},     {CODEC_TYPE_H265, VIDEO_H265},
     {CODEC_TYPE_JPEG, VIDEO_MJPEG},    {CODEC_TYPE_JPEG, IMAGE_JPEG},
+    {CODEC_TYPE_G711U, "audio:g711u"},
 };
 
 const char *CodecTypeToString(CodecType fmt) {
@@ -31,13 +32,16 @@ CodecType StringToCodecType(const char *fmt_str) {
 namespace easymedia {
 
 Type StringToDataType(const char *data_type) {
-  if (string_start_withs(data_type, AUDIO_PREFIX))
+  if (!data_type)
+    return Type::None;
+  if (!strncmp(data_type, AUDIO_PREFIX, sizeof(AUDIO_PREFIX) - 1))
     return Type::Audio;
-  else if (string_start_withs(data_type, IMAGE_PREFIX))
+  if (!strncmp(data_type, IMAGE_PREFIX, sizeof(IMAGE_PREFIX) - 1) ||
+      !strcmp(data_type, IMAGE_GRAY8) || !strcmp(data_type, IMAGE_GRAY16))
     return Type::Image;
-  else if (string_start_withs(data_type, VIDEO_PREFIX))
+  if (!strncmp(data_type, VIDEO_PREFIX, sizeof(VIDEO_PREFIX) - 1))
     return Type::Video;
-  else if (string_start_withs(data_type, TEXT_PREFIX))
+  if (!strncmp(data_type, TEXT_PREFIX, sizeof(TEXT_PREFIX) - 1))
     return Type::Text;
   return Type::None;
 }

@@ -60,9 +60,9 @@ std::string ImageTypeToString(IMAGE_TYPE_E type) {
 }
 
 IMAGE_TYPE_E StringToImageType(std::string type) {
-  if (type == IMAGE_GRAY8)
+  if (type == IMAGE_GRAY8 || type == "image:gray8")
     return IMAGE_TYPE_GRAY8;
-  else if (type == IMAGE_GRAY16)
+  else if (type == IMAGE_GRAY16 || type == "image:gray16")
     return IMAGE_TYPE_GRAY16;
   else if (type == IMAGE_YUV420P)
     return IMAGE_TYPE_YUV420P;
@@ -153,6 +153,10 @@ std::string SampleFormatToString(SAMPLE_FORMAT_E type) {
     return AUDIO_PCM_S32P;
   case RK_SAMPLE_FMT_FLTP:
     return AUDIO_PCM_FLTP;
+  case RK_SAMPLE_FMT_G711A:
+    return AUDIO_G711A;
+  case RK_SAMPLE_FMT_G711U:
+    return AUDIO_G711U;
   default:
     return "";
   }

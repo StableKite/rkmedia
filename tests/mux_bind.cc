@@ -213,6 +213,14 @@ int main() {
     Compete(false);
   }
   CHECK(!RK_MPI_MUXER_DisableChn(last));
+  for (auto fmt : {RK_SAMPLE_FMT_G711A, RK_SAMPLE_FMT_G711U}) {
+    auto &track = mux.stAudioStreamParam;
+    track.enSampFmt = fmt;
+    track.enCodecType = fmt == RK_SAMPLE_FMT_G711A ? RK_CODEC_TYPE_G711A
+                                                  : RK_CODEC_TYPE_G711U;
+    CHECK(!RK_MPI_MUXER_EnableChn(last, &mux));
+    CHECK(!RK_MPI_MUXER_DisableChn(last));
+  }
   CHECK(!RK_MPI_AENC_DestroyChn(source.s32ChnId));
   CHECK(!RK_MPI_AENC_DestroyChn(other.s32ChnId));
   TestOutputCallbacks(attr);

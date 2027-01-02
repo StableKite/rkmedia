@@ -22,6 +22,7 @@ enum class Type { None = -1, Audio = 0, Image, Video, Text };
 #define TYPE_ANYTHING ""
 
 #define IMAGE_PREFIX "image:"
+// Historical wire names. Readers also accept image:gray8 and image:gray16.
 #define IMAGE_GRAY8 "imamge:gray8"
 #define IMAGE_GRAY16 "imamge:gray16"
 #define IMAGE_YUV420P "image:yuv420p"
@@ -125,7 +126,7 @@ StringToCodecType(const char *fmt_str);
 
 namespace easymedia {
 
-Type StringToDataType(const char *data_type);
+_API Type StringToDataType(const char *data_type);
 
 class SupportMediaTypes {
 public:
