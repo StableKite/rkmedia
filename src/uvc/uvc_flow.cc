@@ -1,36 +1,31 @@
 // Copyright 2019 Fuzhou Rockchip Electronics Co., Ltd. All rights reserved.
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
-#include <assert.h>
-#include <math.h>
-
 #include "uvc_flow.h"
-#ifdef NDEBUG
-#undef NDEBUG
-#endif
-#ifndef DEBUG
-#define DEBUG
-#endif
+#include "../parse_number.h"
 
 namespace easymedia {
 
 bool do_uvc(Flow *f, MediaBufferVector &input_vector) {
-  UvcFlow *flow = (UvcFlow *)f;
-  auto img_buf = input_vector[0];
-  // printf("do_uvc:++++++");
-  if (!img_buf || img_buf->GetType() != Type::Image)
+  if (!f || input_vector.empty())
     return false;
-
-  auto img = std::static_pointer_cast<ImageBuffer>(img_buf);
-  MppFrameFormat ifmt = ConvertToMppPixFmt(img->GetPixelFormat());
-  assert(ifmt == MPP_FMT_YUV420SP);
-  // RKMEDIA_LOGI("ifmt: %d,size: %d\n", ifmt, (int)img_buf->GetValidSize());
-  if (ifmt < 0) {
-    RKMEDIA_LOGE("no support frame format,only nv12,uvc_width:%d",
-                 flow->uvc_width);
+  const auto &img_buf = input_vector.front();
+  if (!img_buf || img_buf->GetType() != Type::Image ||
+      img_buf->GetPixelFormat() == PIX_FMT_NONE ||
+      (!img_buf->GetPtr() && !img_buf->IsHwBuffer()) ||
+      img_buf->GetValidSize() > img_buf->GetSize() ||
+      img_buf->GetValidSize() > INT_MAX)
     return false;
-  }
-  mpi_enc_set_format(ifmt);
+  const auto &info = static_cast<ImageBuffer &>(*img_buf).GetImageInfo();
+  const auto flow = static_cast<UvcFlow *>(f);
+  const auto format = ConvertToMppPixFmt(info.pix_fmt);
+  const int bytes = CalPixFmtSize(info);
+  if (format >= MPP_FMT_BUTT || bytes <= 0 ||
+      size_t(bytes) > img_buf->GetValidSize() ||
+      info.width != flow->uvc_width || info.height != flow->uvc_height ||
+      info.vir_width < info.width || info.vir_height < info.height)
+    return false;
+  mpi_enc_set_format(static_cast<MppFrameFormat>(format));
 
   uvc_read_camera_buffer(img_buf->GetPtr(), img_buf->GetFD(),
                          img_buf->GetValidSize(), NULL, 0);
@@ -39,17 +34,17 @@ bool do_uvc(Flow *f, MediaBufferVector &input_vector) {
 }
 
 UvcFlow::UvcFlow(const char *param)
-    : uvc_event_code(-1), uvc_width(640), uvc_height(480), uvc_format("mjpeg") {
+    : uvc_event_code(0), uvc_width(0), uvc_height(0) {
   std::list<std::string> separate_list;
   std::map<std::string, std::string> params;
 
-  if (!ParseWrapFlowParams(param, params, separate_list)) {
+  if (!param || !ParseWrapFlowParams(param, params, separate_list) ||
+      separate_list.empty()) {
     RKMEDIA_LOGE("UVC: flow param error!\n");
     SetError(-EINVAL);
     return;
   }
 
-  std::string key_name = params[KEY_NAME];
   // check input/output type
   std::string &&rule = gen_datatype_rule(params);
   if (rule.empty()) {
@@ -71,15 +66,16 @@ UvcFlow::UvcFlow(const char *param)
     return;
   }
 
-  std::string value;
-  CHECK_EMPTY_SETERRNO(value, uvc_params, KEY_UVC_EVENT_CODE, 0)
-  uvc_event_code = std::stoi(value);
-  CHECK_EMPTY_SETERRNO(value, uvc_params, KEY_UVC_WIDTH, 0)
-  uvc_width = std::stoi(value);
-  CHECK_EMPTY_SETERRNO(value, uvc_params, KEY_UVC_HEIGHT, 0)
-  uvc_height = std::stoi(value);
-  CHECK_EMPTY_SETERRNO(value, uvc_params, KEY_UVC_FORMAT, 0)
-  uvc_format = value;
+  uvc_format = uvc_params[KEY_UVC_FORMAT];
+  if (!ParseInt(uvc_params[KEY_UVC_EVENT_CODE], uvc_event_code) ||
+      uvc_event_code < 0 ||
+      !ParseInt(uvc_params[KEY_UVC_WIDTH], uvc_width) ||
+      !ParseInt(uvc_params[KEY_UVC_HEIGHT], uvc_height) ||
+      !CalPixFmtSize(PIX_FMT_NV12, uvc_width, uvc_height) ||
+      uvc_format.empty()) {
+    SetError(-EINVAL);
+    return;
+  }
 
   RKMEDIA_LOGI("UVC: param: uvc_event_code=%d\n", uvc_event_code);
   RKMEDIA_LOGI("UVC: param: uvc_width=%d\n", uvc_width);
@@ -92,11 +88,9 @@ UvcFlow::UvcFlow(const char *param)
   sm.input_slots.push_back(0);
   sm.input_maxcachenum.push_back(2);
   sm.fetch_block.push_back(true);
-  if (true) {
-    sm.input_slots.push_back(1);
-    sm.input_maxcachenum.push_back(1);
-    sm.fetch_block.push_back(false);
-  }
+  sm.input_slots.push_back(1);
+  sm.input_maxcachenum.push_back(1);
+  sm.fetch_block.push_back(false);
   sm.process = do_uvc;
   if (!InstallSlotMap(sm, "UvcFlow", 0)) {
     fprintf(stderr, "Fail to InstallSlotMap, %s\n", "uvc_join");
@@ -108,11 +102,14 @@ UvcFlow::UvcFlow(const char *param)
   } else {
     uvc_control_run(UVC_CONTROL_CHECK_STRAIGHT);
   }
+  started = true;
 }
 
 UvcFlow::~UvcFlow() {
   AutoPrintLine apl(__func__);
   StopAllThread();
+  if (!started)
+    return;
   if (uvc_event_code) {
     uvc_control_join(UVC_CONTROL_LOOP_ONCE);
   } else {
@@ -120,13 +117,8 @@ UvcFlow::~UvcFlow() {
   }
 }
 
-int UvcFlow::Control(unsigned long int request, ...) {
-  va_list ap;
-  va_start(ap, request);
-  // auto value = va_arg(ap, std::shared_ptr<ParameterBuffer>);
-  va_end(ap);
-  // assert(value);
-  return 0;
+int UvcFlow::Control(unsigned long int, ...) {
+  return -ENOSYS;
 }
 
 DEFINE_FLOW_FACTORY(UvcFlow, Flow)

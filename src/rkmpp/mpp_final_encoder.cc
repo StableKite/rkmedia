@@ -271,8 +271,8 @@ bool MPPMJPEGConfig::InitConfig(MPPEncoder &mpp_enc, MediaConfig &cfg) {
   ENCODER_CFG_CHECK(rect_info.y, 0, img_info.height, 0, "rect_y");
   ENCODER_CFG_CHECK(rect_info.w, 1, img_info.width, img_info.width, "rect_w");
   ENCODER_CFG_CHECK(rect_info.h, 1, img_info.height, img_info.height, "rect_h");
-  MppFrameFormat pic_type = ConvertToMppPixFmt(img_info.pix_fmt);
-  if (pic_type == -1) {
+  const auto pic_type = ConvertToMppPixFmt(img_info.pix_fmt);
+  if (pic_type == MPP_FMT_BUTT) {
     RKMEDIA_LOGE("MPP Encoder[JPEG]: invalid pixel format!\n");
     return false;
   }
@@ -407,7 +407,12 @@ bool MPPMJPEGConfig::CheckConfigChange(MPPEncoder &mpp_enc, uint32_t change,
       RKMEDIA_LOGI("MPP Encoder[JPEG]: new out fps: [%d/%d]\n", out_fps_num,
                    out_fps_den);
 
+    if (in_fps_num && in_fps_den) {
+      vconfig.frame_in_rate = in_fps_num;
+      vconfig.frame_in_rate_den = in_fps_den;
+    }
     vconfig.frame_rate = out_fps_num;
+    vconfig.frame_rate_den = out_fps_den;
   } else if (change & VideoEncoder::kBitRateChange) {
     int *values = (int *)val->GetPtr();
     if (val->GetSize() < 3 * sizeof(int)) {
@@ -453,7 +458,8 @@ bool MPPMJPEGConfig::CheckConfigChange(MPPEncoder &mpp_enc, uint32_t change,
     vconfig.bit_rate_max = bps_max;
     vconfig.bit_rate_min = bps_min;
   } else if (change & VideoEncoder::kRcModeChange) {
-    char *new_mode = (char *)val->GetPtr();
+    const std::string mode(static_cast<char *>(val->GetPtr()), val->GetSize());
+    const char *new_mode = mode.c_str();
     RKMEDIA_LOGI("MPP Encoder[JPEG]: new rc_mode:%s\n", new_mode);
     MppEncRcMode rc_mode = GetMPPRCMode(new_mode);
     if (rc_mode == MPP_ENC_RC_MODE_BUTT) {
@@ -515,7 +521,8 @@ bool MPPMJPEGConfig::CheckConfigChange(MPPEncoder &mpp_enc, uint32_t change,
     ret |= mpp_enc_cfg_set_s32(enc_cfg, "prep:height", vid_cfg->h);
     ret |= mpp_enc_cfg_set_s32(enc_cfg, "prep:hor_stride", vid_cfg->vir_width);
     ret |= mpp_enc_cfg_set_s32(enc_cfg, "prep:ver_stride", vid_cfg->vir_height);
-    ret = mpp_enc.EncodeControl(MPP_ENC_SET_CFG, enc_cfg);
+    if (!ret)
+      ret = mpp_enc.EncodeControl(MPP_ENC_SET_CFG, enc_cfg);
     if (ret) {
       RKMEDIA_LOGE("MPP Encoder[JPEG]: set resolution cfg failed ret %d\n",
                    ret);
@@ -533,39 +540,6 @@ bool MPPMJPEGConfig::CheckConfigChange(MPPEncoder &mpp_enc, uint32_t change,
     // unsupport return
     RKMEDIA_LOGE("MPP Encoder[JPEG]: Unsupport set rotation dynamically\n");
     return false;
-    if (val->GetSize() < sizeof(int)) {
-      RKMEDIA_LOGE("MPP Encoder[JPEG]: Incomplete Rotation params\n");
-      return false;
-    }
-    int *rotation = (int *)val->GetPtr();
-    MppEncRotationCfg rotation_enum = MPP_ENC_ROT_0;
-    switch (*rotation) {
-    case 0:
-      rotation_enum = MPP_ENC_ROT_0;
-      break;
-    case 90:
-      rotation_enum = MPP_ENC_ROT_90;
-      break;
-    case 270:
-      rotation_enum = MPP_ENC_ROT_270;
-      break;
-    default:
-      RKMEDIA_LOGE("MPP Encoder[JPEG]: set rotaion(%d) is invalid!\n",
-                   *rotation);
-      return false;
-    }
-    RKMEDIA_LOGI("MPP Encoder[JPEG]: rotation set(%d), old rotation(%d).\n",
-                 *rotation, vconfig.rotation);
-    if (*rotation == vconfig.rotation) {
-      return true;
-    }
-    ret |= mpp_enc_cfg_set_s32(enc_cfg, "prep:rotation", rotation_enum);
-    ret = mpp_enc.EncodeControl(MPP_ENC_SET_CFG, enc_cfg);
-    if (ret) {
-      RKMEDIA_LOGE("MPP Encoder[JPEG]: set rotation cfg failed ret %d\n", ret);
-      return false;
-    }
-    vconfig.rotation = *rotation;
   }
 #ifdef RGA_OSD_ENABLE
   else if (change & VideoEncoder::kOSDDataChange) {
@@ -661,10 +635,9 @@ static int CalcQpWithRcQuality(const char *level, VideoEncoderQp &qps) {
 bool MPPCommonConfig::InitConfig(MPPEncoder &mpp_enc, MediaConfig &cfg) {
   VideoConfig vconfig = cfg.vid_cfg;
   ImageConfig &img_cfg = vconfig.image_cfg;
-  ImageInfo &image_info = cfg.img_cfg.image_info;
-  ImageRect &rect_info = cfg.img_cfg.rect_info;
+  ImageRect &rect_info = img_cfg.rect_info;
   MppPollType timeout = MPP_POLL_BLOCK;
-  MppFrameFormat pic_type = ConvertToMppPixFmt(image_info.pix_fmt);
+  const auto pic_type = ConvertToMppPixFmt(img_cfg.image_info.pix_fmt);
 
   int ret = 0;
   if (!enc_cfg) {
@@ -754,7 +727,7 @@ bool MPPCommonConfig::InitConfig(MPPEncoder &mpp_enc, MediaConfig &cfg) {
   ENCODER_CFG_CHECK(rect_info.w, 0, img_cfg.image_info.width, img_cfg.image_info.width, "rect_w");
   ENCODER_CFG_CHECK(rect_info.h, 0, img_cfg.image_info.height, img_cfg.image_info.height, "rect_h");
 
-  if (pic_type == -1) {
+  if (pic_type == MPP_FMT_BUTT) {
     RKMEDIA_LOGI("error input pixel format\n");
     return false;
   }
@@ -792,7 +765,9 @@ bool MPPCommonConfig::InitConfig(MPPEncoder &mpp_enc, MediaConfig &cfg) {
     return false;
   }
 
-  // encoder not support fbc rotation.
+  // The stride used for an already rotated FBC picture is local to MPP.
+  // Keep the caller-facing input geometry in the saved configuration.
+  ImageInfo image_info = img_cfg.image_info;
   if ((image_info.pix_fmt == PIX_FMT_FBC0) ||
       (image_info.pix_fmt == PIX_FMT_FBC2)) {
     if ((rotation == MPP_ENC_ROT_90) || (rotation == MPP_ENC_ROT_270)) {
@@ -878,7 +853,6 @@ bool MPPCommonConfig::InitConfig(MPPEncoder &mpp_enc, MediaConfig &cfg) {
   ret |= mpp_enc_cfg_set_s32(enc_cfg, "rc:qp_max_i", vconfig.qp_max_i);
   ret |= mpp_enc_cfg_set_s32(enc_cfg, "rc:qp_min_i", vconfig.qp_min_i);
 
-  vconfig.frame_rate = fps_in_num;
   RKMEDIA_LOGI("MPP Encoder: bps:[%d,%d,%d] fps: [%d/%d]->[%d/%d], gop:%d "
                "qpInit:%d, qpMin:%d, qpMax:%d, qpMinI:%d, qpMaxI:%d.\n",
                bps_max, bps_target, bps_min, fps_in_num, fps_in_den,
@@ -971,6 +945,8 @@ bool MPPCommonConfig::InitConfig(MPPEncoder &mpp_enc, MediaConfig &cfg) {
     }
     ret = mpp_enc.EncodeControl(MPP_ENC_SET_REF_CFG, ref);
     mpp_enc_ref_cfg_deinit(&ref);
+    if (ret)
+      return false;
   }
 
   // ALL IDR whith (VPS)/SPS/PPS
@@ -1044,7 +1020,12 @@ bool MPPCommonConfig::CheckConfigChange(MPPEncoder &mpp_enc, uint32_t change,
       RKMEDIA_LOGI("MPP Encoder: new out fps: [%d/%d]\n", out_fps_num,
                    out_fps_den);
 
+    if (in_fps_num && in_fps_den) {
+      vconfig.frame_in_rate = in_fps_num;
+      vconfig.frame_in_rate_den = in_fps_den;
+    }
     vconfig.frame_rate = out_fps_num;
+    vconfig.frame_rate_den = out_fps_den;
   } else if (change & VideoEncoder::kBitRateChange) {
     int *values = (int *)val->GetPtr();
     if (val->GetSize() < 3 * sizeof(int)) {
@@ -1102,7 +1083,8 @@ bool MPPCommonConfig::CheckConfigChange(MPPEncoder &mpp_enc, uint32_t change,
     vconfig.bit_rate_max = bps_max;
     vconfig.bit_rate_min = bps_min;
   } else if (change & VideoEncoder::kRcModeChange) {
-    char *new_mode = (char *)val->GetPtr();
+    const std::string mode(static_cast<char *>(val->GetPtr()), val->GetSize());
+    const char *new_mode = mode.c_str();
     RKMEDIA_LOGI("MPP Encoder: new rc_mode:%s\n", new_mode);
     MppEncRcMode rc_mode = GetMPPRCMode(new_mode);
     if (rc_mode == MPP_ENC_RC_MODE_BUTT) {
@@ -1118,16 +1100,10 @@ bool MPPCommonConfig::CheckConfigChange(MPPEncoder &mpp_enc, uint32_t change,
     if (CalcMppBpsWithMax(rc_mode, bps_max, bps_min, bps_target) < 0)
       return false;
     // Reset qp values
-    int qp_max = 48;
-    int qp_min = 8;
-    int qp_max_i = 48;
-    int qp_min_i = 8;
-    if (rc_mode == MPP_ENC_RC_MODE_AVBR) {
-      qp_max = 48;
-      qp_min = 32;
-      qp_max_i = 48;
-      qp_max_i = 28;
-    }
+    const int qp_max = 48;
+    const int qp_max_i = 48;
+    const int qp_min = rc_mode == MPP_ENC_RC_MODE_AVBR ? 32 : 8;
+    const int qp_min_i = rc_mode == MPP_ENC_RC_MODE_AVBR ? 28 : 8;
 
     ret |= mpp_enc_cfg_set_s32(enc_cfg, "rc:mode", rc_mode);
     ret |= mpp_enc_cfg_set_s32(enc_cfg, "rc:bps_min", bps_min);
@@ -1150,7 +1126,13 @@ bool MPPCommonConfig::CheckConfigChange(MPPEncoder &mpp_enc, uint32_t change,
     }
     // save new value to encoder->vconfig.
     vconfig.rc_mode = ConvertRcMode(new_mode);
-    ;
+    vconfig.bit_rate_min = bps_min;
+    vconfig.bit_rate = bps_target;
+    vconfig.qp_init = -1;
+    vconfig.qp_min = qp_min;
+    vconfig.qp_max = qp_max;
+    vconfig.qp_min_i = qp_min_i;
+    vconfig.qp_max_i = qp_max_i;
   } else if (change & VideoEncoder::kProfileChange) {
     if (val->GetSize() < 2 * sizeof(int)) {
       RKMEDIA_LOGE("MPP Encoder: fps should be int array[2]:"
@@ -1202,7 +1184,8 @@ bool MPPCommonConfig::CheckConfigChange(MPPEncoder &mpp_enc, uint32_t change,
     vconfig.profile = profile_idc;
     vconfig.level = level;
   } else if (change & VideoEncoder::kRcQualityChange) {
-    char *rc_quality = (char *)val->GetPtr();
+    const std::string quality(static_cast<char *>(val->GetPtr()), val->GetSize());
+    const char *rc_quality = quality.c_str();
     VideoEncoderQp qps;
 
     if (strcmp(vconfig.rc_mode, KEY_VBR)) {
@@ -1564,7 +1547,8 @@ bool MPPCommonConfig::CheckConfigChange(MPPEncoder &mpp_enc, uint32_t change,
     ret |= mpp_enc_cfg_set_s32(enc_cfg, "prep:height", vid_cfg->h);
     ret |= mpp_enc_cfg_set_s32(enc_cfg, "prep:hor_stride", vid_cfg->vir_width);
     ret |= mpp_enc_cfg_set_s32(enc_cfg, "prep:ver_stride", vid_cfg->vir_height);
-    ret = mpp_enc.EncodeControl(MPP_ENC_SET_CFG, enc_cfg);
+    if (!ret)
+      ret = mpp_enc.EncodeControl(MPP_ENC_SET_CFG, enc_cfg);
     if (ret) {
       RKMEDIA_LOGE("MPP Encoder: set resolution cfg failed ret %d\n", ret);
       return false;
@@ -1607,7 +1591,8 @@ bool MPPCommonConfig::CheckConfigChange(MPPEncoder &mpp_enc, uint32_t change,
       return true;
     }
     ret |= mpp_enc_cfg_set_s32(enc_cfg, "prep:rotation", rotation_enum);
-    ret = mpp_enc.EncodeControl(MPP_ENC_SET_CFG, enc_cfg);
+    if (!ret)
+      ret = mpp_enc.EncodeControl(MPP_ENC_SET_CFG, enc_cfg);
     if (ret) {
       RKMEDIA_LOGE("MPP Encoder: set rotation cfg failed ret %d\n", ret);
       return false;
@@ -1658,7 +1643,8 @@ bool MPPCommonConfig::CheckConfigChange(MPPEncoder &mpp_enc, uint32_t change,
                                super_cfg->SuperIFrmBitsThr);
     ret |= mpp_enc_cfg_set_u32(enc_cfg, "rc:super_p_thd",
                                super_cfg->SuperPFrmBitsThr);
-    ret = mpp_enc.EncodeControl(MPP_ENC_SET_CFG, enc_cfg);
+    if (!ret)
+      ret = mpp_enc.EncodeControl(MPP_ENC_SET_CFG, enc_cfg);
     if (ret) {
       RKMEDIA_LOGE("MPP Encoder: set super frm cfg failed ret %d\n", ret);
       return false;
@@ -1699,7 +1685,8 @@ MPPFinalEncoder::MPPFinalEncoder(const char *param) : mpp_config(nullptr) {
 }
 
 bool MPPFinalEncoder::InitConfig(const MediaConfig &cfg) {
-  assert(!mpp_config);
+  if (mpp_config)
+    return false;
   MediaConfig new_cfg = cfg;
   switch (coding_type) {
   case MPP_VIDEO_CodingMJPEG:
@@ -1719,7 +1706,12 @@ bool MPPFinalEncoder::InitConfig(const MediaConfig &cfg) {
     LOG_NO_MEMORY();
     return false;
   }
-  return mpp_config->InitConfig(*this, new_cfg);
+  if (!mpp_config->InitConfig(*this, new_cfg)) {
+    delete mpp_config;
+    mpp_config = nullptr;
+    return false;
+  }
+  return true;
 }
 
 bool MPPFinalEncoder::CheckConfigChange(
@@ -1731,8 +1723,14 @@ bool MPPFinalEncoder::CheckConfigChange(
     return true;
   }
 
-  assert(mpp_config);
-  if (!mpp_config)
+  if (!mpp_config || !change_pair.second)
+    return false;
+  const auto change = change_pair.first;
+  const auto &param = change_pair.second;
+  if (!param->GetPtr() && change != kForceIdrFrame && change != kGopChange &&
+      change != kMoveDetectionFlow &&
+      !(change == kROICfgChange && !param->GetSize()) &&
+      !(change == kQPChange && coding_type == MPP_VIDEO_CodingMJPEG))
     return false;
   return mpp_config->CheckConfigChange(*this, change_pair.first,
                                        change_pair.second);

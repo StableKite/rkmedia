@@ -2,222 +2,93 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#ifdef NDEBUG
-#undef NDEBUG
-#endif
-#ifndef DEBUG
-#define DEBUG
-#endif
-
-#include <assert.h>
-#include <errno.h>
-#include <fcntl.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <unistd.h>
-
-#include <string>
-
+#include "sample_io.h"
+#include "../../../src/parse_number.h"
 #include "buffer.h"
 #include "encoder.h"
 #include "key_string.h"
 
-static char optstr[] = "?i:o:w:h:f:";
+#include <cstring>
 
-static bool write_all(int fd, const void *buffer, size_t size) {
-  const unsigned char *ptr = static_cast<const unsigned char *>(buffer);
-  while (size > 0) {
-    const ssize_t written = write(fd, ptr, size);
-    if (written > 0) {
-      ptr += static_cast<size_t>(written);
-      size -= static_cast<size_t>(written);
-      continue;
-    }
-    if (written < 0 && errno == EINTR)
-      continue;
-    return false;
+namespace {
+enum class ReadResult { Frame, End, Error };
+
+ReadResult ReadFrame(FILE *input, easymedia::ImageBuffer &image) {
+  const ImageInfo &info = image.GetImageInfo();
+  auto dst = static_cast<unsigned char *>(image.GetPtr());
+  const size_t width = info.width;
+  const size_t stride = info.vir_width;
+  const size_t plane = stride * info.vir_height;
+  if (stride == width && info.height == info.vir_height) {
+    const size_t size = plane + plane / 2;
+    const size_t count = fread(dst, 1, size, input);
+    if (!count && feof(input) && !ferror(input))
+      return ReadResult::End;
+    return count == size ? ReadResult::Frame : ReadResult::Error;
   }
-  return true;
-}
-
-
-static int read_yuv_image(void *buf, int fd, ImageInfo &info) {
-  int ret = 0;
-  int read_size;
-  int row = 0;
-  int width = info.width;
-  int height = info.height;
-  int hor_stride = info.vir_width;
-  int ver_stride = info.vir_height;
-  PixelFormat fmt = info.pix_fmt;
-  unsigned char *buf_y = NULL;
-  unsigned char *buf_u = NULL;
-  unsigned char *buf_v = NULL;
-
-  // NOTE: diff from gen_yuv_image
-  buf_y = (unsigned char *)buf;
-  buf_u = buf_y + hor_stride * ver_stride;
-  buf_v = buf_u + hor_stride * ver_stride / 4;
-
-  switch (fmt) {
-  case PIX_FMT_NV12: {
-    for (row = 0; row < height; row++) {
-      read_size = read(fd, buf_y + row * hor_stride, width);
-      if (read_size != width) {
-        if (read_size == 0)
-          printf("read the end of yuv file.\n");
-        else
-          printf("read ori yuv file luma failed\n");
-
-        ret = -1;
-        goto err;
-      }
+  // Initialize stride padding as neutral black on every unaligned frame.
+  memset(dst, 16, plane);
+  memset(dst + plane, 128, plane / 2);
+  for (int row = 0; row < info.height + info.height / 2; ++row) {
+    auto line = row < info.height ? dst + row * stride
+                                  : dst + plane + (row - info.height) * stride;
+    const auto count = fread(line, 1, width, input);
+    if (count != width) {
+      if (!row && !count && feof(input) && !ferror(input))
+        return ReadResult::End;
+      return ReadResult::Error;
     }
-
-    for (row = 0; row < height / 2; row++) {
-      read_size = read(fd, buf_u + row * hor_stride, width);
-      if (read_size != width) {
-        printf("read ori yuv file cb failed\n");
-        ret = -1;
-        goto err;
-      }
-    }
-  } break;
-  case PIX_FMT_YUV420P: {
-    for (row = 0; row < height; row++) {
-      read_size = read(fd, buf_y + row * hor_stride, width);
-      if (read_size != width) {
-        if (read_size == 0)
-          printf("read the end of yuv file.\n");
-        else
-          printf("read ori yuv file luma failed\n");
-
-        ret = -1;
-        goto err;
-      }
-    }
-
-    for (row = 0; row < height / 2; row++) {
-      read_size = read(fd, buf_u + row * hor_stride / 2, width / 2);
-      if (read_size != width / 2) {
-        printf("read ori yuv file cb failed\n");
-        ret = -1;
-        goto err;
-      }
-    }
-
-    for (row = 0; row < height / 2; row++) {
-      read_size = read(fd, buf_v + row * hor_stride / 2, width / 2);
-      if (read_size != width / 2) {
-        printf("read ori yuv file cr failed\n");
-        ret = -1;
-        goto err;
-      }
-    }
-  } break;
-  case PIX_FMT_ARGB8888: {
-    for (row = 0; row < height; row++) {
-      read_size = read(fd, buf_y + row * hor_stride * 4, width * 4);
-    }
-  } break;
-  case PIX_FMT_YUYV422:
-  case PIX_FMT_UYVY422: {
-    for (row = 0; row < height; row++) {
-      read_size = read(fd, buf_y + row * hor_stride, width * 2);
-    }
-  } break;
-  default: {
-    printf("read image do not support fmt %d\n", fmt);
-    ret = -1;
-  } break;
   }
-
-err:
-
-  return ret;
+  return ReadResult::Frame;
 }
+} // namespace
 
 int main(int argc, char **argv) {
-  int c;
-  std::string input_path;
-  std::string output_path;
+  std::string input_path, output_path, output_format;
   int w = 0, h = 0;
-  std::string input_format;
-  std::string output_format;
-
-  opterr = 1;
-  while ((c = getopt(argc, argv, optstr)) != -1) {
+  int c;
+  while ((c = getopt(argc, argv, "i:o:w:h:f:")) != -1) {
     switch (c) {
     case 'i':
       input_path = optarg;
-      printf("input file path: %s\n", input_path.c_str());
       break;
     case 'o':
       output_path = optarg;
-      printf("output file path: %s\n", output_path.c_str());
       break;
     case 'w':
-      w = atoi(optarg);
-      break;
     case 'h':
-      h = atoi(optarg);
+      if (!easymedia::ParseInt(optarg, c == 'w' ? w : h))
+        return EXIT_FAILURE;
       break;
     case 'f': {
-      char *cut = strchr(optarg, '_');
-      if (!cut) {
-        fprintf(stderr, "input/output format must be cut by \'_\'\n");
-        exit(EXIT_FAILURE);
-      }
-      cut[0] = 0;
-      input_format = optarg;
-      output_format = cut + 1;
-      if (output_format == "jpg" || output_format == "jpeg" ||
-          output_format == "mjpg" || output_format == "mjpeg")
-        output_format = IMAGE_JPEG;
-      else if (output_format == "h264")
+      const std::string fmt = optarg;
+      if (fmt == "nv12_h264")
         output_format = VIDEO_H264;
-      else if (output_format == "h265")
+      else if (fmt == "nv12_h265")
         output_format = VIDEO_H265;
-      printf("input format: %s\n", input_format.c_str());
-      printf("output format: %s\n", output_format.c_str());
-    } break;
-    case '?':
+      else if (fmt == "nv12_jpeg" || fmt == "nv12_jpg" ||
+               fmt == "nv12_mjpeg" || fmt == "nv12_mjpg")
+        output_format = IMAGE_JPEG;
+      else
+        return EXIT_FAILURE;
+      break;
+    }
     default:
-      printf("usage example: \n");
-      printf("rkmpp_enc_test -i input.yuv -o output.h264 -w 320 -h 240 -f "
-             "nv12_h264\n");
-      printf("rkmpp_enc_test -i input.yuv -o output.hevc -w 320 -h 240 -f "
-             "nv12_h265\n");
-      printf("rkmpp_enc_test -i input.yuv -o output.mjpeg -w 320 -h 240 -f "
-             "nv12_jpeg\n");
-      exit(0);
+      fprintf(stderr, "rkmpp_enc_test -i input.nv12 -o output.h264 "
+                      "-w 320 -h 240 -f nv12_h264|nv12_h265|nv12_jpeg\n");
+      return EXIT_FAILURE;
     }
   }
-  if (input_path.empty() || output_path.empty())
-    exit(EXIT_FAILURE);
-  if (!w || !h)
-    exit(EXIT_FAILURE);
-  if (input_format.empty() || output_format.empty())
-    exit(EXIT_FAILURE);
-  printf("width, height: %d, %d\n", w, h);
-
-  int input_file_fd = open(input_path.c_str(), O_RDONLY | O_CLOEXEC);
-  assert(input_file_fd >= 0);
-  unlink(output_path.c_str());
-  int output_file_fd =
-      open(output_path.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, 0664);
-  assert(output_file_fd >= 0);
-
-  PixelFormat fmt = PIX_FMT_NONE;
-  if (input_format == "nv12") {
-    fmt = PIX_FMT_NV12;
-  } else {
-    fprintf(stderr, "TO BE TESTED <%s:%s,%d>\n", __FILE__, __FUNCTION__,
-            __LINE__);
-    exit(EXIT_FAILURE);
+  if (input_path.empty() || output_path.empty() || output_format.empty() ||
+      w <= 0 || h <= 0 || ((w | h) & 1) || int64_t(w) * h > INT_MAX / 7 ||
+      !CalPixFmtSize(PIX_FMT_NV12, w, h, 16))
+    return EXIT_FAILURE;
+  auto input = sample::OpenInput(input_path);
+  sample::Output output;
+  if (!input || !output.Open(output_path, input.get())) {
+    fprintf(stderr, "Cannot open input or output\n");
+    return EXIT_FAILURE;
   }
-
-  easymedia::REFLECTOR(Encoder)::DumpFactories();
 
   std::string mpp_codec = "rkmpp";
   std::string param;
@@ -227,10 +98,10 @@ int main(int argc, char **argv) {
 
   if (!mpp_enc) {
     fprintf(stderr, "Create encoder %s failed\n", mpp_codec.c_str());
-    exit(EXIT_FAILURE);
+    return EXIT_FAILURE;
   }
 
-  ImageInfo info = {fmt, w, h, UPALIGNTO16(w), UPALIGNTO16(h)};
+  ImageInfo info = {PIX_FMT_NV12, w, h, UPALIGNTO16(w), UPALIGNTO16(h)};
   MediaConfig enc_config = {};
 
   if (output_format == VIDEO_H264 || output_format == VIDEO_H265) {
@@ -253,7 +124,7 @@ int main(int argc, char **argv) {
     vid_cfg.frame_in_rate_den = vid_cfg.frame_rate_den;
     vid_cfg.level = 52;
     vid_cfg.gop_size = vid_cfg.frame_rate;
-    vid_cfg.profile = 100;
+    vid_cfg.profile = output_format == VIDEO_H264 ? 100 : 1;
     // vid_cfg.rc_quality = "aq_only"; vid_cfg.rc_mode = "vbr";
     vid_cfg.rc_quality = KEY_HIGHEST;
     vid_cfg.rc_mode = KEY_CBR;
@@ -266,67 +137,53 @@ int main(int argc, char **argv) {
 
   if (!mpp_enc->InitConfig(enc_config)) {
     fprintf(stderr, "Init config of encoder %s failed\n", mpp_codec.c_str());
-    exit(EXIT_FAILURE);
+    return EXIT_FAILURE;
   }
 
   void *extra_data = nullptr;
-  size_t extra_data_size = 0;
-  mpp_enc->GetExtraData(&extra_data, &extra_data_size);
-  fprintf(stderr, "extra_data: %p, extra_data_size: %d\n", extra_data,
-          (int)extra_data_size);
-  if (extra_data && extra_data_size > 0) {
-    // if there is extra data, write it first
-    if (!write_all(output_file_fd, extra_data, extra_data_size))
-      RKMEDIA_LOGI("write extra data failed\n");
-  }
+  size_t extra_size = 0;
+  mpp_enc->GetExtraData(&extra_data, &extra_size);
+  if (extra_size && (!extra_data || !output.Write(extra_data, extra_size)))
+    return EXIT_FAILURE;
 
-  size_t len = CalPixFmtSize(fmt, info.vir_width, info.vir_height);
-  auto &&src_mb = easymedia::MediaBuffer::Alloc2(
-      len, easymedia::MediaBuffer::MemType::MEM_HARD_WARE);
-  assert(src_mb.GetSize() > 0);
-  auto src_buffer = std::make_shared<easymedia::ImageBuffer>(src_mb, info);
-  assert(src_buffer && src_buffer->GetSize() >= len);
-
-  auto dst_buffer = easymedia::MediaBuffer::Alloc(
-      len, easymedia::MediaBuffer::MemType::MEM_HARD_WARE);
-  assert(dst_buffer && dst_buffer->GetSize() >= len);
-
-  int index = 0;
+  using namespace easymedia;
+  const size_t len = CalPixFmtSize(info);
+  const auto mem = MediaBuffer::MemType::MEM_HARD_WARE;
+  auto src = std::make_shared<ImageBuffer>(MediaBuffer::Alloc2(len, mem), info);
+  auto dst = MediaBuffer::Alloc(len, mem);
+  if (!src->GetPtr() || src->GetSize() < len || !dst || !dst->GetPtr() ||
+      dst->GetSize() < len)
+    return EXIT_FAILURE;
+  size_t count = 0;
   for (;;) {
-    // MEM_HARD_WARE is a DMA-BUF.  CPU writes to the input and CPU reads from
-    // the encoded output must be bracketed with DMA_BUF_IOCTL_SYNC; otherwise
-    // a non-coherent RK3588 mapping can leave MPP seeing stale input or the
-    // test writing stale zero-filled output to disk.
-    src_buffer->BeginCPUAccess(false);
-    const int read_ret =
-        read_yuv_image(src_buffer->GetPtr(), input_file_fd, info);
-    src_buffer->EndCPUAccess(false);
-    if (read_ret < 0)
+    src->BeginCPUAccess(false);
+    const auto read = ReadFrame(input.get(), *src);
+    src->EndCPUAccess(false);
+    if (read == ReadResult::End)
       break;
-
-    src_buffer->SetValidSize(len);
-    dst_buffer->SetValidSize(dst_buffer->GetSize());
-    index++;
-    if (0 != mpp_enc->Process(src_buffer, dst_buffer, nullptr)) {
-      fprintf(stderr, "frame %d encode failed\n", index);
-      continue;
+    if (read == ReadResult::Error) {
+      fprintf(stderr, "Incomplete NV12 frame %zu or read error\n", count + 1);
+      return EXIT_FAILURE;
     }
-    const size_t out_len = dst_buffer->GetValidSize();
-    fprintf(stderr, "frame %d encoded, type %s, out %d bytes\n", index,
-            dst_buffer->GetUserFlag() & easymedia::MediaBuffer::kIntra
-                ? "I frame"
-                : "P frame",
-            (int)out_len);
-    dst_buffer->BeginCPUAccess(true);
-    const bool write_ok =
-        write_all(output_file_fd, dst_buffer->GetPtr(), out_len);
-    dst_buffer->EndCPUAccess(true);
-    if (!write_ok)
-      RKMEDIA_LOGI("write dst buffer failed\n");
+
+    src->SetValidSize(len);
+    dst->SetValidSize(dst->GetSize());
+    if (mpp_enc->Process(src, dst, nullptr) || !dst || !dst->GetPtr() ||
+        !dst->IsValid() || dst->GetValidSize() > dst->GetSize()) {
+      fprintf(stderr, "Frame %zu encode failed\n", count + 1);
+      return EXIT_FAILURE;
+    }
+    dst->BeginCPUAccess(true);
+    const bool ok = output.Write(dst->GetPtr(), dst->GetValidSize());
+    dst->EndCPUAccess(true);
+    if (!ok) {
+      fprintf(stderr, "Frame %zu write failed\n", count + 1);
+      return EXIT_FAILURE;
+    }
+    ++count;
+    fprintf(stderr, "frame %zu encoded, type %s, out %zu bytes\n", count,
+            dst->GetUserFlag() & MediaBuffer::kIntra ? "I frame" : "P frame",
+            dst->GetValidSize());
   }
-
-  close(input_file_fd);
-  close(output_file_fd);
-
-  return 0;
+  return count && output.Finish() ? EXIT_SUCCESS : EXIT_FAILURE;
 }

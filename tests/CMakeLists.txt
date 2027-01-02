@@ -245,13 +245,30 @@ if(RKMPP AND RKMPP_ENCODER AND RKMPP_DECODER AND ENCODER AND DECODER
     get_directory_property(_mpp_headers DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/../src"
       DEFINITION RKMEDIA_MPP_INCLUDE_DIRS)
     target_include_directories(rkmedia_test_mpp_adapter SYSTEM PRIVATE ${_mpp_headers})
+    # Match the private MPPEncoder class layout used by the codec.
+    if(RKMPP_ENCODER_OSD)
+      target_compile_definitions(rkmedia_test_mpp_adapter PRIVATE MPP_SUPPORT_HW_OSD)
+    endif()
+    if(RKRGA)
+      target_compile_definitions(rkmedia_test_mpp_adapter PRIVATE RGA_OSD_ENABLE)
+    endif()
     foreach(symbol mpp_create mpp_init mpp_destroy mpp_buffer_group_get
+                   mpp_packet_deinit mpp_enc_cfg_set_s32 mpp_enc_cfg_set_u32
                    mpp_buffer_group_limit_config mpp_buffer_group_put
                    mpp_enc_ref_cfg_set_cfg_cnt mpp_enc_ref_cfg_add_lt_cfg
                    mpp_enc_ref_cfg_add_st_cfg mpp_enc_ref_cfg_check)
       set_property(TARGET rkmedia_test_mpp_adapter APPEND_STRING PROPERTY
         LINK_FLAGS " -Wl,--wrap=${symbol}")
     endforeach()
+    if(FLOW AND NOT UVC)
+      # Only the test target sees these declarations. The production library
+      # still needs the actual Rockchip UVC SDK when UVC is enabled.
+      rkmedia_test(uvc_adapter uvc_adapter.cc)
+      target_sources(rkmedia_test_uvc_adapter PRIVATE ../src/uvc/uvc_flow.cc)
+      target_include_directories(rkmedia_test_uvc_adapter PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/uvc_adapter" "${CMAKE_CURRENT_SOURCE_DIR}/../src/rkmpp")
+      target_include_directories(rkmedia_test_uvc_adapter SYSTEM PRIVATE ${_mpp_headers})
+    endif()
   endif()
 endif()
 if(RKMEDIA_HARDWARE_TESTS AND RKMPP AND RKMPP_ENCODER AND RKMPP_DECODER AND ENCODER AND DECODER)

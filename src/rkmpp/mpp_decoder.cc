@@ -164,7 +164,7 @@ bool MPPDecoder::Init() {
 
   if (coding_type == MPP_VIDEO_CodingMJPEG && output_format != PIX_FMT_NONE) {
     auto oformat = ConvertToMppPixFmt(output_format);
-    if (oformat == static_cast<MppFrameFormat>(-1)) {
+    if (oformat == MPP_FMT_BUTT) {
       RKMEDIA_LOGI("unsupport set output format=%s\n",
                    PixFmtToString(output_format));
       return false;
@@ -210,7 +210,7 @@ static int SetImageBufferWithMppFrame(std::shared_ptr<ImageBuffer> ib,
     return -EFAULT;
   }
   ImageInfo &info = ib->GetImageInfo();
-  info.pix_fmt = ConvertToPixFmt(mpp_frame_get_fmt(frame));
+  info.pix_fmt = ConvertToPixFmt(rkmedia_mpp_get_format(frame));
   info.width = mpp_frame_get_width(frame);
   info.height = mpp_frame_get_height(frame);
   info.vir_width = mpp_frame_get_hor_stride(frame);
@@ -401,7 +401,7 @@ static int DecodeHostJpeg(MPPContext &ctx, MediaBuffer &input, ImageBuffer &out)
   MppPacket packet = nullptr;
   if (mpp_meta_get_packet(mpp_frame_get_meta(frame), KEY_INPUT_PACKET, &packet) ||
       packet != job.packet || mpp_frame_get_errinfo(frame) ||
-      mpp_frame_get_discard(frame) || mpp_frame_get_fmt(frame) != MPP_FMT_YUV420SP ||
+      mpp_frame_get_discard(frame) || rkmedia_mpp_get_format(frame) != MPP_FMT_YUV420SP ||
       mpp_frame_get_width(frame) != static_cast<RK_U32>(w) ||
       mpp_frame_get_height(frame) != static_cast<RK_U32>(h))
     return -EINVAL;
@@ -514,12 +514,12 @@ int MPPDecoder::Process(const std::shared_ptr<MediaBuffer> &input,
       const ImageInfo &info = image_output->GetImageInfo();
       const auto mpp_fmt = ConvertToMppPixFmt(info.pix_fmt);
       if (info.width > 0 && info.height > 0 && info.vir_width > 0 &&
-          info.vir_height > 0 && mpp_fmt != static_cast<MppFrameFormat>(-1)) {
+          info.vir_height > 0 && mpp_fmt != MPP_FMT_BUTT) {
         mpp_frame_set_width(frame, info.width);
         mpp_frame_set_height(frame, info.height);
         mpp_frame_set_hor_stride(frame, info.vir_width);
         mpp_frame_set_ver_stride(frame, info.vir_height);
-        mpp_frame_set_fmt(frame, static_cast<MppFrameFormat>(mpp_fmt));
+        rkmedia_mpp_set_format(frame, mpp_fmt);
       }
     }
 
@@ -646,7 +646,7 @@ RETRY_GET_FRAME:
   if (mpp_frame_get_info_change(mppframe)) {
     MediaConfig &cfg = GetConfig();
     ImageInfo &img_info = cfg.img_cfg.image_info;
-    img_info.pix_fmt = ConvertToPixFmt(mpp_frame_get_fmt(mppframe));
+    img_info.pix_fmt = ConvertToPixFmt(rkmedia_mpp_get_format(mppframe));
     img_info.width = mpp_frame_get_width(mppframe);
     img_info.height = mpp_frame_get_height(mppframe);
     img_info.vir_width = mpp_frame_get_hor_stride(mppframe);

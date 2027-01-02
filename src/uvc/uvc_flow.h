@@ -5,8 +5,6 @@
 #ifndef __UVC_FLOW__
 #define __UVC_FLOW__
 
-#include <assert.h>
-
 #include "flow.h"
 #include "media_reflector.h"
 
@@ -30,16 +28,16 @@ bool do_uvc(Flow *f, MediaBufferVector &input_vector);
 class UvcFlow : public Flow {
 public:
   UvcFlow(const char *param);
-  virtual ~UvcFlow();
+  ~UvcFlow() override;
   static const char *GetFlowName() { return "uvc_flow"; }
-  int Control(unsigned long int request, ...);
+  int Control(unsigned long int request, ...) override;
 
 private:
-  uint32_t uvc_event_code;
-  // std::string model_identifier;
-  uint32_t uvc_width;
-  uint32_t uvc_height;
+  int uvc_event_code;
+  int uvc_width;
+  int uvc_height;
   std::string uvc_format;
+  bool started = false;
   friend bool do_uvc(Flow *f, MediaBufferVector &input_vector);
 };
 

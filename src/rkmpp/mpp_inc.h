@@ -16,8 +16,10 @@ namespace easymedia {
 #define MPP_PACKET_FLAG_INTRA (0x00000008)
 #endif
 
-MppFrameFormat ConvertToMppPixFmt(const PixelFormat &fmt);
-PixelFormat ConvertToPixFmt(const MppFrameFormat &mfmt);
+extern "C" RK_U32 rkmedia_mpp_get_format(MppFrame frame);
+extern "C" void rkmedia_mpp_set_format(MppFrame frame, RK_U32 format);
+RK_U32 ConvertToMppPixFmt(const PixelFormat &fmt);
+PixelFormat ConvertToPixFmt(RK_U32 mfmt);
 const char *MppAcceptImageFmts();
 MppCodingType GetMPPCodingType(const std::string &data_type);
 MppEncRcQuality GetMPPRCQuality(const char *quality);

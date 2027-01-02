@@ -6,7 +6,7 @@
 
 # vi: set noexpandtab syntax=cmake:
 
-set(EASY_MEDIA_RKMPP_SOURCE_FILES rkmpp/mpp_inc.cc)
+set(EASY_MEDIA_RKMPP_SOURCE_FILES rkmpp/mpp_inc.cc rkmpp/mpp_format.c)
 
 option(RKMPP_ENCODER "compile: rkmpp encode wrapper" ${RKMEDIA_FULL_BUILD})
 if(RKMPP_ENCODER)

@@ -6,6 +6,7 @@
 #include "key_string.h"
 #include "media_type.h"
 #include "../src/rkmpp/mpp_inc.h"
+#include "../src/rkmpp/mpp_encoder.h"
 #include <rk_mpi.h>
 
 #include <cerrno>
@@ -14,7 +15,7 @@
 using namespace easymedia;
 
 namespace {
-enum class Fail { None, Create, Split, Init, Timeout, Group };
+enum class Fail { None, Create, Split, Init, Timeout, Group, Put, Get, Empty, Size };
 Fail fail;
 MppApi api{};
 int created, initialized, destroyed, resets, groups, packets;
@@ -25,6 +26,40 @@ size_t bytes;
 bool eos;
 MPP_RET put_status;
 int ref_step, fail_ref, expected_st;
+int released, submitted;
+bool configuring, reject_reference;
+const char *reject_field;
+int applied, bad_fields, min_i, max_i;
+unsigned char payload[] = {99, 99, 1, 2, 3, 4};
+
+class TestEncoder final : public MPPEncoder {
+public:
+  TestEncoder() { SetMppCodeingType(MPP_VIDEO_CodingAVC); }
+  // Keep the frame, packet and ownership code real. No DMA device is
+  // required for the substituted encoder's input.
+  int PrepareMppFrame(const std::shared_ptr<MediaBuffer> &,
+                      std::shared_ptr<MediaBuffer> &, MppFrame &) override {
+    return 0;
+  }
+};
+
+MPP_RET PutFrame(MppCtx ctx, MppFrame frame) {
+  CHECK(ctx == &context && live && frame);
+  ++submitted;
+  return fail == Fail::Put ? MPP_NOK : MPP_OK;
+}
+
+MPP_RET GetPacket(MppCtx ctx, MppPacket *pkt) {
+  CHECK(ctx == &context && live && pkt && !*pkt);
+  if (fail == Fail::Empty)
+    return MPP_OK;
+  CHECK(!mpp_packet_init(pkt, payload, sizeof(payload)));
+  mpp_packet_set_pos(*pkt, payload + 2);
+  mpp_packet_set_pts(*pkt, 4398046511175LL);
+  if (fail == Fail::Size)
+    mpp_packet_set_size(*pkt, 4);
+  return fail == Fail::Get ? MPP_NOK : MPP_OK;
+}
 
 MPP_RET RefStatus(MppEncRefCfg ref, int step) {
   CHECK(ref == &context && step == ++ref_step);
@@ -33,6 +68,13 @@ MPP_RET RefStatus(MppEncRefCfg ref, int step) {
 
 MPP_RET Control(MppCtx ctx, MpiCmd cmd, MppParam arg) {
   CHECK(ctx == &context && live);
+  if (configuring) {
+    if (cmd == MPP_ENC_SET_CFG)
+      ++applied;
+    if (cmd == MPP_ENC_SET_REF_CFG && reject_reference)
+      return MPP_NOK;
+    return MPP_OK;
+  }
   if (cmd == MPP_DEC_SET_PARSER_SPLIT_MODE) {
     CHECK(*static_cast<RK_U32 *>(arg) == 1);
     return fail == Fail::Split ? MPP_NOK : MPP_OK;
@@ -64,14 +106,164 @@ void Balanced() {
   CHECK(!live && created == destroyed && groups == 0);
   CHECK(resets == initialized);
 }
+
+void Encode() {
+  auto enc = std::make_shared<TestEncoder>();
+  CHECK(enc->Init());
+  const ImageInfo info = {PIX_FMT_NV12, 16, 16, 16, 16};
+  MediaConfig cfg = {};
+  cfg.img_cfg.image_info = info;
+  enc->SetConfig(cfg);
+  auto src = std::make_shared<ImageBuffer>(MediaBuffer::Alloc2(384), info);
+  auto dst = MediaBuffer::Alloc(6);
+  CHECK(src && dst && src->IsValid());
+  memset(dst->GetPtr(), 0x5a, 6);
+  dst->SetValidSize(6);
+  src->SetValidSize(383);
+  CHECK(enc->Process(src, dst, nullptr) == -EINVAL);
+  src->SetValidSize(384);
+  dst->SetValidSize(7);
+  CHECK(enc->Process(src, dst, nullptr) == -EINVAL);
+  CHECK(!submitted);
+  dst->SetValidSize(6);
+  const int initial = released;
+  for (auto mode : {Fail::Put, Fail::Get, Fail::Empty, Fail::Size}) {
+    fail = mode;
+    CHECK(enc->Process(src, dst, nullptr) != 0);
+    CHECK(!memcmp(dst->GetPtr(), "ZZZZZZ", 6));
+  }
+  CHECK(released == initial + 2);
+  fail = Fail::None;
+  auto small = MediaBuffer::Alloc(3);
+  CHECK(small);
+  small->SetValidSize(3);
+  memset(small->GetPtr(), 0x5a, 3);
+  CHECK(enc->Process(src, small, nullptr) == -ENOSPC);
+  CHECK(!memcmp(small->GetPtr(), "ZZZ", 3));
+  CHECK(!enc->Process(src, dst, nullptr));
+  CHECK(dst->GetValidSize() == 4 && dst->GetUSTimeStamp() == 4398046511175LL);
+  CHECK(!memcmp(dst->GetPtr(), payload + 2, 4));
+  CHECK(!memcmp(static_cast<char *>(dst->GetPtr()) + 4, "ZZ", 2));
+  CHECK(released == initial + 4);
+  dst = std::make_shared<MediaBuffer>();
+  CHECK(!enc->Process(src, dst, nullptr));
+  CHECK(dst->GetSize() == 4 && dst->GetPtr() == payload + 2);
+  enc.reset();
+  CHECK(live && released == initial + 4);
+  dst.reset();
+  CHECK(released == initial + 5);
+  Balanced();
+}
+
+static std::shared_ptr<ParameterBuffer> Copy(const void *src, size_t len) {
+  auto param = std::make_shared<ParameterBuffer>(0);
+  void *p = malloc(len);
+  CHECK(p);
+  memcpy(p, src, len);
+  param->SetPtr(p, len);
+  return param;
+}
+
+void Configure(bool jpeg) {
+  configuring = true;
+  auto enc = REFLECTOR(Encoder)::Create<VideoEncoder>(
+      "rkmpp", jpeg ? KEY_OUTPUTDATATYPE "=" IMAGE_JPEG "\n"
+                    : KEY_OUTPUTDATATYPE "=" VIDEO_H264 "\n");
+  CHECK(enc);
+  MediaConfig cfg = {};
+  cfg.type = jpeg ? Type::Image : Type::Video;
+  const ImageInfo info = {PIX_FMT_NV12, 320, 240, 320, 240};
+  if (jpeg) {
+    cfg.img_cfg.image_info = info;
+  } else {
+    cfg.vid_cfg.image_cfg.image_info = info;
+    cfg.vid_cfg.bit_rate = 512000;
+    cfg.vid_cfg.frame_rate = 24;
+    cfg.vid_cfg.frame_in_rate = 30;
+    cfg.vid_cfg.ref_frm_cfg = 1;
+    reject_reference = true;
+    CHECK(!enc->InitConfig(cfg));
+    reject_reference = false;
+    cfg.vid_cfg.ref_frm_cfg = 0;
+  }
+  CHECK(enc->InitConfig(cfg));
+  CHECK(!enc->InitConfig(cfg));
+  // Process applies queued changes before checking frame dimensions.
+  // The smaller frame ensures these tests never submit to hardware.
+  const ImageInfo small = {PIX_FMT_NV12, 16, 16, 16, 16};
+  auto src = std::make_shared<ImageBuffer>(MediaBuffer::Alloc2(384), small);
+  auto dst = std::make_shared<MediaBuffer>();
+  const int initial = applied;
+  auto reject = [&](uint32_t change, const void *value, size_t size,
+                    const char *field) {
+    const int errors = bad_fields;
+    reject_field = field;
+    enc->RequestChange(change, Copy(value, size));
+    CHECK(enc->Process(src, dst) == -1);
+    CHECK(bad_fields == errors + 1 && applied == initial);
+    reject_field = nullptr;
+  };
+  VideoResolutionCfg resolution = {640, 480, 640, 480, 0, 0, 640, 480};
+  reject(VideoEncoder::kResolutionChange, &resolution, sizeof(resolution),
+         "prep:ver_stride");
+  CHECK(enc->GetConfig().img_cfg.image_info.width == 320);
+  if (!jpeg) {
+    int rotation = 90;
+    reject(VideoEncoder::kRotationChange, &rotation, sizeof(rotation),
+           "prep:rotation");
+    const VencSuperFrmCfg super = {};
+    reject(VideoEncoder::kSuperFrmChange, &super, sizeof(super),
+           "rc:super_p_thd");
+    const auto &active = enc->GetConfig().vid_cfg;
+    CHECK(!active.rotation && active.frame_rate == 24);
+    enc->RequestChange(VideoEncoder::kRotationChange,
+                       std::make_shared<ParameterBuffer>());
+    CHECK(enc->Process(src, dst) == -1 && applied == initial);
+    enc->RequestChange(VideoEncoder::kRcModeChange, Copy(KEY_AVBR, 4));
+    CHECK(enc->Process(src, dst) == -EINVAL);
+    CHECK(applied == initial + 1 && min_i == 28 && max_i == 48);
+    CHECK(active.qp_min_i == 28 && active.qp_max_i == 48);
+    const uint8_t rates[] = {50, 2, 45, 2};
+    enc->RequestChange(VideoEncoder::kFrameRateChange, Copy(rates, sizeof(rates)));
+    CHECK(enc->Process(src, dst) == -EINVAL);
+    CHECK(active.frame_rate == 45 && active.frame_rate_den == 2);
+    CHECK(active.frame_in_rate == 50 && active.frame_in_rate_den == 2);
+  }
+  enc.reset();
+  configuring = false;
+  Balanced();
+}
 } // namespace
 
 // With an MPP-enabled libavcodec, GNU ld also sees references from a
 // shared object while resolving --wrap. Only expose the test wrappers.
 #pragma GCC visibility push(default)
 extern "C" {
+MPP_RET __wrap_mpp_enc_cfg_set_s32(MppEncCfg cfg, const char *name, RK_S32 value) {
+  CHECK(configuring && cfg);
+  if (!strcmp(name, "rc:qp_min_i"))
+    min_i = value;
+  if (!strcmp(name, "rc:qp_max_i"))
+    max_i = value;
+  if (reject_field && !strcmp(name, reject_field)) {
+    ++bad_fields;
+    return MPP_NOK;
+  }
+  return MPP_OK;
+}
+MPP_RET __wrap_mpp_enc_cfg_set_u32(MppEncCfg cfg, const char *name, RK_U32 value) {
+  return __wrap_mpp_enc_cfg_set_s32(cfg, name, value);
+}
+MPP_RET __real_mpp_packet_deinit(MppPacket *);
+MPP_RET __wrap_mpp_packet_deinit(MppPacket *pkt) {
+  CHECK(pkt && *pkt);
+  ++released;
+  return __real_mpp_packet_deinit(pkt);
+}
 MPP_RET __wrap_mpp_enc_ref_cfg_set_cfg_cnt(MppEncRefCfg ref, RK_S32 lt,
                                             RK_S32 st) {
+  if (configuring)
+    return MPP_OK;
   CHECK(lt == 1 && st == expected_st);
   return RefStatus(ref, 1);
 }
@@ -82,10 +274,14 @@ MPP_RET __wrap_mpp_enc_ref_cfg_add_lt_cfg(MppEncRefCfg ref, RK_S32 n,
 }
 MPP_RET __wrap_mpp_enc_ref_cfg_add_st_cfg(MppEncRefCfg ref, RK_S32 n,
                                            MppEncRefStFrmCfg *frames) {
+  if (configuring)
+    return MPP_OK;
   CHECK(n == expected_st && frames[0].temporal_id == 0);
   return RefStatus(ref, 3);
 }
 MPP_RET __wrap_mpp_enc_ref_cfg_check(MppEncRefCfg ref) {
+  if (configuring)
+    return MPP_OK;
   return RefStatus(ref, 4);
 }
 
@@ -96,6 +292,8 @@ MPP_RET __wrap_mpp_create(MppCtx *ctx, MppApi **mpi) {
   api.control = Control;
   api.reset = Reset;
   api.decode_put_packet = Put;
+  api.encode_put_frame = PutFrame;
+  api.encode_get_packet = GetPacket;
   *ctx = &context;
   *mpi = &api;
   ++created;
@@ -104,7 +302,8 @@ MPP_RET __wrap_mpp_create(MppCtx *ctx, MppApi **mpi) {
 }
 
 MPP_RET __wrap_mpp_init(MppCtx ctx, MppCtxType type, MppCodingType coding) {
-  CHECK(ctx == &context && live && coding == MPP_VIDEO_CodingAVC);
+  CHECK(ctx == &context && live && (coding == MPP_VIDEO_CodingAVC ||
+                                   coding == MPP_VIDEO_CodingMJPEG));
   CHECK(type == MPP_CTX_ENC || type == MPP_CTX_DEC);
   if (fail == Fail::Init)
     return MPP_NOK;
@@ -139,6 +338,9 @@ MPP_RET __wrap_mpp_buffer_group_put(MppBufferGroup g) {
 #pragma GCC visibility pop
 
 int main() {
+  Encode();
+  Configure(false);
+  Configure(true);
   expected_st = 9;
   for (fail_ref = 0; fail_ref <= 4; ++fail_ref) {
     ref_step = 0;
@@ -154,6 +356,8 @@ int main() {
     CHECK(ref_step == 4);
   }
   CHECK(mpi_enc_gen_ref_cfg(&context, -1) != MPP_OK);
+  CHECK(ConvertToMppPixFmt(PIX_FMT_RGB332) == MPP_FMT_BUTT);
+  CHECK(ConvertToMppPixFmt(PIX_FMT_NONE) == MPP_FMT_BUTT);
   CHECK(ConvertToMppPixFmt(PIX_FMT_YUV420P) == MPP_FMT_YUV420P);
   for (int i = 0; i < PIX_FMT_FBC0; ++i) {
     const auto fmt = static_cast<PixelFormat>(i);
@@ -164,6 +368,13 @@ int main() {
         (MPP_FMT_YUV420SP | MPP_FRAME_FBC_AFBC_V1));
   CHECK(ConvertToMppPixFmt(PIX_FMT_FBC2) ==
         (MPP_FMT_YUV422SP | MPP_FRAME_FBC_AFBC_V1));
+  MppFrame frame = nullptr;
+  CHECK(!mpp_frame_init(&frame));
+  for (auto fmt : {PIX_FMT_NV12, PIX_FMT_FBC0, PIX_FMT_FBC2}) {
+    rkmedia_mpp_set_format(frame, ConvertToMppPixFmt(fmt));
+    CHECK(ConvertToPixFmt(rkmedia_mpp_get_format(frame)) == fmt);
+  }
+  CHECK(!mpp_frame_deinit(&frame));
   MppBuffer invalid_buffer = nullptr;
   auto short_input = MediaBuffer::Alloc(4);
   CHECK(short_input);

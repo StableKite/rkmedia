@@ -12,7 +12,7 @@
 #include "utils.h"
 
 namespace easymedia {
-MppFrameFormat ConvertToMppPixFmt(const PixelFormat &fmt) {
+RK_U32 ConvertToMppPixFmt(const PixelFormat &fmt) {
   switch (fmt) {
   case PIX_FMT_YUV420P:
     return MPP_FMT_YUV420P;
@@ -43,16 +43,20 @@ MppFrameFormat ConvertToMppPixFmt(const PixelFormat &fmt) {
   case PIX_FMT_ABGR8888:
     return MPP_FMT_ABGR8888;
   case PIX_FMT_FBC0:
-    return static_cast<MppFrameFormat>(MPP_FMT_YUV420SP | MPP_FRAME_FBC_AFBC_V1);
+    return MPP_FMT_YUV420SP | MPP_FRAME_FBC_AFBC_V1;
   case PIX_FMT_FBC2:
-    return static_cast<MppFrameFormat>(MPP_FMT_YUV422SP | MPP_FRAME_FBC_AFBC_V1);
+    return MPP_FMT_YUV422SP | MPP_FRAME_FBC_AFBC_V1;
   default:
-    return static_cast<MppFrameFormat>(-1);
+    return MPP_FMT_BUTT;
   }
 }
 
-PixelFormat ConvertToPixFmt(const MppFrameFormat &mfmt) {
+PixelFormat ConvertToPixFmt(RK_U32 mfmt) {
   switch (mfmt) {
+  case MPP_FMT_YUV420SP | MPP_FRAME_FBC_AFBC_V1:
+    return PIX_FMT_FBC0;
+  case MPP_FMT_YUV422SP | MPP_FRAME_FBC_AFBC_V1:
+    return PIX_FMT_FBC2;
   case MPP_FMT_YUV420P:
     return PIX_FMT_YUV420P;
   case MPP_FMT_YUV420SP:
@@ -82,7 +86,7 @@ PixelFormat ConvertToPixFmt(const MppFrameFormat &mfmt) {
   case MPP_FMT_ABGR8888:
     return PIX_FMT_ABGR8888;
   default:
-    RKMEDIA_LOGI("unsupport for mpp pixel fmt: %d\n", mfmt);
+    RKMEDIA_LOGI("unsupported MPP pixel format: %u\n", mfmt);
     return PIX_FMT_NONE;
   }
 }

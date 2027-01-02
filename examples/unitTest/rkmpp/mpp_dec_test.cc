@@ -2,388 +2,282 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#ifdef NDEBUG
-#undef NDEBUG
-#endif
-#ifndef DEBUG
-#define DEBUG
-#endif
-
-#include <assert.h>
-#include <errno.h>
-#include <fcntl.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <unistd.h>
-
+#include "sample_io.h"
+#include "../../../src/parse_number.h"
 #include "buffer.h"
+#include "decoder.h"
 #include "key_string.h"
 #include "media_config.h"
 #include "utils.h"
 
-#include "decoder.h"
+#include <atomic>
+#include <chrono>
+#include <thread>
 
-#define MAX_FILE_NUM 9
-static char optstr[] = "?i:d:f:b:o:t:w:h:";
+using namespace easymedia;
+namespace {
+using Buffer = std::shared_ptr<MediaBuffer>;
+using Clock = std::chrono::steady_clock;
+const auto idle_limit = std::chrono::seconds(10);
 
-static bool eos = true;
-static int output_file_fd = -1;
+Buffer ReadFile(FILE *file) {
+  struct stat st;
+  if (fstat(fileno(file), &st) || st.st_size <= 0 || st.st_size > INT_MAX)
+    return nullptr;
+  const auto size = static_cast<size_t>(st.st_size);
+  auto packet = MediaBuffer::Alloc(size);
+  if (!packet || fread(packet->GetPtr(), 1, size, file) != size)
+    return nullptr;
+  packet->SetValidSize(size);
+  return packet;
+}
 
-static bool write_all(int fd, const void *buffer, size_t size) {
-  const unsigned char *ptr = static_cast<const unsigned char *>(buffer);
-  while (size > 0) {
-    const ssize_t written = write(fd, ptr, size);
-    if (written > 0) {
-      ptr += static_cast<size_t>(written);
-      size -= static_cast<size_t>(written);
-      continue;
+bool DumpFrame(sample::Output &output, const Buffer &frame) {
+  if (!frame || frame->GetType() != Type::Image || !frame->GetPtr())
+    return false;
+  const auto &info = static_cast<ImageBuffer &>(*frame).GetImageInfo();
+  const int bytes = CalPixFmtSize(info);
+  if (bytes <= 0 || size_t(bytes) > frame->GetValidSize() ||
+      frame->GetValidSize() > frame->GetSize())
+    return false;
+  // Retain the virtual dimensions expected by existing raw-video readers.
+  fprintf(stderr, "got one frame, format: %s <%dx%d>in<%dx%d>\n",
+          PixFmtToString(info.pix_fmt), info.width, info.height,
+          info.vir_width, info.vir_height);
+  if (!output.Enabled())
+    return true;
+  frame->BeginCPUAccess(true);
+  const bool written = output.Write(frame->GetPtr(), bytes);
+  frame->EndCPUAccess(true);
+  return written;
+}
+
+class VideoRun {
+public:
+  VideoRun(VideoDecoder &codec, sample::Output &sink)
+      : decoder(codec), output(sink) {}
+
+  bool Run(FILE *file, const std::string &dir, bool hevc, bool async) {
+    std::thread reader;
+    if (async)
+      reader = std::thread(&VideoRun::Drain, this);
+
+    const bool submitted = Submit(file, dir, hevc, async);
+    if (!submitted)
+      stop = true;
+    draining = true;
+    if (async)
+      reader.join();
+    else
+      Drain();
+    // Only the consumer updates complete and frames. Inspect both after join.
+    fprintf(stderr, "decoded %zu frames, eos=%d\n", frames, int(complete));
+    return submitted && complete && frames;
+  }
+
+private:
+  bool Submit(FILE *file, const std::string &dir, bool hevc, bool async) {
+    for (size_t index = 0; !stop; ++index) {
+      Buffer packet;
+      if (file) {
+        constexpr size_t chunk = 16 * 1024;
+        packet = MediaBuffer::Alloc(chunk);
+        if (!packet)
+          return false;
+        const size_t count = fread(packet->GetPtr(), 1, chunk, file);
+        if (ferror(file) || (!count && !feof(file)))
+          return false;
+        if (count)
+          packet->SetValidSize(count);
+        else
+          packet.reset();
+      } else {
+        const auto base = dir + "/" + std::to_string(index);
+        auto part = sample::OpenInput(base + (hevc ? ".h265_frame" : ".h264_frame"));
+        if (!part && errno == ENOENT && hevc)
+          part = sample::OpenInput(base + ".jpg"); // Historical HEVC suffix
+        if (part) {
+          if (!output.AcceptInput(part.get()))
+            return false;
+          packet = ReadFile(part.get());
+          if (!packet)
+            return false;
+        } else if (errno != ENOENT || !index) {
+          return false;
+        }
+      }
+
+      const bool last = !packet;
+      if (last) {
+        if (!index)
+          return false;
+        packet = std::make_shared<MediaBuffer>();
+        packet->SetEOF(true);
+      }
+      packet->SetUSTimeStamp(easymedia::gettimeofday());
+      const auto deadline = Clock::now() + idle_limit;
+      for (;;) {
+        if (stop)
+          return false;
+        const int status = decoder.SendInput(packet);
+        if (!status)
+          break;
+        if (status != -EAGAIN || Clock::now() >= deadline)
+          return false;
+        if (async)
+          std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        else
+          Receive();
+      }
+      if (last)
+        return true;
+      if (!async)
+        Receive();
     }
-    if (written < 0 && errno == EINTR)
-      continue;
     return false;
   }
-  return true;
-}
 
-static void dump_output(const std::shared_ptr<easymedia::MediaBuffer> &out) {
-  auto out_image = std::static_pointer_cast<easymedia::ImageBuffer>(out);
-  // hardware always need aligh width/height, we write the whole buffer with
-  // virtual region which may contains invalid data
-  if (output_file_fd >= 0 && out_image->GetValidSize() > 0) {
-    const ImageInfo &info = out_image->GetImageInfo();
-    fprintf(stderr, "got one frame, format: %s <%dx%d>in<%dx%d>\n",
-            PixFmtToString(info.pix_fmt), info.width, info.height,
-            info.vir_width, info.vir_height);
-    const size_t output_size =
-        CalPixFmtSize(out_image->GetPixelFormat(), out_image->GetVirWidth(),
-                      out_image->GetVirHeight());
-    out_image->BeginCPUAccess(true);
-    const bool write_ok =
-        write_all(output_file_fd, out_image->GetPtr(), output_size);
-    out_image->EndCPUAccess(true);
-    if (!write_ok)
-      RKMEDIA_LOGI("dump_output: write output_file_fd failed\n");
+  bool Receive() {
+    errno = 0;
+    auto frame = decoder.FetchOutput();
+    if (!frame) {
+      if (errno && errno != EAGAIN && errno != ETIMEDOUT)
+        stop = true;
+      return false;
+    }
+    if (frame->IsValid()) {
+      if (!DumpFrame(output, frame)) {
+        stop = true;
+        return false;
+      }
+      ++frames;
+    }
+    // A final packet may carry both a decoded frame and the EOS flag.
+    if (frame->IsEOF()) {
+      complete = true;
+      stop = true;
+    }
+    return frame->IsValid();
   }
-}
 
-static bool get_output_and_process(easymedia::VideoDecoder *mpp_dec) {
-  auto out_buffer = mpp_dec->FetchOutput();
-  if (!out_buffer && errno != 0) {
-    fprintf(stderr, "fatal error %m\n");
-    eos = true; // finish
-    return false;
-  }
-  if (out_buffer && !out_buffer->IsValid() && !out_buffer->IsEOF()) {
-    // got a image info buffer
-    fprintf(stderr, "got info frame\n");
-    // fetch the real frame
-    out_buffer = mpp_dec->FetchOutput();
-  }
-  if (out_buffer) {
-    dump_output(std::static_pointer_cast<easymedia::ImageBuffer>(out_buffer));
-    if (out_buffer->IsEOF()) {
-      eos = true;
-      return false; // finish
+  void Drain() {
+    auto progress = Clock::now();
+    while (!stop) {
+      if (Receive() || !draining)
+        progress = Clock::now();
+      else if (Clock::now() - progress >= idle_limit)
+        break;
     }
   }
-  return true;
-}
 
-static void out_loop(void *argv) {
-  easymedia::VideoDecoder *dec = (easymedia::VideoDecoder *)argv;
-  while (!eos) {
-    if (!get_output_and_process(dec))
-      break;
-  }
-}
+  VideoDecoder &decoder;
+  sample::Output &output;
+  std::atomic<bool> stop{false};
+  std::atomic<bool> draining{false};
+  size_t frames = 0;
+  bool complete = false;
+};
 
-static int flen(FILE *f) {
-  int len = fseek(f, 0, SEEK_END);
-  if (len) {
-    fprintf(stderr, "fseek to end failed, %m\n");
-    return -1;
-  }
-  len = ftell(f);
-  assert(len > 0);
-  rewind(f);
-  return len;
+bool DecodeJpeg(VideoDecoder &decoder, FILE *file, int w, int h,
+                sample::Output &output) {
+  auto input = ReadFile(file);
+  if (!input || input->GetValidSize() < 4)
+    return false;
+  auto data = static_cast<unsigned char *>(input->GetPtr());
+  if (data[input->GetValidSize() - 2] != 0xff ||
+      data[input->GetValidSize() - 1] != 0xd9)
+    return false;
+  // The decoder chooses a device or host slot based on the JPEG header.
+  Buffer frame = std::make_shared<ImageBuffer>();
+  if (decoder.Process(input, frame) || !frame || !frame->IsValid() ||
+      frame->GetType() != Type::Image)
+    return false;
+  const auto &info = static_cast<ImageBuffer &>(*frame).GetImageInfo();
+  return info.width == w && info.height == h && DumpFrame(output, frame);
 }
+} // namespace
 
 int main(int argc, char **argv) {
+  std::string dir, path, target, format;
+  int bframe = 1, async = 0, width = 0, height = 0;
   int c;
-  std::string input_dir_path;
-  std::string input_file_path;
-  std::string output_file_path;
-  std::string input_format;
-  bool bframe = true;
-  bool async = false; // default sync
-  int width = 0, height = 0;
-
-  opterr = 1;
-  while ((c = getopt(argc, argv, optstr)) != -1) {
+  while ((c = getopt(argc, argv, "i:d:f:b:o:t:w:h:")) != -1) {
     switch (c) {
     case 'i':
-      input_file_path = optarg;
-      printf("input file path: %s\n", input_file_path.c_str());
+      path = optarg;
       break;
     case 'd':
-      input_dir_path = optarg;
-      printf("input directory path: %s\n", input_dir_path.c_str());
-      break;
-    case 'b':
-      bframe = !!atoi(optarg);
+      dir = optarg;
       break;
     case 'o':
-      output_file_path = optarg;
-      printf("output directory path: %s\n", output_file_path.c_str());
-      break;
-    case 't':
-      async = !!atoi(optarg);
+      target = optarg;
       break;
     case 'f':
-      input_format = optarg;
-      printf("input format: %s\n", input_format.c_str());
-      if (input_format == "jpg" || input_format == "jpeg")
-        input_format = IMAGE_JPEG;
-      else if (input_format == "h264")
-        input_format = VIDEO_H264;
-      else if (input_format == "h265")
-        input_format = VIDEO_H265;
+      format = optarg;
       break;
+    case 'b':
+    case 't': {
+      int &flag = c == 'b' ? bframe : async;
+      if (!ParseInt(optarg, flag) || (flag != 0 && flag != 1))
+        return EXIT_FAILURE;
+      break;
+    }
     case 'w':
-      width = atoi(optarg);
-      break;
     case 'h':
-      height = atoi(optarg);
+      if (!ParseInt(optarg, c == 'w' ? width : height))
+        return EXIT_FAILURE;
       break;
-    case '?':
     default:
-      printf("usage example: \n");
-      printf("rkmpp_dec_test -i mpp_dec_test.h264 -f h264 -o output.nv12 -t "
-             "0/1\n");
-      printf("rkmpp_dec_test -i mpp_dec_test.hevc -f h265 -o output.nv12 -t "
-             "0/1\n");
-      printf("rkmpp_dec_test -i mpp_dec_test.jpg -f jpeg -w <width> -h "
-             "<height> -o output.img\n");
-      printf("rkmpp_dec_test -d h264_frames_dir -f h264 -o output.nv12 -t "
-             "0/1\n\n");
-      printf("On PC:\n\t"
-             "ffplay -f rawvideo -video_size <vir_width>x<vir_height> "
-             "-pixel_format nv12 -framerate 25 output.nv12\n\t(jpeg output may "
-             "not nv12, depend its raw data format in input file)\n");
-      exit(0);
+      fprintf(stderr, "rkmpp_dec_test -i file.h264 -f h264|h265 -o out.nv12 -t 0|1\n"
+                      "rkmpp_dec_test -d frames -f h264|h265 -o out.nv12\n"
+                      "rkmpp_dec_test -i file.jpg -f jpeg -w 320 -h 240 -o out.nv12\n");
+      return EXIT_FAILURE;
     }
   }
+  if (dir.empty() == path.empty())
+    return EXIT_FAILURE;
+  if (format == "jpg" || format == "jpeg")
+    format = IMAGE_JPEG;
+  else if (format == "h264")
+    format = VIDEO_H264;
+  else if (format == "hevc" || format == "h265")
+    format = VIDEO_H265;
+  const bool jpeg = format == IMAGE_JPEG;
+  if (jpeg ? (path.empty() || !CalPixFmtSize(PIX_FMT_NV16, width, height, 16))
+           : (format != VIDEO_H264 && format != VIDEO_H265))
+    return EXIT_FAILURE;
 
-  if (input_dir_path.empty() && input_file_path.empty())
-    assert(0);
-  if (input_format.empty())
-    assert(0);
-  // the files in input_dir_path be supposed one slice frame,
-  // so that split mode is not nessary.
-  int split_mode = input_dir_path.empty() ? 1 : 0;
-  int timeout = -1; // blocking is not a good solution as input is complex,
-                    // you must guaranteed that input is not too bad
-  if (async) {
-    timeout = 200; // ms
-  } else {
-    // The synchronous CLI still uses SendInput/FetchOutput.  A non-blocking
-    // timeout is racy for short streams: the only frame may become ready a
-    // few milliseconds after the packet was queued, and the next fetch can
-    // then observe only EOS.  Use a bounded wait so one-frame/short-stream
-    // validation does not drop a valid decoded frame.
-    if (split_mode)
-      timeout = 200; // ms
+  auto file = path.empty() ? sample::Input()
+                           : sample::OpenInput(path);
+  sample::Output output;
+  if ((!path.empty() && !file) ||
+      (!target.empty() && !output.Open(target, file.get()))) {
+    fprintf(stderr, "Cannot open input or output\n");
+    return EXIT_FAILURE;
   }
+
   std::string param;
-  PARAM_STRING_APPEND(param, KEY_INPUTDATATYPE, input_format);
-  if (!bframe && input_format == VIDEO_H264) {
-    // if your h264 no b frame, set 4 will save memory
+  PARAM_STRING_APPEND(param, KEY_INPUTDATATYPE, format);
+  if (!bframe && format == VIDEO_H264)
     PARAM_STRING_APPEND_TO(param, KEY_MPP_GROUP_MAX_FRAMES, 4);
-  }
-  bool only_sync_mode = false;
-  if (input_format == IMAGE_JPEG) {
-    // JPEG advanced decode is an explicit output-buffer path in MPP.  Select
-    // a deterministic output format so the external buffer size and MPP slot
-    // format agree.
+  if (jpeg) {
     PARAM_STRING_APPEND(param, KEY_OUTPUTDATATYPE, IMAGE_NV12);
     PARAM_STRING_APPEND_TO(param, KEY_MPP_GROUP_MAX_FRAMES, 0);
-    split_mode = 0;
-    // NOTE: !!now only support sync call for mpp jpeg dec
-    only_sync_mode = true;
-    async = false;
-    if (input_file_path.empty()) {
-      fprintf(stderr, "sorry, pls set one file path for jpeg\n");
-      exit(EXIT_FAILURE);
-    }
-    // need w/h
-    assert(width > 0 && height > 0);
   }
-  PARAM_STRING_APPEND_TO(param, KEY_MPP_SPLIT_MODE, split_mode);
-  PARAM_STRING_APPEND_TO(param, KEY_OUTPUT_TIMEOUT, timeout);
-
-  easymedia::REFLECTOR(Decoder)::DumpFactories();
-  std::string mpp_codec = "rkmpp";
-  auto mpp_dec = easymedia::REFLECTOR(Decoder)::Create<easymedia::VideoDecoder>(
-      mpp_codec.c_str(), param.c_str());
-  if (!mpp_dec) {
-    fprintf(stderr, "Create decoder %s failed\n", mpp_codec.c_str());
-    exit(EXIT_FAILURE);
+  PARAM_STRING_APPEND_TO(param, KEY_MPP_SPLIT_MODE, int(!jpeg && dir.empty()));
+  PARAM_STRING_APPEND_TO(param, KEY_OUTPUT_TIMEOUT, 200);
+  auto decoder = REFLECTOR(Decoder)::Create<VideoDecoder>("rkmpp", param.c_str());
+  if (!decoder) {
+    fprintf(stderr, "Cannot create MPP decoder\n");
+    return EXIT_FAILURE;
   }
-  eos = false;
-  int file_index = 0;
-  bool file_eos = false;
-  std::string file_suffix =
-      (input_format == VIDEO_H264) ? ".h264_frame" : ".jpg";
-  FILE *single_file = NULL;
-  size_t file_read_size = 16 * 1024; // 16k
-  if (!input_file_path.empty()) {
-    single_file = fopen(input_file_path.c_str(), "re");
-    if (!single_file) {
-      fprintf(stderr, "open %s failed, %m\n", input_file_path.c_str());
-      exit(EXIT_FAILURE);
-    }
+  const bool ok = jpeg ? DecodeJpeg(*decoder, file.get(), width, height, output)
+                       : VideoRun(*decoder, output).Run(file.get(), dir,
+                                                        format == VIDEO_H265,
+                                                        async != 0);
+  if (!ok || !output.Finish()) {
+    fprintf(stderr, "Decode or output failed\n");
+    return EXIT_FAILURE;
   }
-  if (!output_file_path.empty()) {
-    unlink(output_file_path.c_str());
-    output_file_fd =
-        open(output_file_path.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, 0664);
-    assert(output_file_fd >= 0);
-  }
-  if (only_sync_mode) {
-    eos = true; // make do not run following code
-    assert(single_file);
-    int len = flen(single_file);
-    if (len <= 0)
-      exit(EXIT_FAILURE);
-    // auto input = easymedia::MediaBuffer::Alloc(len);
-    auto input = easymedia::MediaBuffer::Alloc(
-        len, easymedia::MediaBuffer::MemType::MEM_HARD_WARE);
-    assert(input);
-    ImageInfo out_info = {};
-    out_info.pix_fmt = PIX_FMT_NV12;
-    out_info.width = width;
-    out_info.height = height;
-    out_info.vir_width = UPALIGNTO16(width);
-    out_info.vir_height = UPALIGNTO16(height);
-    // Reserve the aligned MPP JPEG slot, including 4:2:2 headroom.
-    const int out_len = CalPixFmtSize(PIX_FMT_NV16, out_info.vir_width,
-                                      out_info.vir_height);
-    if (out_len <= 0)
-      return EXIT_FAILURE;
-    auto mb = easymedia::MediaBuffer::Alloc2(
-        out_len, easymedia::MediaBuffer::MemType::MEM_HARD_WARE);
-    assert(mb.GetSize() >= static_cast<size_t>(out_len));
-    std::shared_ptr<easymedia::MediaBuffer> output =
-        std::make_shared<easymedia::ImageBuffer>(mb, out_info);
-    assert(output && output->GetSize() >= static_cast<size_t>(out_len));
-    input->BeginCPUAccess(false);
-    const size_t rsize = fread(input->GetPtr(), 1, static_cast<size_t>(len),
-                               single_file);
-    input->EndCPUAccess(false);
-    fprintf(stderr, "fread size = %d\n", (int)rsize);
-    assert(rsize == static_cast<size_t>(len));
-    input->SetValidSize(rsize);
-    int ret = mpp_dec->Process(input, output);
-    if (ret) {
-      fprintf(stderr, "mpp dec process ret = %d\n", ret);
-      return EXIT_FAILURE;
-    }
-    dump_output(output);
-  }
-
-  std::thread *out_thread = nullptr;
-  if (async) {
-    out_thread = new std::thread(out_loop, mpp_dec.get());
-    assert(out_thread);
-  }
-  std::shared_ptr<easymedia::MediaBuffer> last_buffer;
-  bool sent_eos = false;
-  while (!eos) {
-    if (last_buffer) {
-      int ret = mpp_dec->SendInput(last_buffer);
-      if (ret != -EAGAIN) {
-        if (async && last_buffer->IsEOF()) {
-          last_buffer = nullptr;
-          break;
-        }
-        last_buffer = nullptr;
-      }
-    } else if (!file_eos) {
-      std::shared_ptr<easymedia::MediaBuffer> buffer;
-      FILE *f = single_file;
-      size_t read_size = file_read_size;
-      bool read_whole_one = !f || (input_format == IMAGE_JPEG);
-      if (!f) {
-        input_file_path = input_dir_path;
-        input_file_path.append("/")
-            .append(std::to_string(file_index))
-            .append(file_suffix);
-        f = fopen(input_file_path.c_str(), "re");
-        if (!f) {
-          fprintf(stderr, "open %s failed, %m\n", input_file_path.c_str());
-          exit(EXIT_FAILURE);
-        }
-      }
-      if (read_whole_one) {
-        read_size = flen(f);
-        if (read_size <= 0)
-          exit(EXIT_FAILURE);
-        file_index++;
-        if (file_index > MAX_FILE_NUM ||
-            ((input_format == IMAGE_JPEG) && input_dir_path.empty()))
-          file_eos = true;
-      }
-
-      if (feof(f)) {
-        file_eos = true;
-        fprintf(stderr, "file end\n");
-        goto try_get_frame;
-      } else {
-        buffer = easymedia::MediaBuffer::Alloc(read_size);
-        assert(buffer);
-        ssize_t rsize = fread(buffer->GetPtr(), 1, read_size, f);
-        fprintf(stderr, "fread size = %d\n", (int)rsize);
-        buffer->SetValidSize(rsize);
-      }
-      if (f != single_file)
-        fclose(f);
-      buffer->SetUSTimeStamp(easymedia::gettimeofday());
-      int ret = mpp_dec->SendInput(buffer);
-      if (ret == -EAGAIN) {
-        last_buffer = buffer;
-        goto try_get_frame;
-      }
-    } else if (!sent_eos && input_format != IMAGE_JPEG) {
-      auto buffer = std::make_shared<easymedia::MediaBuffer>();
-      assert(buffer);
-      buffer->SetEOF(true);
-      buffer->SetUSTimeStamp(easymedia::gettimeofday());
-      int ret = mpp_dec->SendInput(buffer);
-      sent_eos = true;
-      if (ret == -EAGAIN) {
-        last_buffer = buffer;
-        goto try_get_frame;
-      }
-      if (async)
-        break;
-    }
-  try_get_frame:
-    if (!async) {
-      if (!get_output_and_process(mpp_dec.get()))
-        break;
-    }
-  }
-  if (single_file)
-    fclose(single_file);
-  if (async) {
-    out_thread->join();
-    delete out_thread;
-  }
-  if (output_file_fd >= 0) {
-    if (fsync(output_file_fd) < 0)
-      RKMEDIA_LOGI("fsync output file failed\n");
-    close(output_file_fd);
-  }
-  return 0;
+  return EXIT_SUCCESS;
 }

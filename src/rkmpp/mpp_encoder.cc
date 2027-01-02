@@ -12,6 +12,7 @@
 #include <unistd.h>
 
 #include <memory>
+#include <new>
 
 #ifdef RGA_OSD_ENABLE
 #include "rga_c_api.h"
@@ -27,7 +28,7 @@
 
 namespace easymedia {
 
-#ifndef NDEBUG
+#if defined(MPP_SUPPORT_HW_OSD) && !defined(NDEBUG)
 static bool WriteDebugFileFully(int fd, const void *buffer, size_t size) {
   const uint8_t *ptr = static_cast<const uint8_t *>(buffer);
   while (size > 0) {
@@ -181,7 +182,10 @@ int MPPEncoder::PrepareMppFrame(const std::shared_ptr<MediaBuffer> &input,
   mpp_frame_set_height(frame, hw_buffer->GetHeight());
   mpp_frame_set_offset_x(frame, this->GetConfig().img_cfg.rect_info.x);
   mpp_frame_set_offset_y(frame, this->GetConfig().img_cfg.rect_info.y);
-  mpp_frame_set_fmt(frame, ConvertToMppPixFmt(fmt));
+  const auto mpp_format = ConvertToMppPixFmt(fmt);
+  if (mpp_format == MPP_FMT_BUTT)
+    return -EINVAL;
+  rkmedia_mpp_set_format(frame, mpp_format);
 
   if (fmt == PIX_FMT_YUYV422 || fmt == PIX_FMT_UYVY422)
     mpp_frame_set_hor_stride(frame, hw_buffer->GetVirWidth() * 2);
@@ -284,22 +288,12 @@ int MPPEncoder::PrepareMppFrame(const std::shared_ptr<MediaBuffer> &input,
 
 int MPPEncoder::PrepareMppPacket(std::shared_ptr<MediaBuffer> &output,
                                  MppPacket &packet) {
-  MppBuffer mpp_buf = nullptr;
-
-  if (!output->IsHwBuffer())
-    return 0;
-
-  MPP_RET ret = init_mpp_buffer(mpp_buf, output, 0);
-  if (ret) {
-    RKMEDIA_LOGI("import output stream buffer failed\n");
-    return ret;
-  }
-
-  if (mpp_buf) {
-    mpp_packet_init_with_buffer(&packet, mpp_buf);
-    mpp_buffer_put(mpp_buf);
-  }
-
+  // encode_get_packet has an output-only argument. The encoder allocates
+  // the packet, and we copy its payload only after checking the actual size.
+  // A preallocated destination can be much smaller than a device packet.
+  packet = nullptr;
+  if (!output || !output->GetPtr() || output->GetValidSize() > output->GetSize())
+    return -EINVAL;
   return 0;
 }
 
@@ -343,7 +337,6 @@ int MPPEncoder::Process(const std::shared_ptr<MediaBuffer> &input,
                         std::shared_ptr<MediaBuffer> extra_output) {
   MppFrame frame = nullptr;
   MppPacket packet = nullptr;
-  MppPacket import_packet = nullptr;
   MppBuffer mv_buf = nullptr;
   size_t packet_len = 0;
   RK_U32 packet_flag = 0;
@@ -355,7 +348,7 @@ int MPPEncoder::Process(const std::shared_ptr<MediaBuffer> &input,
 
   if (!input)
     return 0;
-  if (!output || input->GetType() != Type::Image ||
+  if (!output || input == output || input->GetType() != Type::Image ||
       input->GetPixelFormat() == PIX_FMT_NONE || !input->IsValid() ||
       input->GetValidSize() > input->GetSize() ||
       (!input->IsHwBuffer() && !input->GetPtr()))
@@ -383,8 +376,16 @@ int MPPEncoder::Process(const std::shared_ptr<MediaBuffer> &input,
                  cfg_check.img_cfg.image_info.vir_height, hw_buffer->GetWidth(),
                  hw_buffer->GetHeight(), hw_buffer->GetVirWidth(),
                  hw_buffer->GetVirHeight());
-    return 0;
+    return -EINVAL;
   }
+
+  const int input_bytes = CalPixFmtSize(hw_buffer->GetImageInfo());
+  if (input_bytes <= 0 || size_t(input_bytes) > input->GetValidSize() ||
+      hw_buffer->GetWidth() <= 0 || hw_buffer->GetHeight() <= 0 ||
+      hw_buffer->GetWidth() > hw_buffer->GetVirWidth() ||
+      hw_buffer->GetHeight() > hw_buffer->GetVirHeight() ||
+      hw_buffer->GetPixelFormat() != cfg_check.img_cfg.image_info.pix_fmt)
+    return -EINVAL;
 
   int ret = mpp_frame_init(&frame);
   if (MPP_OK != ret) {
@@ -404,7 +405,6 @@ int MPPEncoder::Process(const std::shared_ptr<MediaBuffer> &input,
       RKMEDIA_LOGI("PrepareMppPacket failed\n");
       goto ENCODE_OUT;
     }
-    import_packet = packet;
   }
 
   ret = PrepareMppExtraBuffer(extra_output, mv_buf);
@@ -418,8 +418,8 @@ int MPPEncoder::Process(const std::shared_ptr<MediaBuffer> &input,
     goto ENCODE_OUT;
 
   if (!packet) {
-    RKMEDIA_LOGE("MPP Encoder: input frame:%p, %zuBytes; output null packet!\n",
-                 frame, mpp_buffer_get_size(mpp_frame_get_buffer(frame)));
+    RKMEDIA_LOGE("MPP Encoder: no output packet for frame %p\n", frame);
+    ret = -EIO;
     goto ENCODE_OUT;
   }
 
@@ -460,7 +460,7 @@ int MPPEncoder::Process(const std::shared_ptr<MediaBuffer> &input,
     if ((frame_cnt_1s % target_fps) == 0) {
       // Calculate the frame rate based on the system time.
       cur_ts = gettimeofday();
-      if (last_ts)
+      if (last_ts && cur_ts > last_ts)
         encoded_fps = ((float)target_fps / (cur_ts - last_ts)) * 1000000;
       else
         encoded_fps = 0;
@@ -489,51 +489,39 @@ int MPPEncoder::Process(const std::shared_ptr<MediaBuffer> &input,
     last_ts = 0;
   }
 
-  if (output->IsValid()) {
-    // mpp_packet_get_length() describes the valid payload starting at the
-    // packet's current position, not necessarily at the beginning of the
-    // backing MppBuffer.  Modern MPP may leave headroom in a caller-supplied
-    // packet buffer.  Treating buffer base as byte zero produced non-empty but
-    // invalid H.264/H.265/JPEG files (JPEG started with 00 00 instead of SOI).
-    void *dst_ptr = output->GetPtr();
-    void *packet_pos = mpp_packet_get_pos(packet);
-    if (!packet_pos)
-      packet_pos = mpp_packet_get_data(packet);
-    if (!dst_ptr || !packet_pos || packet_len > output->GetSize()) {
-      RKMEDIA_LOGE("MPP Encoder: invalid packet payload dst=%p pos=%p "
-                   "len=%zu capacity=%zu\n",
-                   dst_ptr, packet_pos, packet_len, output->GetSize());
-      ret = -EFAULT;
+  {
+    // Length starts at the current position. MPP may reserve headroom.
+    void *base = mpp_packet_get_data(packet);
+    void *pos = mpp_packet_get_pos(packet);
+    if (!pos)
+      pos = base;
+    const size_t size = mpp_packet_get_size(packet);
+    const uintptr_t offset = uintptr_t(pos) - uintptr_t(base);
+    if (!base || offset > size || packet_len > size - offset) {
+      ret = -EIO;
       goto ENCODE_OUT;
     }
-    if (packet_pos != dst_ptr) {
-      if (!import_packet)
-        RKMEDIA_LOGD("extra time-consuming packet copy to cpu!\n");
-      else
-        RKMEDIA_LOGD("MPP Encoder: compact packet headroom before output\n");
-      // packet_pos may point inside the imported DMA-BUF. Synchronize the CPU
-      // access and use memmove because source and destination can overlap.
+    if (output->IsValid()) {
+      if (packet_len > output->GetSize()) {
+        ret = -ENOSPC;
+        goto ENCODE_OUT;
+      }
       output->BeginCPUAccess(false);
-      memmove(dst_ptr, packet_pos, packet_len);
+      memmove(output->GetPtr(), pos, packet_len);
       output->EndCPUAccess(false);
+    } else {
+      MPPPacketContext *ctx = new (std::nothrow) MPPPacketContext(mpp_ctx, packet);
+      if (!ctx) {
+        ret = -ENOMEM;
+        goto ENCODE_OUT;
+      }
+      MppBuffer backing = mpp_packet_get_buffer(packet);
+      output->SetFD(backing ? mpp_buffer_get_fd(backing) : -1);
+      output->SetPtr(pos);
+      output->SetSize(packet_len);
+      output->SetUserData(ctx, __free_mpppacketcontext);
+      packet = nullptr;
     }
-  } else {
-    MPPPacketContext *ctx = new MPPPacketContext(mpp_ctx, packet);
-    if (!ctx) {
-      LOG_NO_MEMORY();
-      ret = -ENOMEM;
-      goto ENCODE_OUT;
-    }
-    output->SetFD(mpp_buffer_get_fd(mpp_packet_get_buffer(packet)));
-    void *packet_pos = mpp_packet_get_pos(packet);
-    if (!packet_pos)
-      packet_pos = mpp_packet_get_data(packet);
-    output->SetPtr(packet_pos);
-    // GetPtr() now addresses the first valid byte, so expose only the payload
-    // extent from that pointer instead of the backing-buffer capacity.
-    output->SetSize(packet_len);
-    output->SetUserData(ctx, __free_mpppacketcontext);
-    packet = nullptr;
   }
   output->SetValidSize(packet_len);
   output->SetUserFlag(packet_flag | output_mb_flags);
@@ -588,6 +576,10 @@ int MPPEncoder::Process(MppFrame frame, MppPacket &packet, MppBuffer &mv_buf) {
     return -1;
   }
 
+  // Keep the virtual preparation hook compatible with implementations
+  // that return a packet. Never overwrite an owned reference.
+  if (packet)
+    mpp_packet_deinit(&packet);
   ret = mpi->encode_get_packet(ctx, &packet);
   if (ret) {
     RKMEDIA_LOGI("mpp encode get packet failed\n");

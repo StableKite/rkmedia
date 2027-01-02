@@ -72,7 +72,7 @@ public:
   // for updating roi regions config.
   int RoiUpdateRegions(EncROIRegion *regions, int region_cnt);
 
-  virtual void QueryChange(uint32_t change, void *value, int32_t size);
+  void QueryChange(uint32_t change, void *value, int32_t size) override;
 
 protected:
   MppCodingType coding_type;
