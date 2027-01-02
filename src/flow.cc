@@ -3,12 +3,14 @@
 // found in the LICENSE file.
 
 #include "flow.h"
+#include "flow_connection.h"
 
 #include <algorithm>
 #include <assert.h>
 #include <climits>
 #include <cmath>
 #include <sstream>
+#include <unordered_set>
 #include "platform.h"
 
 #include "buffer.h"
@@ -831,27 +833,65 @@ void Flow::FlowMap::RemoveFlow(std::shared_ptr<Flow> flow) {
   flows.remove_if([&flow](FlowInputMap &fm) { return fm == flow; });
 }
 
+FlowConnection::Result FlowConnection::Update(
+    Flow &source, std::shared_ptr<Flow> sink, int output, int input,
+    bool add) {
+  if (!sink || &source == sink.get() || source.out_slot_num <= 0 ||
+      input < 0 || static_cast<size_t>(input) >= sink->v_input.size() ||
+      !sink->v_input[input].valid || output < 0 ||
+      static_cast<size_t>(output) >= source.downflowmap.size() ||
+      !source.downflowmap[output].valid)
+    return Invalid;
+
+  // Edges own their sinks. Serialize additions so simultaneous opposite
+  // requests cannot both pass the cycle check. Walk one list at a time,
+  // keeping references until after all locks have been released.
+  static std::mutex additions;
+  std::vector<std::shared_ptr<Flow>> nodes;
+  {
+    std::unique_lock<std::mutex> graph(additions, std::defer_lock);
+    if (add) {
+      graph.lock();
+      std::unordered_set<Flow *> seen;
+      nodes.push_back(sink);
+      seen.insert(sink.get());
+      for (size_t i = 0; i < nodes.size(); ++i) {
+        for (auto &map : nodes[i]->downflowmap) {
+          if (!map.valid)
+            continue;
+          AutoLockMutex guard(map.list_mtx);
+          for (auto &edge : map.flows) {
+            if (edge.flow.get() == &source)
+              return Invalid;
+            if (seen.insert(edge.flow.get()).second)
+              nodes.push_back(edge.flow);
+          }
+        }
+      }
+    }
+
+    auto &map = source.downflowmap[output];
+    AutoLockMutex guard(map.list_mtx);
+    auto it = std::find_if(map.flows.begin(), map.flows.end(),
+                           [&](const Flow::FlowInputMap &edge) {
+                             return edge.flow == sink && edge.index_of_in == input;
+                           });
+    if ((it != map.flows.end()) == add)
+      return Unchanged;
+    if (add)
+      map.flows.emplace_back(sink, input);
+    else
+      map.flows.erase(it);
+  }
+  source.UpdateDownFlowCount();
+  return Changed;
+}
+
 bool Flow::AddDownFlow(std::shared_ptr<Flow> down, int out_slot_index,
                        int in_slot_index_of_down) {
-  if (out_slot_num <= 0) {
-    RKMEDIA_LOGI("Uncompleted or final flow\n");
-    return false;
-  }
-  if (!down || out_slot_index < 0 || in_slot_index_of_down < 0 ||
-      in_slot_index_of_down >= static_cast<int>(down->v_input.size()) ||
-      !down->v_input[in_slot_index_of_down].valid ||
-      out_slot_index >= static_cast<int>(downflowmap.size()) ||
-      !downflowmap[out_slot_index].valid) {
-    RKMEDIA_LOGI("output slot index exceed max\n");
-    return false;
-  }
-  if (this == down.get()) {
-    RKMEDIA_LOGI("can not set self loop flow\n");
-    return false;
-  }
-  downflowmap[out_slot_index].AddFlow(down, in_slot_index_of_down);
-  UpdateDownFlowCount();
-  return true;
+  return FlowConnection::Update(*this, down, out_slot_index,
+                                in_slot_index_of_down, true) !=
+         FlowConnection::Invalid;
 }
 
 void Flow::RemoveDownFlow(std::shared_ptr<Flow> down) {

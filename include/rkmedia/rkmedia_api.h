@@ -78,8 +78,10 @@ typedef MPP_RECV_PIC_PARAM_S VENC_RECV_PIC_PARAM_S;
 /********************************************************************
  * SYS Ctrl api
  ********************************************************************/
-_CAPI RK_S32 RK_MPI_SYS_Init();
+_CAPI RK_S32 RK_MPI_SYS_Init(void);
 _CAPI RK_VOID RK_MPI_SYS_DumpChn(MOD_ID_E enModId);
+// Repeating an existing binding succeeds without adding a reference.
+// Unbind removes only the requested input. Feedback loops are rejected.
 _CAPI RK_S32 RK_MPI_SYS_Bind(const MPP_CHN_S *pstSrcChn,
                              const MPP_CHN_S *pstDestChn);
 _CAPI RK_S32 RK_MPI_SYS_UnBind(const MPP_CHN_S *pstSrcChn,
@@ -215,7 +217,7 @@ _CAPI RK_S32 RK_MPI_VENC_GetSuperFrameStrategy(
 /********************************************************************
  * Ai api
  ********************************************************************/
-_CAPI RK_S32 RK_MPI_AI_SetChnAttr(VENC_CHN AiChn, const AI_CHN_ATTR_S *pstAttr);
+_CAPI RK_S32 RK_MPI_AI_SetChnAttr(AI_CHN AiChn, const AI_CHN_ATTR_S *pstAttr);
 _CAPI RK_S32 RK_MPI_AI_EnableChn(AI_CHN AiChn);
 _CAPI RK_S32 RK_MPI_AI_DisableChn(AI_CHN AiChn);
 _CAPI RK_S32 RK_MPI_AI_SetVolume(AI_CHN AiChn, RK_S32 s32Volume);

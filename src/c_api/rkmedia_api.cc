@@ -21,6 +21,7 @@
 #endif
 
 #include "../log_level.h"
+#include "../flow_connection.h"
 #include "encoder.h"
 #include "image.h"
 #include "key_string.h"
@@ -133,8 +134,8 @@ typedef struct _RkmediaChannel {
     RkmediaVDECAttr vdec_attr;
   };
 
-  RK_S16 bind_ref_pre;
-  RK_S16 bind_ref_nxt;
+  int bind_ref_pre;
+  int bind_ref_nxt;
   std::mutex buffer_list_mtx;
   std::condition_variable buffer_list_cond;
   bool buffer_list_quit;
@@ -211,6 +212,7 @@ typedef struct VideoMixDevice_ {
   RECT_S stDstRect[VMIX_MAX_CHN_NUM];
   std::shared_ptr<easymedia::Flow> rkmedia_flow;
   RK_U16 u16RefCnt;
+  int outputs;
   std::mutex VmMtx;
   RkmediaChannel VmChns[VMIX_MAX_CHN_NUM];
 } VideoMixDevice;
@@ -396,6 +398,7 @@ RK_S32 RK_MPI_SYS_Init() {
     g_vmix_dev[i].bInit = RK_FALSE;
     g_vmix_dev[i].u16ChnCnt = 0;
     g_vmix_dev[i].u16RefCnt = 0;
+    g_vmix_dev[i].outputs = 0;
     Reset_Channel_Table(g_vmix_dev[i].VmChns, VMIX_MAX_CHN_NUM, RK_ID_VMIX);
   }
 
@@ -406,6 +409,7 @@ RK_S32 RK_MPI_SYS_Init() {
 RK_VOID RK_MPI_SYS_DumpChn(MOD_ID_E enModId) {
   RK_U16 u16ChnMaxCnt = 0;
   RkmediaChannel *pChns = NULL;
+  std::mutex *mutex = nullptr;
 
   if (enModId == RK_ID_VMIX) {
     RKMEDIA_LOGI("\nDump Mode:%d:\n", enModId);
@@ -429,18 +433,22 @@ RK_VOID RK_MPI_SYS_DumpChn(MOD_ID_E enModId) {
   case RK_ID_VI:
     u16ChnMaxCnt = VI_MAX_CHN_NUM;
     pChns = g_vi_chns;
+    mutex = &g_vi_mtx;
     break;
   case RK_ID_VP:
     u16ChnMaxCnt = VP_MAX_CHN_NUM;
     pChns = g_vp_chns;
+    mutex = &g_vp_mtx;
     break;
   case RK_ID_VENC:
     u16ChnMaxCnt = VENC_MAX_CHN_NUM;
     pChns = g_venc_chns;
+    mutex = &g_venc_mtx;
     break;
   case RK_ID_RGA:
     u16ChnMaxCnt = RGA_MAX_CHN_NUM;
     pChns = g_rga_chns;
+    mutex = &g_rga_mtx;
     break;
   default:
     RKMEDIA_LOGE("To do...\n");
@@ -448,6 +456,7 @@ RK_VOID RK_MPI_SYS_DumpChn(MOD_ID_E enModId) {
   }
 
   RKMEDIA_LOGI("Dump Mode:%d:\n", enModId);
+  std::lock_guard<std::mutex> guard(*mutex);
   for (RK_U16 i = 0; i < u16ChnMaxCnt; i++) {
     RKMEDIA_LOGI("  Chn[%d]->status:%d\n", i, pChns[i].status.load());
     RKMEDIA_LOGI("  Chn[%d]->bind_ref_pre:%d\n", i, pChns[i].bind_ref_pre);
@@ -496,409 +505,151 @@ static bool ValidChannel(const MPP_CHN_S *chn) {
   }
 }
 
-RK_S32 RK_MPI_SYS_Bind(const MPP_CHN_S *pstSrcChn,
-                       const MPP_CHN_S *pstDestChn) {
-  std::shared_ptr<easymedia::Flow> src;
-  std::shared_ptr<easymedia::Flow> sink;
-  RkmediaChannel *src_chn = NULL;
-  RkmediaChannel *dst_chn = NULL;
-  std::mutex *src_mutex = NULL;
-  std::mutex *dst_mutex = NULL;
-  RK_S32 src_out_idx = 0;
-  RK_S32 dst_in_idx = 0;
-
-  if (!ValidChannel(pstSrcChn) || !ValidChannel(pstDestChn))
-    return -RK_ERR_SYS_ILLEGAL_PARAM;
-
-  RKMEDIA_LOGI("%s: Bind Mode[%s]:Chn[%d] to Mode[%s]:Chn[%d]...\n", __func__,
-               ModIdToString(pstSrcChn->enModId), pstSrcChn->s32ChnId,
-               ModIdToString(pstDestChn->enModId), pstDestChn->s32ChnId);
-
-  switch (pstSrcChn->enModId) {
+// The buffer APIs all use the same channel bounds and serialization lock.
+// For a mixer, the public ID denotes its device and output comes from slot 0.
+static RkmediaChannel *BufferChannel(MOD_ID_E module, RK_S32 id,
+                                     std::mutex *&mutex) {
+  if (id < 0)
+    return nullptr;
+  switch (module) {
   case RK_ID_VI:
-    src = g_vi_chns[pstSrcChn->s32ChnId].rkmedia_flow;
-    src_chn = &g_vi_chns[pstSrcChn->s32ChnId];
-    src_mutex = &g_vi_mtx;
-    break;
+    mutex = &g_vi_mtx;
+    return id < VI_MAX_CHN_NUM ? &g_vi_chns[id] : nullptr;
   case RK_ID_VENC:
-    src = g_venc_chns[pstSrcChn->s32ChnId].rkmedia_flow;
-    src_chn = &g_venc_chns[pstSrcChn->s32ChnId];
-    src_mutex = &g_venc_mtx;
-    break;
+    mutex = &g_venc_mtx;
+    return id < VENC_MAX_CHN_NUM ? &g_venc_chns[id] : nullptr;
   case RK_ID_AI:
-    src = g_ai_chns[pstSrcChn->s32ChnId].rkmedia_flow;
-    src_chn = &g_ai_chns[pstSrcChn->s32ChnId];
-    src_mutex = &g_ai_mtx;
-    break;
+    mutex = &g_ai_mtx;
+    return id < AI_MAX_CHN_NUM ? &g_ai_chns[id] : nullptr;
   case RK_ID_AENC:
-    src = g_aenc_chns[pstSrcChn->s32ChnId].rkmedia_flow;
-    src_chn = &g_aenc_chns[pstSrcChn->s32ChnId];
-    src_mutex = &g_aenc_mtx;
-    break;
+    mutex = &g_aenc_mtx;
+    return id < AENC_MAX_CHN_NUM ? &g_aenc_chns[id] : nullptr;
   case RK_ID_RGA:
-    src = g_rga_chns[pstSrcChn->s32ChnId].rkmedia_flow;
-    src_chn = &g_rga_chns[pstSrcChn->s32ChnId];
-    src_mutex = &g_rga_mtx;
-    break;
+    mutex = &g_rga_mtx;
+    return id < RGA_MAX_CHN_NUM ? &g_rga_chns[id] : nullptr;
   case RK_ID_ADEC:
-    src = g_adec_chns[pstSrcChn->s32ChnId].rkmedia_flow;
-    src_chn = &g_adec_chns[pstSrcChn->s32ChnId];
-    src_mutex = &g_adec_mtx;
-    break;
+    mutex = &g_adec_mtx;
+    return id < ADEC_MAX_CHN_NUM ? &g_adec_chns[id] : nullptr;
   case RK_ID_VDEC:
-    src = g_vdec_chns[pstSrcChn->s32ChnId].rkmedia_flow;
-    src_chn = &g_vdec_chns[pstSrcChn->s32ChnId];
-    src_mutex = &g_vdec_mtx;
-    break;
+    mutex = &g_vdec_mtx;
+    return id < VDEC_MAX_CHN_NUM ? &g_vdec_chns[id] : nullptr;
   case RK_ID_VMIX:
-    src = g_vmix_dev[pstSrcChn->s32DevId].rkmedia_flow;
-    src_mutex = &g_vmix_dev[pstSrcChn->s32DevId].VmMtx;
-    break;
+    if (id >= VMIX_MAX_DEV_NUM)
+      return nullptr;
+    mutex = &g_vmix_dev[id].VmMtx;
+    return &g_vmix_dev[id].VmChns[0];
   default:
-    return -RK_ERR_SYS_NOT_SUPPORT;
+    return nullptr;
   }
+}
 
-  if ((pstSrcChn->enModId != RK_ID_VMIX) &&
-      (!src_chn || (src_chn->status < CHN_STATUS_OPEN) || !src)) {
-    RKMEDIA_LOGE("%s Src Mode[%s]:Chn[%d] is not ready!\n", __func__,
-                 ModIdToString(pstSrcChn->enModId), pstSrcChn->s32ChnId);
-    return -RK_ERR_SYS_NOTREADY;
-  }
-
-  switch (pstDestChn->enModId) {
-  case RK_ID_VENC:
-    sink = g_venc_chns[pstDestChn->s32ChnId].rkmedia_flow;
-    dst_chn = &g_venc_chns[pstDestChn->s32ChnId];
-    dst_mutex = &g_venc_mtx;
-    break;
+// Only resolve stable table addresses here. Flow objects and channel state
+// must be inspected after locking both ends, including same-module bindings.
+static RkmediaChannel *BindingSink(const MPP_CHN_S &dest, std::mutex *&mutex) {
+  const int id = dest.s32ChnId;
+  switch (dest.enModId) {
+  case RK_ID_VMIX:
+    mutex = &g_vmix_dev[dest.s32DevId].VmMtx;
+    return &g_vmix_dev[dest.s32DevId].VmChns[id];
   case RK_ID_AO:
-    sink = g_ao_chns[pstDestChn->s32ChnId].rkmedia_flow;
-    dst_chn = &g_ao_chns[pstDestChn->s32ChnId];
-    dst_mutex = &g_ao_mtx;
-    break;
-  case RK_ID_AENC:
-    sink = g_aenc_chns[pstDestChn->s32ChnId].rkmedia_flow;
-    dst_chn = &g_aenc_chns[pstDestChn->s32ChnId];
-    dst_mutex = &g_aenc_mtx;
-    break;
+    mutex = &g_ao_mtx;
+    return &g_ao_chns[id];
   case RK_ID_ALGO_MD:
-    sink = g_algo_md_chns[pstDestChn->s32ChnId].rkmedia_flow;
-    dst_chn = &g_algo_md_chns[pstDestChn->s32ChnId];
-    dst_mutex = &g_algo_md_mtx;
-    break;
+    mutex = &g_algo_md_mtx;
+    return &g_algo_md_chns[id];
   case RK_ID_ALGO_OD:
-    sink = g_algo_od_chns[pstDestChn->s32ChnId].rkmedia_flow;
-    dst_chn = &g_algo_od_chns[pstDestChn->s32ChnId];
-    dst_mutex = &g_algo_od_mtx;
-    break;
-  case RK_ID_RGA:
-    sink = g_rga_chns[pstDestChn->s32ChnId].rkmedia_flow;
-    dst_chn = &g_rga_chns[pstDestChn->s32ChnId];
-    dst_mutex = &g_rga_mtx;
-    break;
-  case RK_ID_ADEC:
-    sink = g_adec_chns[pstDestChn->s32ChnId].rkmedia_flow;
-    dst_chn = &g_adec_chns[pstDestChn->s32ChnId];
-    dst_mutex = &g_adec_mtx;
-    break;
+    mutex = &g_algo_od_mtx;
+    return &g_algo_od_chns[id];
   case RK_ID_VO:
-    sink = g_vo_chns[pstDestChn->s32ChnId].rkmedia_flow;
-    dst_chn = &g_vo_chns[pstDestChn->s32ChnId];
-    dst_mutex = &g_vo_mtx;
-    break;
+    mutex = &g_vo_mtx;
+    return &g_vo_chns[id];
   case RK_ID_VP:
-    sink = g_vp_chns[pstDestChn->s32ChnId].rkmedia_flow;
-    dst_chn = &g_vp_chns[pstDestChn->s32ChnId];
-    dst_mutex = &g_vp_mtx;
-    break;
+    mutex = &g_vp_mtx;
+    return &g_vp_chns[id];
+  case RK_ID_VENC:
+  case RK_ID_AENC:
+  case RK_ID_ADEC:
   case RK_ID_VDEC:
-    sink = g_vdec_chns[pstDestChn->s32ChnId].rkmedia_flow;
-    dst_chn = &g_vdec_chns[pstDestChn->s32ChnId];
-    dst_mutex = &g_vdec_mtx;
-    break;
-  case RK_ID_VMIX:
-    sink = g_vmix_dev[pstDestChn->s32DevId]
-               .VmChns[pstDestChn->s32ChnId]
-               .rkmedia_flow;
-    dst_chn = &g_vmix_dev[pstDestChn->s32DevId].VmChns[pstDestChn->s32ChnId];
-    dst_mutex = &g_vmix_dev[pstDestChn->s32DevId].VmMtx;
-    dst_in_idx = pstDestChn->s32ChnId;
-    break;
+  case RK_ID_RGA:
+    return BufferChannel(dest.enModId, id, mutex);
   default:
-    return -RK_ERR_SYS_NOT_SUPPORT;
+    return nullptr;
   }
+}
 
-  if ((!dst_chn || (dst_chn->status < CHN_STATUS_OPEN) || !sink)) {
-    RKMEDIA_LOGE("%s Dst Mode[%s]:Chn[%d] is not ready!\n", __func__,
-                 ModIdToString(pstDestChn->enModId), pstDestChn->s32ChnId);
+static void RefreshBindingState(RkmediaChannel &channel) {
+  channel.status = channel.bind_ref_pre || channel.bind_ref_nxt
+                       ? CHN_STATUS_BIND : CHN_STATUS_OPEN;
+}
+
+static RK_S32 ChangeBinding(const MPP_CHN_S *source, const MPP_CHN_S *dest,
+                            bool bind) {
+  if (!ValidChannel(source) || !ValidChannel(dest))
+    return -RK_ERR_SYS_ILLEGAL_PARAM;
+  auto *mixer = source->enModId == RK_ID_VMIX
+                    ? &g_vmix_dev[source->s32DevId] : nullptr;
+  std::mutex *src_mutex = nullptr;
+  std::mutex *dst_mutex = nullptr;
+  auto *src = BufferChannel(source->enModId,
+                            mixer ? source->s32DevId : source->s32ChnId,
+                            src_mutex);
+  auto *dst = BindingSink(*dest, dst_mutex);
+  if (!src || !dst)
+    return bind ? -RK_ERR_SYS_NOT_SUPPORT : -RK_ERR_SYS_ILLEGAL_PARAM;
+
+  std::unique_lock<std::mutex> upstream(*src_mutex, std::defer_lock);
+  std::unique_lock<std::mutex> downstream(*dst_mutex, std::defer_lock);
+  if (src_mutex == dst_mutex)
+    upstream.lock();
+  else
+    std::lock(upstream, downstream);
+
+  auto &flow = mixer ? mixer->rkmedia_flow : src->rkmedia_flow;
+  if (!flow || !dst->rkmedia_flow || dst->status < CHN_STATUS_OPEN ||
+      (!mixer && src->status < CHN_STATUS_OPEN))
+    return bind ? -RK_ERR_SYS_NOTREADY : -RK_ERR_SYS_ERR_STATUS;
+  const auto outputs = mixer ? mixer->outputs : src->bind_ref_nxt;
+  if (!bind && (!outputs || !dst->bind_ref_pre))
+    return -RK_ERR_SYS_NOT_PERM;
+  const int slot = dest->enModId == RK_ID_VMIX ? dest->s32ChnId : 0;
+  auto result = FlowConnection::Update(*flow, dst->rkmedia_flow, 0, slot, bind);
+  if (result == FlowConnection::Invalid)
     return -RK_ERR_SYS_NOTREADY;
-  }
+  if (result == FlowConnection::Unchanged)
+    return bind ? RK_ERR_SYS_OK : -RK_ERR_SYS_NOT_PERM;
 
-  src_mutex->lock();
-  // Rkmedia flow bind
-  if (!src->AddDownFlow(sink, src_out_idx, dst_in_idx)) {
-    src_mutex->unlock();
-    RKMEDIA_LOGE(
-        "%s Mode[%s]:Chn[%d]:Out[%d] -> Mode[%s]:Chn[%d]:In[%d] failed!\n",
-        __func__, ModIdToString(pstSrcChn->enModId), pstSrcChn->s32ChnId,
-        src_out_idx, ModIdToString(pstDestChn->enModId), pstDestChn->s32ChnId,
-        dst_in_idx);
-    return -RK_ERR_SYS_NOTREADY;
-  }
-
-  if (pstSrcChn->enModId == RK_ID_VMIX) {
-    RK_U16 u16ChnMaxCnt = g_vmix_dev[pstSrcChn->s32DevId].u16ChnCnt;
-    for (RK_S32 i = 0; i < u16ChnMaxCnt; i++) {
-      src_chn = &g_vmix_dev[pstSrcChn->s32DevId].VmChns[i];
-      if (src_chn->status != CHN_STATUS_OPEN) {
-        RKMEDIA_LOGW("%s: SrcChn:VMIX[%d]:Chn[x] status(%d) invalid!\n",
-                     __func__, pstSrcChn->s32DevId, src_chn->status.load());
-      } else {
-        src_chn->status = CHN_STATUS_BIND;
-        src_chn->bind_ref_nxt++;
-      }
-      if ((src_chn->rkmedia_out_cb_status == CHN_OUT_CB_INIT) ||
-          (src_chn->rkmedia_out_cb_status == CHN_OUT_CB_CLOSE)) {
-        RKMEDIA_LOGD("%s: disable rkmedia flow output callback!\n", __func__);
-        src_chn->rkmedia_out_cb_status = CHN_OUT_CB_CLOSE;
-        src->SetOutputCallBack(NULL, NULL);
-        RkmediaChnClearBuffer(src_chn);
+  const int delta = bind ? 1 : -1;
+  dst->bind_ref_pre += delta;
+  RefreshBindingState(*dst);
+  if (mixer) {
+    // All enabled inputs share a single device output. A later EnableChn
+    // inherits the same outgoing count, regardless of activation order.
+    mixer->outputs += delta;
+    for (int i = 0; i < mixer->u16ChnCnt; ++i) {
+      auto &ch = mixer->VmChns[i];
+      if (ch.status >= CHN_STATUS_OPEN) {
+        ch.bind_ref_nxt = mixer->outputs;
+        RefreshBindingState(ch);
       }
     }
   } else {
-    if ((src_chn->rkmedia_out_cb_status == CHN_OUT_CB_INIT) ||
-        (src_chn->rkmedia_out_cb_status == CHN_OUT_CB_CLOSE)) {
-      RKMEDIA_LOGD("%s: disable rkmedia flow output callback!\n", __func__);
-      src_chn->rkmedia_out_cb_status = CHN_OUT_CB_CLOSE;
-      src->SetOutputCallBack(NULL, NULL);
-      RkmediaChnClearBuffer(src_chn);
-    }
-
-    // change status frome OPEN to BIND.
-    src_chn->status = CHN_STATUS_BIND;
-    src_chn->bind_ref_nxt++;
+    src->bind_ref_nxt += delta;
+    RefreshBindingState(*src);
   }
-
-  src_mutex->unlock();
-
-  dst_mutex->lock();
-  dst_chn->status = CHN_STATUS_BIND;
-  dst_chn->bind_ref_pre++;
-  dst_mutex->unlock();
-
+  if (bind && src->rkmedia_out_cb_status == CHN_OUT_CB_INIT) {
+    src->rkmedia_out_cb_status = CHN_OUT_CB_CLOSE;
+    flow->SetOutputCallBack(nullptr, nullptr);
+    RkmediaChnClearBuffer(src);
+  }
   return RK_ERR_SYS_OK;
 }
 
-RK_S32 RK_MPI_SYS_UnBind(const MPP_CHN_S *pstSrcChn,
-                         const MPP_CHN_S *pstDestChn) {
-  std::shared_ptr<easymedia::Flow> src;
-  std::shared_ptr<easymedia::Flow> sink;
-  RkmediaChannel *src_chn = NULL;
-  RkmediaChannel *dst_chn = NULL;
-  std::mutex *src_mutex = NULL;
-  std::mutex *dst_mutex = NULL;
+RK_S32 RK_MPI_SYS_Bind(const MPP_CHN_S *source, const MPP_CHN_S *dest) {
+  return ChangeBinding(source, dest, true);
+}
 
-  if (!ValidChannel(pstSrcChn) || !ValidChannel(pstDestChn))
-    return -RK_ERR_SYS_ILLEGAL_PARAM;
-
-  RKMEDIA_LOGI("%s: UnBind Mode[%s]:Chn[%d] to Mode[%s]:Chn[%d]...\n", __func__,
-               ModIdToString(pstSrcChn->enModId), pstSrcChn->s32ChnId,
-               ModIdToString(pstDestChn->enModId), pstDestChn->s32ChnId);
-
-  switch (pstSrcChn->enModId) {
-  case RK_ID_VI:
-    src = g_vi_chns[pstSrcChn->s32ChnId].rkmedia_flow;
-    src_chn = &g_vi_chns[pstSrcChn->s32ChnId];
-    src_mutex = &g_vi_mtx;
-    break;
-  case RK_ID_VENC:
-    src = g_venc_chns[pstSrcChn->s32ChnId].rkmedia_flow;
-    src_chn = &g_venc_chns[pstSrcChn->s32ChnId];
-    src_mutex = &g_venc_mtx;
-    break;
-  case RK_ID_AI:
-    src = g_ai_chns[pstSrcChn->s32ChnId].rkmedia_flow;
-    src_chn = &g_ai_chns[pstSrcChn->s32ChnId];
-    src_mutex = &g_ai_mtx;
-    break;
-  case RK_ID_AENC:
-    src = g_aenc_chns[pstSrcChn->s32ChnId].rkmedia_flow;
-    src_chn = &g_aenc_chns[pstSrcChn->s32ChnId];
-    src_mutex = &g_aenc_mtx;
-    break;
-  case RK_ID_RGA:
-    src = g_rga_chns[pstSrcChn->s32ChnId].rkmedia_flow;
-    src_chn = &g_rga_chns[pstSrcChn->s32ChnId];
-    src_mutex = &g_rga_mtx;
-    break;
-  case RK_ID_ADEC:
-    src = g_adec_chns[pstSrcChn->s32ChnId].rkmedia_flow;
-    src_chn = &g_adec_chns[pstSrcChn->s32ChnId];
-    src_mutex = &g_adec_mtx;
-    break;
-  case RK_ID_VDEC:
-    src = g_vdec_chns[pstSrcChn->s32ChnId].rkmedia_flow;
-    src_chn = &g_vdec_chns[pstSrcChn->s32ChnId];
-    src_mutex = &g_vdec_mtx;
-    break;
-  case RK_ID_VMIX:
-    src = g_vmix_dev[pstSrcChn->s32DevId].rkmedia_flow;
-    src_mutex = &g_vmix_dev[pstSrcChn->s32DevId].VmMtx;
-    break;
-  default:
-    return -RK_ERR_SYS_ILLEGAL_PARAM;
-  }
-
-  if (!src) {
-    RKMEDIA_LOGE("%s Src Mode[%s]:Chn[%d]: flow is null!\n", __func__,
-                 ModIdToString(pstSrcChn->enModId), pstSrcChn->s32ChnId);
-    return -RK_ERR_SYS_ERR_STATUS;
-  }
-
-  if (pstSrcChn->enModId != RK_ID_VMIX) {
-    if (!src_chn) {
-      RKMEDIA_LOGE("%s Src Mode[%s]:Chn[%d]: chn is null!\n", __func__,
-                   ModIdToString(pstSrcChn->enModId), pstSrcChn->s32ChnId);
-      return -RK_ERR_SYS_ERR_STATUS;
-    }
-
-    if (src_chn->status != CHN_STATUS_BIND)
-      return -RK_ERR_SYS_NOT_PERM;
-
-    if (src_chn->bind_ref_nxt <= 0) {
-      RKMEDIA_LOGE("%s Src Mode[%s]:Chn[%d]: nxt-ref:%d\n", __func__,
-                   ModIdToString(pstSrcChn->enModId), pstSrcChn->s32ChnId,
-                   src_chn->bind_ref_nxt);
-      return -RK_ERR_SYS_ERR_STATUS;
-    }
-  }
-
-  switch (pstDestChn->enModId) {
-  case RK_ID_VENC:
-    sink = g_venc_chns[pstDestChn->s32ChnId].rkmedia_flow;
-    dst_chn = &g_venc_chns[pstDestChn->s32ChnId];
-    dst_mutex = &g_venc_mtx;
-    break;
-  case RK_ID_AO:
-    sink = g_ao_chns[pstDestChn->s32ChnId].rkmedia_flow;
-    dst_chn = &g_ao_chns[pstDestChn->s32ChnId];
-    dst_mutex = &g_ao_mtx;
-    break;
-  case RK_ID_AENC:
-    sink = g_aenc_chns[pstDestChn->s32ChnId].rkmedia_flow;
-    dst_chn = &g_aenc_chns[pstDestChn->s32ChnId];
-    dst_mutex = &g_aenc_mtx;
-    break;
-  case RK_ID_ALGO_MD:
-    sink = g_algo_md_chns[pstDestChn->s32ChnId].rkmedia_flow;
-    dst_chn = &g_algo_md_chns[pstDestChn->s32ChnId];
-    dst_mutex = &g_algo_md_mtx;
-    break;
-  case RK_ID_ALGO_OD:
-    sink = g_algo_od_chns[pstDestChn->s32ChnId].rkmedia_flow;
-    dst_chn = &g_algo_od_chns[pstDestChn->s32ChnId];
-    dst_mutex = &g_algo_od_mtx;
-    break;
-  case RK_ID_RGA:
-    sink = g_rga_chns[pstDestChn->s32ChnId].rkmedia_flow;
-    dst_chn = &g_rga_chns[pstDestChn->s32ChnId];
-    dst_mutex = &g_rga_mtx;
-    break;
-  case RK_ID_ADEC:
-    sink = g_adec_chns[pstDestChn->s32ChnId].rkmedia_flow;
-    dst_chn = &g_adec_chns[pstDestChn->s32ChnId];
-    dst_mutex = &g_adec_mtx;
-    break;
-  case RK_ID_VO:
-    sink = g_vo_chns[pstDestChn->s32ChnId].rkmedia_flow;
-    dst_chn = &g_vo_chns[pstDestChn->s32ChnId];
-    dst_mutex = &g_vo_mtx;
-    break;
-  case RK_ID_VP:
-    sink = g_vp_chns[pstDestChn->s32ChnId].rkmedia_flow;
-    dst_chn = &g_vp_chns[pstDestChn->s32ChnId];
-    dst_mutex = &g_vp_mtx;
-    break;
-  case RK_ID_VDEC:
-    sink = g_vdec_chns[pstDestChn->s32ChnId].rkmedia_flow;
-    dst_chn = &g_vdec_chns[pstDestChn->s32ChnId];
-    dst_mutex = &g_vdec_mtx;
-    break;
-  case RK_ID_VMIX:
-    sink = g_vmix_dev[pstDestChn->s32DevId]
-               .VmChns[pstDestChn->s32ChnId]
-               .rkmedia_flow;
-    dst_chn = &g_vmix_dev[pstDestChn->s32DevId].VmChns[pstDestChn->s32ChnId];
-    dst_mutex = &g_vmix_dev[pstDestChn->s32DevId].VmMtx;
-    break;
-  default:
-    return -RK_ERR_SYS_ILLEGAL_PARAM;
-  }
-
-  if (!sink) {
-    RKMEDIA_LOGE("%s Dst Mode[%s]:Chn[%d]: flow is null!\n", __func__,
-                 ModIdToString(pstDestChn->enModId), pstDestChn->s32ChnId);
-    return -RK_ERR_SYS_ERR_STATUS;
-  }
-
-  if (!dst_chn) {
-    RKMEDIA_LOGE("%s Dst Mode[%s]:Chn[%d]: chn is null!\n", __func__,
-                 ModIdToString(pstDestChn->enModId), pstDestChn->s32ChnId);
-    return -RK_ERR_SYS_ERR_STATUS;
-  }
-
-  if ((dst_chn->status != CHN_STATUS_BIND))
-    return -RK_ERR_SYS_NOT_PERM;
-
-  if ((dst_chn->bind_ref_pre <= 0) || (!sink)) {
-    RKMEDIA_LOGE("%s Dst Mode[%s]:Chn[%d](pre-ref:%d):Serious error status!\n",
-                 __func__, ModIdToString(pstDestChn->enModId),
-                 pstDestChn->s32ChnId, dst_chn->bind_ref_pre);
-    return -RK_ERR_SYS_ERR_STATUS;
-  }
-
-  src_mutex->lock();
-  // Rkmedia flow unbind
-  src->RemoveDownFlow(sink);
-  if (pstSrcChn->enModId == RK_ID_VMIX) {
-    RK_U16 u16ChnMaxCnt = g_vmix_dev[pstSrcChn->s32DevId].u16ChnCnt;
-    for (RK_S32 i = 0; i < u16ChnMaxCnt; i++) {
-      src_chn = &g_vmix_dev[pstSrcChn->s32DevId].VmChns[i];
-      if (src_chn->status != CHN_STATUS_BIND) {
-        RKMEDIA_LOGW("%s: SrcChn:VMIX[%d]:Chn[X] status(%d) invalid!\n",
-                     __func__, pstSrcChn->s32DevId, src_chn->status.load());
-        continue;
-      }
-      src_chn->bind_ref_nxt--;
-      // change status frome BIND to OPEN.
-      if ((src_chn->bind_ref_nxt <= 0) && (src_chn->bind_ref_pre <= 0)) {
-        src_chn->status = CHN_STATUS_OPEN;
-        src_chn->bind_ref_pre = 0;
-        src_chn->bind_ref_nxt = 0;
-      }
-    }
-  } else {
-    src_chn->bind_ref_nxt--;
-    // change status frome BIND to OPEN.
-    if ((src_chn->bind_ref_nxt <= 0) && (src_chn->bind_ref_pre <= 0)) {
-      src_chn->status = CHN_STATUS_OPEN;
-      src_chn->bind_ref_pre = 0;
-      src_chn->bind_ref_nxt = 0;
-    }
-  }
-  src_mutex->unlock();
-
-  dst_mutex->lock();
-  dst_chn->bind_ref_pre--;
-  // change status frome BIND to OPEN.
-  if ((dst_chn->bind_ref_nxt <= 0) && (dst_chn->bind_ref_pre <= 0)) {
-    dst_chn->status = CHN_STATUS_OPEN;
-    dst_chn->bind_ref_pre = 0;
-    dst_chn->bind_ref_nxt = 0;
-  }
-  dst_mutex->unlock();
-
-  return RK_ERR_SYS_OK;
+RK_S32 RK_MPI_SYS_UnBind(const MPP_CHN_S *source, const MPP_CHN_S *dest) {
+  return ChangeBinding(source, dest, false);
 }
 
 static MB_TYPE_E GetBufferType(RkmediaChannel *target_chn) {
@@ -1227,44 +978,6 @@ RK_S32 RK_MPI_SYS_RegisterEventCb(const MPP_CHN_S *pstChn, RK_VOID *pHandle,
     channel->rkmedia_flow->SetEventCallBack(nullptr, nullptr);
   }
   return RK_ERR_SYS_OK;
-}
-
-// The buffer APIs all use the same channel bounds and serialization lock.
-// For a mixer, the public ID denotes its device and output comes from slot 0.
-static RkmediaChannel *BufferChannel(MOD_ID_E module, RK_S32 id,
-                                     std::mutex *&mutex) {
-  if (id < 0)
-    return nullptr;
-  switch (module) {
-  case RK_ID_VI:
-    mutex = &g_vi_mtx;
-    return id < VI_MAX_CHN_NUM ? &g_vi_chns[id] : nullptr;
-  case RK_ID_VENC:
-    mutex = &g_venc_mtx;
-    return id < VENC_MAX_CHN_NUM ? &g_venc_chns[id] : nullptr;
-  case RK_ID_AI:
-    mutex = &g_ai_mtx;
-    return id < AI_MAX_CHN_NUM ? &g_ai_chns[id] : nullptr;
-  case RK_ID_AENC:
-    mutex = &g_aenc_mtx;
-    return id < AENC_MAX_CHN_NUM ? &g_aenc_chns[id] : nullptr;
-  case RK_ID_RGA:
-    mutex = &g_rga_mtx;
-    return id < RGA_MAX_CHN_NUM ? &g_rga_chns[id] : nullptr;
-  case RK_ID_ADEC:
-    mutex = &g_adec_mtx;
-    return id < ADEC_MAX_CHN_NUM ? &g_adec_chns[id] : nullptr;
-  case RK_ID_VDEC:
-    mutex = &g_vdec_mtx;
-    return id < VDEC_MAX_CHN_NUM ? &g_vdec_chns[id] : nullptr;
-  case RK_ID_VMIX:
-    if (id >= VMIX_MAX_DEV_NUM)
-      return nullptr;
-    mutex = &g_vmix_dev[id].VmMtx;
-    return &g_vmix_dev[id].VmChns[0];
-  default:
-    return nullptr;
-  }
 }
 
 RK_S32 RK_MPI_SYS_SetMediaBufferDepth(MOD_ID_E module, RK_S32 id, RK_S32 depth) {
@@ -4500,6 +4213,7 @@ RK_S32 RK_MPI_AENC_CreateChn(AENC_CHN AencChn, const AENC_CHN_ATTR_S *pstAttr) {
   channel.wake_fd[1] = fds[1];
   channel.aenc_attr.attr = *pstAttr;
   RkmediaChnInitBuffer(&channel);
+  channel.rkmedia_out_cb_status = CHN_OUT_CB_INIT;
   channel.rkmedia_flow->SetOutputCallBack(&channel, FlowOutputCallback);
 
   channel.status = CHN_STATUS_OPEN;
@@ -5096,6 +4810,7 @@ RK_S32 RK_MPI_ADEC_CreateChn(ADEC_CHN AdecChn, const ADEC_CHN_ATTR_S *pstAttr) {
     return -RK_ERR_ADEC_BUSY;
   channel.adec_attr.attr = *pstAttr;
   RkmediaChnInitBuffer(&channel);
+  channel.rkmedia_out_cb_status = CHN_OUT_CB_INIT;
   channel.rkmedia_flow->SetOutputCallBack(&channel, FlowOutputCallback);
   channel.status = CHN_STATUS_OPEN;
 
@@ -5574,7 +5289,7 @@ RK_S32 RK_MPI_VMIX_DestroyDev(VMIX_DEV VmDev) {
   std::unique_lock<std::mutex> guard(dev.VmMtx);
   if (!dev.bInit)
     return -RK_ERR_VMIX_NOTREADY;
-  if (dev.u16RefCnt)
+  if (dev.u16RefCnt || dev.outputs)
     return -RK_ERR_VMIX_BUSY;
   auto flow = std::move(dev.rkmedia_flow);
   dev.bInit = RK_FALSE;
@@ -5605,7 +5320,8 @@ RK_S32 RK_MPI_VMIX_EnableChn(VMIX_DEV VmDev, VMIX_CHN VmChn) {
   ch.rkmedia_out_cb_status = CHN_OUT_CB_INIT;
   ch.buffer_depth = 2;
   ++dev.u16RefCnt;
-  ch.status = CHN_STATUS_OPEN;
+  ch.bind_ref_nxt = dev.outputs;
+  RefreshBindingState(ch);
   return RK_ERR_SYS_OK;
 }
 

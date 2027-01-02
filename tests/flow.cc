@@ -224,6 +224,30 @@ public:
   std::condition_variable cond;
 };
 
+static void TestCycles() {
+  auto a = std::make_shared<Routes>();
+  auto b = std::make_shared<Routes>();
+  auto c = std::make_shared<Routes>();
+  for (auto node : {a, b, c})
+    node->AddRoute(0);
+  CHECK(a->AddDownFlow(b, 0, 0));
+  CHECK(b->AddDownFlow(c, 0, 0));
+  CHECK(!c->AddDownFlow(a, 0, 0));
+  b->RemoveDownFlow(c);
+  a->RemoveDownFlow(b);
+  for (int pass = 0; pass < 16; ++pass) {
+    bool ab = false, ba = false;
+    std::thread first([&] { ab = a->AddDownFlow(b, 0, 0); });
+    std::thread second([&] { ba = b->AddDownFlow(a, 0, 0); });
+    first.join();
+    second.join();
+    CHECK(ab != ba);
+    a->RemoveDownFlow(b);
+    b->RemoveDownFlow(a);
+  }
+  CHECK(a.use_count() == 1 && b.use_count() == 1 && c.use_count() == 1);
+}
+
 static void TestSlotGrowth() {
   Routes routes;
   routes.AddRoute(1);
@@ -390,6 +414,7 @@ int main() {
   TestFullQueue(InputMode::DROPCURRENT);
   TestConcurrency();
   TestConnections();
+  TestCycles();
   TestBufferRelease();
   // Shutdown must interrupt the 60 s period before the 30 s CTest timeout.
   Timer timer;

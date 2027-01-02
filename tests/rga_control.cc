@@ -86,6 +86,87 @@ void RotateCrop() {
   CHECK(!RK_MPI_RGA_DestroyChn(ch));
 }
 
+void MixerBindings() {
+  constexpr int dev = VMIX_MAX_DEV_NUM - 1;
+  const MPP_CHN_S input = {RK_ID_RGA, 0, ch};
+  const MPP_CHN_S left = {RK_ID_VMIX, dev, 0};
+  const MPP_CHN_S right = {RK_ID_VMIX, dev, 1};
+  const MPP_CHN_S first = {RK_ID_RGA, 0, ch - 1};
+  const MPP_CHN_S second = {RK_ID_RGA, 0, ch - 2};
+  auto source = Config(IMAGE_TYPE_NV12);
+  CHECK(!RK_MPI_RGA_CreateChn(ch, &source));
+  auto sink = source;
+  sink.stImgIn.u32Width = sink.stImgIn.u32HorStride = width * 2;
+  sink.stImgOut = sink.stImgIn;
+  CHECK(!RK_MPI_RGA_CreateChn(first.s32ChnId, &sink));
+  CHECK(!RK_MPI_RGA_CreateChn(second.s32ChnId, &sink));
+  CHECK(RK_MPI_SYS_Bind(&left, &first) == -RK_ERR_SYS_NOTREADY);
+  VMIX_DEV_INFO_S cfg = {};
+  cfg.enImgType = IMAGE_TYPE_NV12;
+  cfg.u32ImgWidth = width * 2;
+  cfg.u32ImgHeight = height;
+  cfg.u16ChnCnt = 2;
+  cfg.u16Fps = 30;
+  cfg.bEnBufPool = RK_TRUE;
+  cfg.u16BufPoolCnt = 4;
+  for (int i = 0; i < 2; ++i) {
+    cfg.stChnInfo[i].stInRect = {0, 0, width, height};
+    cfg.stChnInfo[i].stOutRect = {i * width, 0, width, height};
+  }
+  CHECK(!RK_MPI_VMIX_CreateDev(dev, &cfg));
+  CHECK(!RK_MPI_SYS_Bind(&left, &first));
+  CHECK(RK_MPI_VMIX_DestroyDev(dev) == -RK_ERR_VMIX_BUSY);
+  CHECK(!RK_MPI_VMIX_EnableChn(dev, 0));
+  CHECK(!RK_MPI_VMIX_EnableChn(dev, 1));
+  CHECK(!RK_MPI_SYS_Bind(&input, &left));
+  CHECK(!RK_MPI_SYS_Bind(&input, &right));
+  CHECK(!RK_MPI_SYS_Bind(&left, &second));
+  CHECK(!RK_MPI_SYS_UnBind(&left, &first));
+  CHECK(RK_MPI_SYS_UnBind(&left, &first) != 0);
+  CHECK(RK_MPI_VMIX_DisableChn(dev, 0) == -RK_ERR_VMIX_BUSY);
+  CHECK(!RK_MPI_RGA_DestroyChn(first.s32ChnId));
+
+  for (int pass = 0; pass < 2; ++pass) {
+    const int value = pass ? 192 : 64;
+    if (pass)
+      CHECK(!RK_MPI_SYS_UnBind(&input, &left));
+    MB_IMAGE_INFO_S image = {width, height, width, height, IMAGE_TYPE_NV12};
+    auto frame = RK_MPI_MB_CreateImageBuffer(&image, RK_TRUE, 0);
+    CHECK(frame && !RK_MPI_MB_BeginCPUAccess(frame, RK_FALSE));
+    auto *pixels = static_cast<unsigned char *>(RK_MPI_MB_GetPtr(frame));
+    CHECK(pixels);
+    memset(pixels, value, width * height);
+    memset(pixels + width * height, 128, width * height / 2);
+    CHECK(!RK_MPI_MB_EndCPUAccess(frame, RK_FALSE));
+    CHECK(!RK_MPI_MB_SetSize(frame, width * height * 3 / 2));
+    CHECK(!RK_MPI_SYS_SendMediaBuffer(RK_ID_RGA, ch, frame));
+    CHECK(!RK_MPI_MB_ReleaseBuffer(frame));
+    bool matched = false;
+    for (int i = 0; i < 12 && !matched; ++i) {
+      auto out = RK_MPI_SYS_GetMediaBuffer(RK_ID_RGA, second.s32ChnId, 1500);
+      CHECK(out && !RK_MPI_MB_BeginCPUAccess(out, RK_TRUE));
+      auto *data = static_cast<unsigned char *>(RK_MPI_MB_GetPtr(out));
+      CHECK(data && RK_MPI_MB_GetSize(out) == width * height * 3);
+      matched = true;
+      for (int y = 0; y < height; ++y)
+        for (int x = 0; x < 2 * width; ++x)
+          if (data[y * width * 2 + x] != (x < width ? 64 : value))
+            matched = false;
+      CHECK(!RK_MPI_MB_EndCPUAccess(out, RK_TRUE));
+      CHECK(!RK_MPI_MB_ReleaseBuffer(out));
+    }
+    CHECK(matched);
+    fprintf(stderr, "Mixer route left=64 right=%d, all Y samples verified\n", value);
+  }
+  CHECK(!RK_MPI_SYS_UnBind(&input, &right));
+  CHECK(!RK_MPI_SYS_UnBind(&left, &second));
+  CHECK(!RK_MPI_RGA_DestroyChn(second.s32ChnId));
+  CHECK(!RK_MPI_RGA_DestroyChn(ch));
+  CHECK(!RK_MPI_VMIX_DisableChn(dev, 1));
+  CHECK(!RK_MPI_VMIX_DisableChn(dev, 0));
+  CHECK(!RK_MPI_VMIX_DestroyDev(dev));
+}
+
 void Mixer() {
   constexpr int dev = VMIX_MAX_DEV_NUM - 1;
   VMIX_DEV_INFO_S cfg = {};
@@ -239,6 +320,7 @@ int main() {
   Geometry();
   RotateCrop();
   Mixer();
+  MixerBindings();
   CancelLuma();
   Overlay();
   RK_MPI_SYS_DumpChn(RK_ID_RGA);

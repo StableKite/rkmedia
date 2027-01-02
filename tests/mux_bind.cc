@@ -2,6 +2,8 @@
 #include "rkmedia_api.h"
 
 #include <atomic>
+#include <chrono>
+#include <cstring>
 #include <thread>
 #include <vector>
 
@@ -11,6 +13,63 @@ const MPP_CHN_S source = {RK_ID_AENC, 0, AENC_MAX_CHN_NUM - 1};
 const MPP_CHN_S other = {RK_ID_AENC, 0, 0};
 const MUXER_CHN_S audio = {RK_ID_MUXER, MUXER_CHN_TYPE_AUDIO, last};
 const MUXER_CHN_S second = {RK_ID_MUXER, MUXER_CHN_TYPE_AUDIO, 0};
+
+void TestSystemConnections() {
+  const MPP_CHN_S first = {RK_ID_ADEC, 0, ADEC_MAX_CHN_NUM - 1};
+  const MPP_CHN_S next = {RK_ID_ADEC, 0, 0};
+  ADEC_CHN_ATTR_S dec = {};
+  dec.enCodecType = RK_CODEC_TYPE_G711A;
+  dec.stAdecG711A = {1, 8000};
+  CHECK(!RK_MPI_ADEC_CreateChn(first.s32ChnId, &dec));
+  CHECK(!RK_MPI_ADEC_CreateChn(next.s32ChnId, &dec));
+  CHECK(!RK_MPI_SYS_Bind(&source, &first));
+  CHECK(!RK_MPI_SYS_Bind(&other, &next));
+  // Both ends are bound, but not to each other.
+  CHECK(RK_MPI_SYS_UnBind(&source, &next) < 0);
+  CHECK(RK_MPI_ADEC_DestroyChn(next.s32ChnId) == -RK_ERR_ADEC_BUSY);
+  CHECK(!RK_MPI_SYS_UnBind(&other, &next));
+  CHECK(!RK_MPI_SYS_Bind(&source, &first));
+  CHECK(!RK_MPI_SYS_Bind(&source, &next));
+  CHECK(RK_MPI_SYS_Bind(&first, &source) < 0);
+  CHECK(RK_MPI_SYS_Bind(&first, &first) < 0);
+  CHECK(!RK_MPI_SYS_UnBind(&source, &first));
+  CHECK(RK_MPI_SYS_UnBind(&source, &first) < 0);
+  CHECK(!RK_MPI_ADEC_DestroyChn(first.s32ChnId));
+  CHECK(RK_MPI_AENC_DestroyChn(source.s32ChnId) == -RK_ERR_AENC_BUSY);
+  auto frame = RK_MPI_MB_CreateAudioBuffer(320, RK_FALSE);
+  CHECK(frame && RK_MPI_MB_GetPtr(frame));
+  memset(RK_MPI_MB_GetPtr(frame), 0, 320);
+  CHECK(!RK_MPI_MB_SetSize(frame, 320));
+  CHECK(!RK_MPI_MB_SetTimestamp(frame, 4398046511175LL));
+  CHECK(!RK_MPI_SYS_SendMediaBuffer(RK_ID_AENC, source.s32ChnId, frame));
+  CHECK(!RK_MPI_MB_ReleaseBuffer(frame));
+  auto pcm = RK_MPI_SYS_GetMediaBuffer(RK_ID_ADEC, next.s32ChnId, 3000);
+  CHECK(pcm && RK_MPI_MB_GetSize(pcm) == 320);
+  CHECK(RK_MPI_MB_GetTimestamp(pcm) == 4398046511175LL);
+  auto samples = static_cast<short *>(RK_MPI_MB_GetPtr(pcm));
+  for (int i = 0; i < 160; ++i)
+    CHECK(abs(samples[i]) <= 8);
+  CHECK(!RK_MPI_MB_ReleaseBuffer(pcm));
+  CHECK(!RK_MPI_SYS_UnBind(&source, &next));
+  for (int pass = 0; pass < 8; ++pass) {
+    std::vector<std::thread> threads;
+    for (int i = 0; i < 6; ++i)
+      threads.emplace_back([&] { CHECK(!RK_MPI_SYS_Bind(&source, &next)); });
+    for (auto &t : threads)
+      t.join();
+    threads.clear();
+    std::atomic<int> success{0};
+    for (int i = 0; i < 6; ++i)
+      threads.emplace_back([&] {
+        if (!RK_MPI_SYS_UnBind(&source, &next))
+          ++success;
+      });
+    for (auto &t : threads)
+      t.join();
+    CHECK(success == 1);
+  }
+  CHECK(!RK_MPI_ADEC_DestroyChn(next.s32ChnId));
+}
 
 void Compete(bool bind) {
   std::atomic<int> success{0};
@@ -42,6 +101,7 @@ int main() {
   attr.u32Bitrate = 64000;
   CHECK(!RK_MPI_AENC_CreateChn(source.s32ChnId, &attr));
   CHECK(!RK_MPI_AENC_CreateChn(other.s32ChnId, &attr));
+  TestSystemConnections();
   CHECK(RK_MPI_MUXER_Bind(&source, &audio) == -RK_ERR_MUXER_NOTREADY);
   MUXER_CHN_ATTR_S mux = {};
   mux.enMode = MUXER_MODE_SINGLE;
