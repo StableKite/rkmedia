@@ -10,16 +10,16 @@
 #include <climits>
 #include <time.h>
 #include <unistd.h>
+#ifdef RKMEDIA_MPP_HAS_MOTION_INFO
+#include <sys/mman.h>
+#endif
 
 #include <memory>
 #include <new>
 #ifdef RKMEDIA_MPP_HAS_ROI2
 #include "vepu580_roi.h"
 #endif
-#if defined(RKMEDIA_MPP_HAS_ROI2) || \
-    (defined(RGA_OSD_ENABLE) && defined(RKMEDIA_RGA_HAS_IM2D))
 #include <fstream>
-#endif
 
 #ifdef RGA_OSD_ENABLE
 #include "rga_c_api.h"
@@ -45,21 +45,24 @@ static void GetRoiDimensions(const VideoConfig &cfg, int &width, int &height) {
     std::swap(width, height);
 }
 
-#if defined(RKMEDIA_MPP_HAS_ROI2) || \
-    (defined(RGA_OSD_ENABLE) && defined(RKMEDIA_RGA_HAS_IM2D))
-static bool IsRk3588() {
-  static const bool match = [] {
+enum class EncoderSoc { Generic, Rk3588, Rv1126b };
+
+static EncoderSoc GetEncoderSoc() {
+  static const auto match = [] {
     std::ifstream file("/proc/device-tree/compatible", std::ios::binary);
     std::string soc;
-    while (std::getline(file, soc, '\0'))
+    while (std::getline(file, soc, '\0')) {
       if (soc == "rockchip,rk3588" || soc == "rockchip,rk3588s")
-        return true;
-    return false;
+        return EncoderSoc::Rk3588;
+      if (soc == "rockchip,rv1126b")
+        return EncoderSoc::Rv1126b;
+    }
+    return EncoderSoc::Generic;
   }();
   return match;
 }
 
-#endif
+static bool IsRk3588() { return GetEncoderSoc() == EncoderSoc::Rk3588; }
 
 #ifdef RKMEDIA_MPP_HAS_ROI2
 // KEY_ROI_DATA2 describes hardware-specific maps. Other encoders and older
@@ -392,19 +395,109 @@ int MPPEncoder::PrepareMppPacket(std::shared_ptr<MediaBuffer> &output,
   return 0;
 }
 
+// Same layout as the MPP encoder sample. The SDK may round allocation
+// sizes up, but a client should see only the bytes for this frame.
+static size_t MotionBytes(const VideoConfig &video, MppCodingType type) {
+  const auto &image = video.image_cfg.image_info;
+  if (image.vir_width <= 0 || image.vir_height <= 0 ||
+      (type != MPP_VIDEO_CodingAVC && type != MPP_VIDEO_CodingHEVC))
+    return 0;
+  size_t w = image.vir_width, h = image.vir_height;
+  if (video.rotation == 90 || video.rotation == 270)
+    std::swap(w, h);
+  if (IsRk3588())
+    return ((w + 63) / 64) * ((h + 63) / 64) * 32;
+  if (type == MPP_VIDEO_CodingHEVC)
+    return ((w + 31) / 32) * ((h + 31) / 32) *
+           (GetEncoderSoc() == EncoderSoc::Rv1126b ? 20 : 16);
+  return ((w + 63) / 64) * ((h + 15) / 16) * 16;
+}
+
 int MPPEncoder::PrepareMppExtraBuffer(std::shared_ptr<MediaBuffer> extra_output,
                                       MppBuffer &buffer) {
-  MppBuffer mpp_buf = nullptr;
-  if (!extra_output || !extra_output->IsValid())
+  if (!extra_output)
     return 0;
-  MPP_RET ret =
-      init_mpp_buffer(mpp_buf, extra_output, extra_output->GetValidSize());
-  if (ret) {
-    RKMEDIA_LOGI("import extra stream buffer failed\n");
-    return ret;
+#ifndef RKMEDIA_MPP_HAS_MOTION_INFO
+  (void)buffer;
+  return -ENOTSUP;
+#else
+  const size_t bytes = MotionBytes(GetConfig().vid_cfg, coding_type);
+  if (!bytes)
+    return -ENOTSUP;
+  if (extra_output->GetValidSize() > extra_output->GetSize())
+    return -EINVAL;
+  const bool supplied = extra_output->GetSize() || extra_output->GetPtr() ||
+                        extra_output->IsHwBuffer();
+  if (supplied && extra_output->GetSize() < bytes)
+    return -ENOSPC;
+  if (supplied && !extra_output->GetPtr() && !extra_output->IsHwBuffer())
+    return -EINVAL;
+
+  // Stage CPU output in a DMA buffer, including the empty-buffer request
+  // used by VideoEncoderFlow. Import caller-owned DMA memory directly.
+  const bool external = extra_output->IsHwBuffer();
+  if (external) {
+    MppBufferInfo info = {};
+    info.type = MPP_BUFFER_TYPE_ION;
+    info.fd = extra_output->GetFD();
+    info.size = bytes;
+    if (mpp_buffer_import(&buffer, &info) || !buffer)
+      return -EIO;
+  } else if (mpp_buffer_get(nullptr, &buffer, bytes) || !buffer) {
+    return -ENOMEM;
   }
-  buffer = mpp_buf;
+  if (mpp_buffer_get_size(buffer) < bytes)
+    return -EIO;
+
+  // An exported DMA fd can be read-only even when its owner has a writable
+  // mapping. Clear unused motion blocks through the owner's mapping if present.
+  const int fd = external ? extra_output->GetFD() : mpp_buffer_get_fd(buffer);
+  void *data = external ? extra_output->GetPtr() : mpp_buffer_get_ptr(buffer);
+  const bool map_external = external && !data;
+  if (map_external) {
+    data = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (data == MAP_FAILED)
+      return -errno;
+  }
+  if (!data || data == MAP_FAILED)
+    return -EIO;
+  MediaBuffer scratch(data, bytes, fd);
+  scratch.BeginCPUAccess(false);
+  memset(data, 0, bytes);
+  scratch.EndCPUAccess(false);
+  if (map_external)
+    munmap(data, bytes);
   return 0;
+#endif
+}
+
+static int ReleaseMotionBuffer(void *buffer) {
+  return mpp_buffer_put(buffer);
+}
+
+static void PublishMotion(MediaBuffer &out, MppBuffer &buffer, size_t bytes,
+                          int64_t pts, uint32_t flags, bool eof) {
+  if (!out.IsHwBuffer()) {
+    void *data = mpp_buffer_get_ptr(buffer);
+    const int fd = mpp_buffer_get_fd(buffer);
+    if (!out.GetPtr()) {
+      // The motion buffer has its own reference, independent of the packet.
+      out.SetPtr(data);
+      out.SetFD(fd);
+      out.SetSize(bytes);
+      out.SetUserData(buffer, ReleaseMotionBuffer);
+      buffer = nullptr;
+    } else {
+      MediaBuffer scratch(data, bytes, fd);
+      scratch.BeginCPUAccess(true);
+      memcpy(out.GetPtr(), data, bytes);
+      scratch.EndCPUAccess(true);
+    }
+  }
+  out.SetValidSize(bytes);
+  out.SetUserFlag(flags);
+  out.SetUSTimeStamp(pts);
+  out.SetEOF(eof);
 }
 
 class MPPPacketContext {
@@ -433,6 +526,7 @@ int MPPEncoder::Process(const std::shared_ptr<MediaBuffer> &input,
   MppFrame frame = nullptr;
   MppPacket packet = nullptr;
   MppBuffer mv_buf = nullptr;
+  size_t motion_bytes = 0;
   size_t packet_len = 0;
   RK_U32 packet_flag = 0;
   RK_U32 out_eof = 0;
@@ -444,6 +538,7 @@ int MPPEncoder::Process(const std::shared_ptr<MediaBuffer> &input,
   if (!input)
     return 0;
   if (!output || input == output || input->GetType() != Type::Image ||
+      input == extra_output || output == extra_output ||
       input->GetPixelFormat() == PIX_FMT_NONE || !input->IsValid() ||
       input->GetValidSize() > input->GetSize() ||
       (!input->IsHwBuffer() && !input->GetPtr()))
@@ -488,6 +583,22 @@ int MPPEncoder::Process(const std::shared_ptr<MediaBuffer> &input,
     goto ENCODE_OUT;
   }
 
+  ret = PrepareMppExtraBuffer(extra_output, mv_buf);
+  if (ret) {
+    RKMEDIA_LOGI("PrepareMppExtraBuffer failed\n");
+    goto ENCODE_OUT;
+  }
+  if (mv_buf) {
+    motion_bytes = MotionBytes(cfg_check.vid_cfg, coding_type);
+    if (!extra_output || !motion_bytes ||
+        (!extra_output->IsHwBuffer() && !mpp_buffer_get_ptr(mv_buf)) ||
+        mpp_buffer_get_size(mv_buf) < motion_bytes ||
+        (extra_output->GetPtr() && extra_output->GetSize() < motion_bytes)) {
+      ret = -EINVAL;
+      goto ENCODE_OUT;
+    }
+  }
+
   ret = PrepareMppFrame(input, mdinfo, frame);
   if (ret) {
     RKMEDIA_LOGI("PrepareMppFrame failed\n");
@@ -500,12 +611,6 @@ int MPPEncoder::Process(const std::shared_ptr<MediaBuffer> &input,
       RKMEDIA_LOGI("PrepareMppPacket failed\n");
       goto ENCODE_OUT;
     }
-  }
-
-  ret = PrepareMppExtraBuffer(extra_output, mv_buf);
-  if (ret) {
-    RKMEDIA_LOGI("PrepareMppExtraBuffer failed\n");
-    goto ENCODE_OUT;
   }
 
   ret = Process(frame, packet, mv_buf);
@@ -521,6 +626,20 @@ int MPPEncoder::Process(const std::shared_ptr<MediaBuffer> &input,
   packet_len = mpp_packet_get_length(packet);
   {
     MppMeta packet_meta = mpp_packet_get_meta(packet);
+    if (!packet_meta) {
+      ret = -EIO;
+      goto ENCODE_OUT;
+    }
+#ifdef RKMEDIA_MPP_HAS_MOTION_INFO
+    // A nonempty packet must acknowledge this frame's exact destination.
+    MppBuffer returned = nullptr;
+    if (mv_buf && packet_len &&
+        (mpp_meta_get_buffer(packet_meta, KEY_MOTION_INFO, &returned) ||
+         returned != mv_buf)) {
+      ret = -EIO;
+      goto ENCODE_OUT;
+    }
+#endif
     RK_S32 is_intra = 0;
     mpp_meta_get_s32(packet_meta, KEY_OUTPUT_INTRA, &is_intra);
     packet_flag = (is_intra) ? MediaBuffer::kIntra : MediaBuffer::kPredicted;
@@ -636,16 +755,9 @@ int MPPEncoder::Process(const std::shared_ptr<MediaBuffer> &input,
     output->SetType(Type::Video);
   }
 
-  if (mv_buf) {
-    if (extra_output->GetFD() < 0) {
-      void *ptr = extra_output->GetPtr();
-      assert(ptr);
-      memcpy(ptr, mpp_buffer_get_ptr(mv_buf), mpp_buffer_get_size(mv_buf));
-    }
-    extra_output->SetValidSize(mpp_buffer_get_size(mv_buf));
-    extra_output->SetUserFlag(packet_flag);
-    extra_output->SetUSTimeStamp(pts);
-  }
+  if (mv_buf)
+    PublishMotion(*extra_output, mv_buf, motion_bytes, pts, packet_flag,
+                  out_eof != 0);
 
 ENCODE_OUT:
   if (frame)
@@ -662,8 +774,15 @@ int MPPEncoder::Process(MppFrame frame, MppPacket &packet, MppBuffer &mv_buf) {
   MppCtx ctx = mpp_ctx->ctx;
   MppApi *mpi = mpp_ctx->mpi;
 
-  if (mv_buf)
-    RKMEDIA_LOGI("TODO move detection frome mpp encoder...\n");
+  if (mv_buf) {
+#ifdef RKMEDIA_MPP_HAS_MOTION_INFO
+    MppMeta meta = mpp_frame_get_meta(frame);
+    if (!meta || mpp_meta_set_buffer(meta, KEY_MOTION_INFO, mv_buf))
+      return -EIO;
+#else
+    return -ENOTSUP;
+#endif
+  }
 
   int ret = mpi->encode_put_frame(ctx, frame);
   if (ret) {

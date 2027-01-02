@@ -248,6 +248,11 @@ if(RKMPP AND RKMPP_ENCODER AND RKMPP_DECODER AND ENCODER AND DECODER
     # Match the private MPPEncoder class layout used by the codec.
     if(RKMPP_ENCODER_OSD)
       target_compile_definitions(rkmedia_test_mpp_adapter PRIVATE MPP_SUPPORT_HW_OSD)
+    endif()
+    if(RKMEDIA_MPP_HAS_MOTION_INFO)
+      target_compile_definitions(rkmedia_test_mpp_adapter PRIVATE RKMEDIA_MPP_HAS_MOTION_INFO)
+    endif()
+    if(RKMPP_ENCODER_OSD OR RKMEDIA_MPP_HAS_MOTION_INFO)
       foreach(symbol mpp_buffer_get_with_tag mpp_buffer_put_with_caller
                      mpp_buffer_get_fd_with_caller mpp_buffer_get_ptr_with_caller
                      mpp_buffer_get_size_with_caller)

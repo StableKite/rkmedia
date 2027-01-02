@@ -17,7 +17,8 @@
 using namespace easymedia;
 
 namespace {
-enum class Fail { None, Create, Split, Init, Timeout, Group, Put, Get, Empty, Size };
+enum class Fail { None, Create, Split, Init, Timeout, Group, Put, Get, Empty, Size,
+                  NoMotion, WrongMotion };
 Fail fail;
 MppApi api{};
 int created, initialized, destroyed, resets, groups, packets;
@@ -45,9 +46,26 @@ public:
   }
 };
 
+#ifdef RKMEDIA_MPP_HAS_MOTION_INFO
+bool check_motion;
+MppBuffer submitted_motion;
+size_t motion_size;
+#endif
+
 MPP_RET PutFrame(MppCtx ctx, MppFrame frame) {
   CHECK(ctx == &context && live && frame);
   ++submitted;
+#ifdef RKMEDIA_MPP_HAS_MOTION_INFO
+  if (check_motion) {
+    CHECK(!mpp_meta_get_buffer(mpp_frame_get_meta(frame), KEY_MOTION_INFO,
+                               &submitted_motion));
+    auto data = static_cast<uint8_t *>(mpp_buffer_get_ptr(submitted_motion));
+    CHECK(data && (motion_size == 64 || motion_size == 128));
+    for (size_t i = 0; i < motion_size; ++i)
+      CHECK(data[i] == 0);
+    data[0] = 17;
+  }
+#endif
   return fail == Fail::Put ? MPP_NOK : MPP_OK;
 }
 
@@ -57,6 +75,12 @@ MPP_RET GetPacket(MppCtx ctx, MppPacket *pkt) {
     return MPP_OK;
   CHECK(!mpp_packet_init(pkt, payload, sizeof(payload)));
   mpp_packet_set_pos(*pkt, payload + 2);
+#ifdef RKMEDIA_MPP_HAS_MOTION_INFO
+  if (check_motion && fail != Fail::NoMotion) {
+    auto buf = fail == Fail::WrongMotion ? &group : submitted_motion;
+    CHECK(!mpp_meta_set_buffer(mpp_packet_get_meta(*pkt), KEY_MOTION_INFO, buf));
+  }
+#endif
   mpp_packet_set_pts(*pkt, 4398046511175LL);
   if (fail == Fail::Size)
     mpp_packet_set_size(*pkt, 4);
@@ -162,15 +186,66 @@ void RoiMaps() {
   CHECK(b.back() == 0xaa && q.back() == 0xaa && q[192 * 3 + 1] == 0x79);
 }
 
-#ifdef MPP_SUPPORT_HW_OSD
-// Only the fake OSD group needs storage. Keep ordinary MPP buffers real.
-std::vector<uint8_t> osd_buffers[2];
-bool fail_osd, fail_mapping;
-std::vector<uint8_t> *OsdBuffer(MppBuffer b) {
-  for (auto &slot : osd_buffers)
+#if defined(MPP_SUPPORT_HW_OSD) || defined(RKMEDIA_MPP_HAS_MOTION_INFO)
+// Substitute storage only for OSD and the motion test. Other buffers are real.
+std::vector<uint8_t> test_buffers[2];
+bool fail_alloc, fail_mapping;
+std::vector<uint8_t> *TestBuffer(MppBuffer b) {
+  for (auto &slot : test_buffers)
     if (b == &slot)
       return &slot;
   return nullptr;
+}
+#endif
+
+#ifdef RKMEDIA_MPP_HAS_MOTION_INFO
+void MotionOutput() {
+  check_motion = true;
+  auto enc = std::make_shared<TestEncoder>();
+  CHECK(enc->Init());
+  const ImageInfo info = {PIX_FMT_NV12, 128, 64, 128, 64};
+  MediaConfig cfg = {};
+  cfg.type = Type::Video;
+  cfg.vid_cfg.image_cfg.image_info = info;
+  enc->SetConfig(cfg);
+  auto src = std::make_shared<ImageBuffer>(MediaBuffer::Alloc2(12288), info);
+  auto out = MediaBuffer::Alloc(16);
+  auto mv = MediaBuffer::Alloc(256);
+  auto tiny = MediaBuffer::Alloc(63);
+  const int count = submitted;
+  CHECK(enc->Process(src, out, src) == -EINVAL);
+  CHECK(enc->Process(src, out, out) == -EINVAL);
+  CHECK(enc->Process(src, out, tiny) == -ENOSPC);
+  mv->SetValidSize(257);
+  CHECK(enc->Process(src, out, mv) == -EINVAL);
+  mv->SetValidSize(0);
+  fail_mapping = true;
+  CHECK(enc->Process(src, out, mv) == -EIO);
+  fail_mapping = false;
+  CHECK(submitted == count);
+  auto data = static_cast<uint8_t *>(mv->GetPtr());
+  memset(data, 0x7d, 256);
+  for (auto mode : {Fail::Put, Fail::Get, Fail::NoMotion, Fail::WrongMotion}) {
+    fail = mode;
+    CHECK(enc->Process(src, out, mv) != 0 && !mv->IsValid());
+    CHECK(data[0] == 0x7d && data[255] == 0x7d);
+  }
+  fail = Fail::None;
+  CHECK(!enc->Process(src, out, mv));
+  CHECK(mv->GetValidSize() == motion_size && motion_size <= 128);
+  CHECK(mv->GetUSTimeStamp() == out->GetUSTimeStamp());
+  CHECK(data[0] == 17 && data[1] == 0 && data[motion_size - 1] == 0);
+  CHECK(data[motion_size] == 0x7d);
+  mv = std::make_shared<MediaBuffer>();
+  CHECK(!enc->Process(src, out, mv));
+  CHECK(mv->GetSize() == motion_size && mv->GetValidSize() == motion_size);
+  enc.reset();
+  out.reset();
+  CHECK(static_cast<uint8_t *>(mv->GetPtr())[0] == 17);
+  mv.reset();
+  CHECK(test_buffers[0].empty() && test_buffers[1].empty());
+  check_motion = false;
+  Balanced();
 }
 #endif
 
@@ -222,9 +297,9 @@ void Regions() {
   CHECK(enc.OsdRegionGet(&query) == -ENOSPC && dst[0] == 0xfa);
   osd.width = 32;
   data[0] = 0;
-  fail_osd = true;
+  fail_alloc = true;
   CHECK(enc.OsdRegionSet(&osd) == -ENOMEM);
-  fail_osd = false;
+  fail_alloc = false;
   fail_mapping = true;
   CHECK(enc.OsdRegionSet(&osd) == -EIO);
   fail_mapping = false;
@@ -406,7 +481,7 @@ void Configure(bool jpeg) {
 // shared object while resolving --wrap. Only expose the test wrappers.
 #pragma GCC visibility push(default)
 extern "C" {
-#ifdef MPP_SUPPORT_HW_OSD
+#if defined(MPP_SUPPORT_HW_OSD) || defined(RKMEDIA_MPP_HAS_MOTION_INFO)
 MPP_RET __real_mpp_buffer_get_with_tag(MppBufferGroup, MppBuffer *, size_t,
                                         const char *, const char *);
 MPP_RET __real_mpp_buffer_put_with_caller(MppBuffer, const char *);
@@ -417,13 +492,19 @@ size_t __real_mpp_buffer_get_size_with_caller(MppBuffer, const char *);
 MPP_RET __wrap_mpp_buffer_get_with_tag(MppBufferGroup g, MppBuffer *buf,
                                         size_t size, const char *tag,
                                         const char *caller) {
+#ifdef RKMEDIA_MPP_HAS_MOTION_INFO
+  if (check_motion && !g) {
+    motion_size = size;
+    size += 4096; // MPP may round capacities up to a page boundary.
+  } else
+#endif
   if (g != &group)
     return __real_mpp_buffer_get_with_tag(g, buf, size, tag, caller);
-  if (fail_osd)
+  if (fail_alloc)
     return MPP_NOK;
-  for (auto &slot : osd_buffers) {
+  for (auto &slot : test_buffers) {
     if (slot.empty()) {
-      slot.resize(size);
+      slot.assign(size, 0x7d);
       *buf = &slot;
       return MPP_OK;
     }
@@ -431,7 +512,7 @@ MPP_RET __wrap_mpp_buffer_get_with_tag(MppBufferGroup g, MppBuffer *buf,
   return MPP_NOK;
 }
 MPP_RET __wrap_mpp_buffer_put_with_caller(MppBuffer b, const char *caller) {
-  if (auto slot = OsdBuffer(b)) {
+  if (auto slot = TestBuffer(b)) {
     CHECK(!slot->empty());
     slot->clear();
     return MPP_OK;
@@ -439,15 +520,15 @@ MPP_RET __wrap_mpp_buffer_put_with_caller(MppBuffer b, const char *caller) {
   return __real_mpp_buffer_put_with_caller(b, caller);
 }
 int __wrap_mpp_buffer_get_fd_with_caller(MppBuffer b, const char *caller) {
-  return OsdBuffer(b) ? -1 : __real_mpp_buffer_get_fd_with_caller(b, caller);
+  return TestBuffer(b) ? -1 : __real_mpp_buffer_get_fd_with_caller(b, caller);
 }
 void *__wrap_mpp_buffer_get_ptr_with_caller(MppBuffer b, const char *caller) {
-  if (auto slot = OsdBuffer(b))
+  if (auto slot = TestBuffer(b))
     return fail_mapping ? nullptr : slot->data();
   return __real_mpp_buffer_get_ptr_with_caller(b, caller);
 }
 size_t __wrap_mpp_buffer_get_size_with_caller(MppBuffer b, const char *caller) {
-  if (auto slot = OsdBuffer(b))
+  if (auto slot = TestBuffer(b))
     return slot->size();
   return __real_mpp_buffer_get_size_with_caller(b, caller);
 }
@@ -555,9 +636,12 @@ int main() {
   Regions();
   Balanced();
 #ifdef MPP_SUPPORT_HW_OSD
-  CHECK(osd_buffers[0].empty() && osd_buffers[1].empty());
+  CHECK(test_buffers[0].empty() && test_buffers[1].empty());
 #endif
   Encode();
+#ifdef RKMEDIA_MPP_HAS_MOTION_INFO
+  MotionOutput();
+#endif
   Configure(false);
   Configure(true);
   expected_st = 9;

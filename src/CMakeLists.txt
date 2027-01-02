@@ -95,6 +95,13 @@ int main() { MppMetaKey k = KEY_MV_LIST; (void)k; return 0; }"
   if(RKMPP_ENCODER)
     check_cxx_source_compiles(
       "#include <rk_mpi.h>
+int main() { MppMetaKey k = KEY_MOTION_INFO; (void)k; return 0; }"
+      RKMEDIA_MPP_HAS_MOTION_INFO)
+    if(RKMEDIA_MPP_HAS_MOTION_INFO)
+      add_definitions(-DRKMEDIA_MPP_HAS_MOTION_INFO=1)
+    endif()
+    check_cxx_source_compiles(
+      "#include <rk_mpi.h>
 int main() { MppEncROICfg2 cfg = {}; cfg.roi_qp_en = 1;
   MppMetaKey key = KEY_ROI_DATA2; (void)key; (void)cfg; return 0; }"
       RKMEDIA_MPP_HAS_ROI2)
