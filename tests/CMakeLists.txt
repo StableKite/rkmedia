@@ -242,6 +242,9 @@ if(RKMEDIA_HARDWARE_TESTS AND RKMPP AND RKMPP_ENCODER AND RKMPP_DECODER AND ENCO
 endif()
 if(FFMPEG AND MUXER)
   rkmedia_test(muxer muxer.cc)
+  if(FLOW)
+    target_compile_definitions(rkmedia_test_muxer PRIVATE TEST_MUXER_FLOW)
+  endif()
   option(RKMEDIA_MUXER_INTEGRATION_TESTS "Decode recorded files using ffmpeg and ffprobe" OFF)
   if(RKMEDIA_MUXER_INTEGRATION_TESTS)
     if(CMAKE_VERSION VERSION_LESS 3.12)
@@ -251,7 +254,8 @@ if(FFMPEG AND MUXER)
       find_package(Python3 REQUIRED COMPONENTS Interpreter)
     endif()
     add_test(NAME muxer_files COMMAND "${Python3_EXECUTABLE}"
-      ${CMAKE_CURRENT_SOURCE_DIR}/muxer_files.py $<TARGET_FILE:rkmedia_test_muxer>)
+      ${CMAKE_CURRENT_SOURCE_DIR}/muxer_files.py $<TARGET_FILE:rkmedia_test_muxer>
+      $<BOOL:${FLOW}>)
     set_tests_properties(muxer_files PROPERTIES TIMEOUT 90)
     if(TARGET rkmedia_test_venc_mpp)
       add_test(NAME venc_mux COMMAND "${Python3_EXECUTABLE}"

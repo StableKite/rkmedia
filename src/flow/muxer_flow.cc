@@ -2,39 +2,38 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <algorithm>
 #include <inttypes.h>
-#include <sys/time.h>
+#include <sstream>
 
 #include "buffer.h"
 #include "codec.h"
 #include "flow.h"
 #include "muxer.h"
 #include "muxer_flow.h"
+#include "../parse_number.h"
 #include "utils.h"
-
-#include "fcntl.h"
-#include "stdint.h"
-#include "stdio.h"
-#include "unistd.h"
-
-#include <sstream>
 
 namespace easymedia {
 
 #if DEBUG_MUXER_OUTPUT_BUFFER
-static unsigned sg_buffer_size = 0;
-static int64_t sg_last_time = 0;
-static unsigned sg_buffer_count = 0;
+static thread_local unsigned sg_buffer_size = 0;
+static thread_local int64_t sg_last_time = 0;
+static thread_local unsigned sg_buffer_count = 0;
 #endif
 
 static int muxer_buffer_callback(void *handler, uint8_t *buf, int buf_size) {
   MuxerFlow *f = (MuxerFlow *)handler;
+  if (!f || !buf || buf_size <= 0)
+    return -EINVAL;
   auto media_buffer = MediaBuffer::Alloc(buf_size);
+  if (!media_buffer || !media_buffer->GetPtr())
+    return -ENOMEM;
   memcpy(media_buffer->GetPtr(), buf, buf_size);
-  f->GetInputSize();
   media_buffer->SetValidSize(buf_size);
   media_buffer->SetUSTimeStamp(easymedia::gettimeofday());
-  f->SetOutput(media_buffer, 0);
+  if (!f->SetOutput(media_buffer, 0))
+    return -EIO;
 #if DEBUG_MUXER_OUTPUT_BUFFER
   int64_t cur_time = easymedia::gettimeofday();
   sg_buffer_size += buf_size;
@@ -56,12 +55,9 @@ MuxerFlow::MuxerFlow(const char *param)
     : video_recorder(nullptr), video_in(false), audio_in(false),
       file_duration(-1), real_file_duration(-1), file_index(-1), last_ts(0),
       file_time_en(false), enable_streaming(true), file_name_cb(nullptr),
-      file_name_handle(nullptr), muxer_id(0), manual_split(false),
+      file_name_handle(nullptr), muxer_id(0),
       manual_split_record(false), manual_split_file_duration(0),
       pre_record_time(0), pre_record_cache_time(0)
-#if PRE_RECORD_DEBUG
-      , vid_buffer_size(0), aud_buffer_size(0)
-#endif
 {
   std::list<std::string> separate_list;
   std::map<std::string, std::string> params;
@@ -92,43 +88,27 @@ MuxerFlow::MuxerFlow(const char *param)
     RKMEDIA_LOGI("Muxer will use default prefix\n");
   }
 
-  std::string time_str = params[KEY_FILE_TIME];
-  if (!time_str.empty()) {
-    file_time_en = !!std::stoi(time_str);
-    RKMEDIA_LOGI("Muxer will record video end with time\n");
+  auto number = [&](const char *key, int &value, int minimum) {
+    auto it = params.find(key);
+    return it == params.end() || it->second.empty() ||
+           (ParseInt(it->second, value) && value >= minimum);
+  };
+  int with_time = 0, index = -1, duration = -1, pre = 0, cache = 0, id = 0;
+  if (!number(KEY_FILE_TIME, with_time, 0) || with_time > 1 ||
+      !number(KEY_FILE_INDEX, index, -1) ||
+      !number(KEY_FILE_DURATION, duration, -1) ||
+      !number(KEY_PRE_RECORD_TIME, pre, 0) ||
+      !number(KEY_PRE_RECORD_CACHE_TIME, cache, 0) ||
+      !number(KEY_MUXER_ID, id, 0)) {
+    SetError(-EINVAL);
+    return;
   }
-
-  std::string index_str = params[KEY_FILE_INDEX];
-  if (!index_str.empty()) {
-    file_index = std::stoi(index_str);
-    RKMEDIA_LOGI("Muxer will record video start with index %" PRId64 "\n",
-                 file_index);
-  }
-
-  std::string &duration_str = params[KEY_FILE_DURATION];
-  if (!duration_str.empty()) {
-    file_duration = std::stoi(duration_str);
-    RKMEDIA_LOGI("Muxer will save video file per %" PRId64 "sec\n",
-                 file_duration);
-  }
-
-  std::string &pre_record_time_str = params[KEY_PRE_RECORD_TIME];
-  if (!pre_record_time_str.empty()) {
-    pre_record_time = std::stoi(pre_record_time_str);
-    RKMEDIA_LOGI("Muxer: pre-record time %d(s)\n", pre_record_time);
-  }
-
-  std::string &pre_record_cache_time_str = params[KEY_PRE_RECORD_CACHE_TIME];
-  if (!pre_record_cache_time_str.empty()) {
-    pre_record_cache_time = std::stoi(pre_record_cache_time_str);
-    RKMEDIA_LOGI("Muxer: pre-record cache time %d(s)\n", pre_record_cache_time);
-  }
-
-  std::string &muxer_id_str = params[KEY_MUXER_ID];
-  if (!muxer_id_str.empty()) {
-    muxer_id = std::stoi(muxer_id_str);
-    RKMEDIA_LOGI("Muxer: muxer_id %d\n", muxer_id);
-  }
+  file_time_en = with_time != 0;
+  file_index = index;
+  file_duration = duration;
+  pre_record_time = pre;
+  pre_record_cache_time = cache;
+  muxer_id = id;
 
   output_format = params[KEY_OUTPUTDATATYPE];
   if (output_format.empty() && is_use_customio) {
@@ -177,17 +157,23 @@ MuxerFlow::MuxerFlow(const char *param)
   SlotMap sm;
   sm.input_slots.push_back(0);
   sm.input_slots.push_back(1);
+  // A control slot lets the worker finish queued audio and video before
+  // closing, including when a source has already stopped sending frames.
+  sm.input_slots.push_back(2);
   if (is_use_customio)
     sm.output_slots.push_back(0);
   sm.thread_model = Model::ASYNCCOMMON;
   sm.mode_when_full = InputMode::DROPFRONT;
   sm.input_maxcachenum.push_back(10);
   sm.input_maxcachenum.push_back(20);
+  sm.input_maxcachenum.push_back(21);
+  sm.fetch_block.push_back(false);
   sm.fetch_block.push_back(false);
   sm.fetch_block.push_back(false);
   sm.process = save_buffer;
 
   if (!InstallSlotMap(sm, "MuxerFlow", 0)) {
+    SetError(-EINVAL);
     RKMEDIA_LOGI("Fail to InstallSlotMap for MuxerFlow\n");
     return;
   }
@@ -195,7 +181,18 @@ MuxerFlow::MuxerFlow(const char *param)
 }
 
 MuxerFlow::~MuxerFlow() {
+  // StreamStop followed by Disable must not discard the final packets.
+  // Joining happens after releasing the queue lock, including if a callback
+  // queries the flow during trailer output.
+  {
+    AutoLockMutex guard(cond_mtx);
+    while (IsEnable() && v_input.size() > 2 &&
+           !v_input[2].cached_buffers.empty())
+      cond_mtx.wait();
+  }
   StopAllThread();
+  if (!enable_streaming)
+    StopStream();
   video_recorder = nullptr;
   video_extra = nullptr;
   vid_cached_buffers.clear();
@@ -217,7 +214,7 @@ std::shared_ptr<VideoRecorder> MuxerFlow::NewRecorder(const char *path) {
     vrecorder = std::make_shared<VideoRecorder>(param.c_str(), this, path, 0);
   }
 
-  if (!vrecorder) {
+  if (!vrecorder || !vrecorder->Ready()) {
     RKMEDIA_LOGI("Create video recoder failed, path:[%s]\n", path);
     return nullptr;
   } else {
@@ -230,34 +227,36 @@ std::shared_ptr<VideoRecorder> MuxerFlow::NewRecorder(const char *path) {
 std::string MuxerFlow::GenFilePath() {
   std::ostringstream ostr;
 
-  if (file_name_cb) {
-    char new_name[MUXER_FLOW_FILE_NAME_LEN] = {0};
-    int ret = (*file_name_cb)(file_name_handle, new_name, muxer_id);
-    if (!ret) {
-      // callback sucess!
-      return std::string(new_name);
-    } else {
-      RKMEDIA_LOGE("%s: file name callback error!\n", __func__);
+  std::string path, prefix;
+  GET_FILE_NAMES_CB callback;
+  void *handle;
+  {
+    std::lock_guard<std::mutex> lock(settings_mutex);
+    path = file_path;
+    prefix = file_prefix;
+    callback = file_name_cb;
+    handle = file_name_handle;
+  }
+  if (callback) {
+    char name[MUXER_FLOW_FILE_NAME_LEN] = {};
+    if (callback(handle, name, muxer_id) || !*name ||
+        !memchr(name, '\0', sizeof(name))) {
+      RKMEDIA_LOGE("Invalid muxer file name callback result\n");
+      return {};
     }
+    return name;
   }
-
-  // if user special a file path then use it.
-  if (!file_path.empty() && file_prefix.empty()) {
-    return file_path;
-  }
-
-  if (!file_path.empty()) {
-    ostr << file_path;
-    ostr << "/";
-  }
-
-  if (!file_prefix.empty()) {
-    ostr << file_prefix;
-  }
+  if (!path.empty() && prefix.empty() && file_index < 0 && !file_time_en)
+    return path;
+  if (!path.empty())
+    ostr << path << "/";
+  ostr << prefix;
 
   if (file_time_en) {
     time_t t = time(NULL);
-    struct tm tm = *localtime(&t);
+    struct tm tm = {};
+    if (!localtime_r(&t, &tm))
+      return {};
     char time_str[128] = {0};
 
     snprintf(time_str, 128, "_%d%02d%02d%02d%02d%02d", tm.tm_year + 1900,
@@ -266,12 +265,13 @@ std::string MuxerFlow::GenFilePath() {
     ostr << time_str;
   }
 
-  if (file_index > 0) {
+  if (file_index >= 0) {
     ostr << "_" << file_index;
-    file_index++;
+    if (file_index < INT64_MAX)
+      ++file_index;
   }
 
-  ostr << ".mp4";
+  ostr << (output_format == "mpegts" ? ".ts" : ".mp4");
 
   return ostr.str();
 }
@@ -288,7 +288,8 @@ int MuxerFlow::GetVideoExtradata(std::shared_ptr<MediaBuffer> vid_buffer) {
 
   if (extra_ptr && (extra_size > 0)) {
     video_extra = MediaBuffer::Alloc(extra_size);
-    if (!video_extra) {
+    if (!video_extra || !video_extra->GetPtr()) {
+      video_extra.reset();
       LOG_NO_MEMORY();
       return -1;
     }
@@ -311,14 +312,14 @@ int MuxerFlow::Control(unsigned long int request, ...) {
     StartStream();
   } break;
   case S_STOP_SRTEAM: {
-    enable_streaming = false;
+    RequestStop();
   } break;
   case S_MANUAL_SPLIT_STREAM: {
     int duration = va_arg(vl, int);
+    AutoLockMutex guard(cond_mtx);
     if (duration > 0 && enable_streaming) {
       RKMEDIA_LOGI("Muxer: manual split file duration = %d\n", duration);
-      manual_split_file_duration = duration;
-      manual_split = true;
+      split_request = duration;
     }
   } break;
   case G_MUXER_GET_STATUS: {
@@ -333,22 +334,23 @@ int MuxerFlow::Control(unsigned long int request, ...) {
       file_duration = duration;
   } break;
   case S_MUXER_FILE_PATH: {
+    std::lock_guard<std::mutex> lock(settings_mutex);
     const char *path = va_arg(vl, const char *);
     RKMEDIA_LOGI("Muxer:: file_path is %s\n", path ? path : "(null)");
     if (path && *path)
       file_path = path;
   } break;
   case S_MUXER_FILE_PREFIX: {
+    std::lock_guard<std::mutex> lock(settings_mutex);
     const char *prefix = va_arg(vl, const char *);
     RKMEDIA_LOGI("Muxer:: file_prefix is %s\n", prefix ? prefix : "(null)");
     if (prefix && *prefix)
       file_prefix = prefix;
   } break;
   case S_MUXER_FILE_NAME_CB: {
+    std::lock_guard<std::mutex> lock(settings_mutex);
     file_name_cb = va_arg(vl, GET_FILE_NAMES_CB);
     file_name_handle = va_arg(vl, void *);
-    RKMEDIA_LOGI("Muxer:: file_name_cb is %p, file_name_handle is %p\n",
-                 file_name_cb, file_name_handle);
   } break;
   default:
     ret = -1;
@@ -360,7 +362,12 @@ int MuxerFlow::Control(unsigned long int request, ...) {
 }
 
 void MuxerFlow::StartStream() {
-  if (!enable_streaming.exchange(true)) {
+  {
+    AutoLockMutex guard(cond_mtx);
+    if (enable_streaming.exchange(true))
+      return;
+  }
+  {
     MuxerEvent muxer_event;
     memset(&muxer_event, 0, sizeof(MuxerEvent));
     muxer_event.type = MUX_EVENT_STREAM_START;
@@ -368,10 +375,31 @@ void MuxerFlow::StartStream() {
   }
 }
 
+void MuxerFlow::RequestStop() {
+  AutoLockMutex guard(cond_mtx);
+  if (!enable_streaming.exchange(false) || !IsEnable())
+    return;
+  split_request = 0;
+  // ASYNCCOMMON consumes at most one element per slot in each iteration.
+  // Position this marker after all current input, without taking space from
+  // either media queue. Repeated stops at the same position coalesce.
+  const auto rounds = std::max(v_input[0].cached_buffers.size(),
+                               v_input[1].cached_buffers.size());
+  auto &control = v_input[2].cached_buffers;
+  if (control.size() <= rounds)
+    control.resize(rounds + 1);
+  control[rounds] = stop_marker;
+  cond_mtx.notify();
+}
+
+bool MuxerFlow::Recording() {
+  AutoLockMutex guard(cond_mtx);
+  return enable_streaming || !v_input[2].cached_buffers.empty();
+}
+
 void MuxerFlow::StopStream() {
   if (video_recorder) {
     video_recorder.reset();
-    video_recorder = nullptr;
     video_extra = nullptr;
 
     // Send Stream Stop event
@@ -383,10 +411,11 @@ void MuxerFlow::StopStream() {
     }
   }
 
-  manual_split = false;
   manual_split_record = false;
   vid_cached_buffers.clear();
   aud_cached_buffers.clear();
+  AutoLockMutex guard(cond_mtx);
+  cond_mtx.notify();
 }
 
 void MuxerFlow::CheckRecordEnd(int64_t duration_us,
@@ -400,13 +429,15 @@ void MuxerFlow::CheckRecordEnd(int64_t duration_us,
   if (!(vid_buffer->GetUserFlag() & MediaBuffer::kIntra))
     return;
 
-  if (vid_buffer->GetUSTimeStamp() - last_ts >= duration_us * 1000000) {
-    real_file_duration = (vid_buffer->GetUSTimeStamp() - last_ts) / 1000;
+  const int64_t current = vid_buffer->GetUSTimeStamp();
+  if (current < last_ts)
+    return;
+  const uint64_t elapsed = uint64_t(current) - uint64_t(last_ts);
+  if (elapsed >= uint64_t(duration_us) * 1000000) {
+    real_file_duration = std::min<uint64_t>(INT_MAX, elapsed / 1000);
     video_recorder.reset();
-    video_recorder = nullptr;
     video_extra = nullptr;
 
-    manual_split = false;
     manual_split_record = false;
   }
 }
@@ -414,251 +445,138 @@ void MuxerFlow::CheckRecordEnd(int64_t duration_us,
 void MuxerFlow::ManualSplit() {
   if (video_recorder) {
     video_recorder.reset();
-    video_recorder = nullptr;
     video_extra = nullptr;
   }
 
-  manual_split = false;
   manual_split_record = true;
 }
 
-void MuxerFlow::DequePushBack(std::deque<std::shared_ptr<MediaBuffer>> *deque,
-                              std::shared_ptr<MediaBuffer> buffer,
-                              bool is_video) {
-  if (deque->size() > 2) {
-    auto front = deque->front();
-    auto back = deque->back();
-    if (back->GetUSTimeStamp() - front->GetUSTimeStamp() >=
-        pre_record_cache_time * 1000000) {
-      deque->pop_front();
-      deque->push_back(buffer);
-      // deque->shrink_to_fit();
-
-      if (is_video) {
-#if PRE_RECORD_DEBUG
-        vid_buffer_size += buffer->GetValidSize() - front->GetValidSize();
-        printf("video0: buffer cnt: %zu, vid_buffer_size: %zu\n", deque->size(),
-               vid_buffer_size);
-#endif
-      } else {
-#if PRE_RECORD_DEBUG
-        aud_buffer_size += buffer->GetValidSize() - front->GetValidSize();
-        printf("audio0: buffer cnt: %zu, aud_buffer_size: %zu\n", deque->size(),
-               aud_buffer_size);
-#endif
-      }
-
-      return;
-    }
-  }
-
-  deque->push_back(buffer);
-
-  if (is_video) {
-#if PRE_RECORD_DEBUG
-    vid_buffer_size += buffer->GetValidSize();
-    printf("video1: buffer cnt: %zu, vid_buffer_size: %zu\n", deque->size(),
-           vid_buffer_size);
-#endif
-  } else {
-#if PRE_RECORD_DEBUG
-    aud_buffer_size += buffer->GetValidSize();
-    printf("audio1: buffer cnt: %zu, aud_buffer_size: %zu\n", deque->size(),
-           aud_buffer_size);
-#endif
-  }
+void MuxerFlow::Cache(std::deque<std::shared_ptr<MediaBuffer>> &frames,
+                      const std::shared_ptr<MediaBuffer> &buffer) {
+  const int64_t now = buffer->GetUSTimeStamp();
+  if (!frames.empty() && now <= frames.back()->GetUSTimeStamp())
+    frames.clear();
+  const auto span = uint64_t(pre_record_cache_time) * 1000000;
+  while (!frames.empty() &&
+         uint64_t(now) - uint64_t(frames.front()->GetUSTimeStamp()) >= span)
+    frames.pop_front();
+  frames.push_back(buffer);
 }
 
-void MuxerFlow::PreRecordWrite() {
-  int64_t seek_time = 0;
-  int size = 0, seek_frames = 0, pre_record_frames = 0;
-  bool pre_record;
-
-  if (video_recorder == nullptr)
-    return;
-
-  pre_record = manual_split_record && (pre_record_time > 0) &&
-               (pre_record_cache_time >= pre_record_time);
-  if (!pre_record)
-    return;
-
-  // write pre-record video buffers
-  pre_record_frames = pre_record_time * vid_enc_config.vid_cfg.frame_rate;
-  size = vid_cached_buffers.size();
-  if (size < pre_record_frames) {
-    RKMEDIA_LOGI(
-        "%s: video cached buffer not enough(%d), pre_record_frames = %d\n",
-        __func__, size, pre_record_frames);
-    return;
-  }
-
-  int first_frame_index = size - pre_record_frames;
-  int i = first_frame_index;
-  auto first_frame = vid_cached_buffers.at(i);
-  if (!(first_frame->GetUserFlag() & MediaBuffer::kIntra)) {
-    // look forward for find I frame
-    for (int j = (i - 1); j >= 0; j--) {
-      auto tmp_frame = vid_cached_buffers.at(j);
-      if ((tmp_frame->GetUserFlag() & MediaBuffer::kIntra)) {
-        i = j;
-        seek_time = (j - first_frame_index) * 1000000 /
-                    vid_enc_config.vid_cfg.frame_rate;
-        break;
-      }
-    }
-
-    if (i == first_frame_index) {
-      // look back for find I frame
-      for (int j = (i + 1); j < size; j++) {
-        auto tmp_frame = vid_cached_buffers.at(j);
-        if ((tmp_frame->GetUserFlag() & MediaBuffer::kIntra)) {
-          i = j;
-          seek_time = (j - first_frame_index) * 1000000 /
-                      vid_enc_config.vid_cfg.frame_rate;
-          break;
-        }
-      }
-
-      // not find I frame
-      if (i == first_frame_index) {
-        RKMEDIA_LOGI("%s: not find I frame\n", __func__);
-        return;
-      }
-    }
-  }
-
-  RKMEDIA_LOGD("%s:\n", __func__);
-  RKMEDIA_LOGD("\t video pre_record_frames: %d\n", pre_record_frames);
-  RKMEDIA_LOGD("\t video_cached_buffers.size(): %d\n", size);
-  RKMEDIA_LOGD("\t first_frame_index = %d\n", first_frame_index);
-  RKMEDIA_LOGD("\t I frame index = %d\n", i);
-  RKMEDIA_LOGD("\t seek_time = %" PRId64 "\n", seek_time);
-
-  if (!video_extra) {
-    if (GetVideoExtradata(vid_cached_buffers.at(i))) {
-      RKMEDIA_LOGI("%s: Intra Frame without sps pps\n", __func__);
-      return;
-    }
-  }
-
-  last_ts = vid_cached_buffers.at(i)->GetUSTimeStamp();
-  for (; i < size; i++) {
-    if (!video_recorder->Write(this, vid_cached_buffers.at(i))) {
-      RKMEDIA_LOGI("%s: write video pre-record buffers failed\n", __func__);
-      video_extra = nullptr;
-      return;
-    }
-  }
-
-  // write pre-record audio buffers
-  SampleInfo *sample_info = &(aud_enc_config.aud_cfg.sample_info);
-  pre_record_frames =
-      (pre_record_time * sample_info->sample_rate) / sample_info->nb_samples;
-  size = aud_cached_buffers.size();
-  seek_frames = (seek_time * sample_info->sample_rate) /
-                sample_info->nb_samples / 1000000;
-  i = size - pre_record_frames + seek_frames;
-
-  if (size < pre_record_frames) {
-    RKMEDIA_LOGI(
-        "%s: audio cached buffer not enough(%d), pre_record_frames = %d\n",
-        __func__, size, pre_record_frames);
-    return;
-  }
-
-  RKMEDIA_LOGD("%s:\n", __func__);
-  RKMEDIA_LOGD("\t audio pre_record_frames: %d\n", pre_record_frames);
-  RKMEDIA_LOGD("\t audio_cached_buffers.size(): %d\n", size);
-  RKMEDIA_LOGD("\t audio seek_frames: %d\n", seek_frames);
-  RKMEDIA_LOGD("\t first audio frame index = %d\n", i);
-
-  for (; i < size; i++) {
-    if (!video_recorder->Write(this, aud_cached_buffers.at(i))) {
-      RKMEDIA_LOGI("%s: write audio pre-record buffers failed\n", __func__);
-      return;
-    }
-  }
-}
-
-bool save_buffer(Flow *f, MediaBufferVector &input_vector) {
-  MuxerFlow *flow = static_cast<MuxerFlow *>(f);
-  auto &&recorder = flow->video_recorder;
-  int64_t duration_us;
-  auto &vid_buffer = input_vector[0];
-  auto &aud_buffer = input_vector[1];
-
-  if (!flow->enable_streaming) {
-    flow->StopStream();
+bool MuxerFlow::PreRecordWrite(int64_t timestamp) {
+  if (!manual_split_record || !video_in || !pre_record_time ||
+      pre_record_cache_time < pre_record_time || vid_cached_buffers.empty())
     return true;
+
+  // Choose the closest preceding keyframe, or the first available one
+  // inside the requested window. Timestamps also work with variable FPS.
+  const auto window = uint64_t(pre_record_time) * 1000000;
+  const auto span = uint64_t(pre_record_cache_time) * 1000000;
+  auto first = vid_cached_buffers.end();
+  for (auto it = vid_cached_buffers.begin(); it != vid_cached_buffers.end(); ++it) {
+    const auto &frame = *it;
+    const auto pts = frame->GetUSTimeStamp();
+    if (pts >= timestamp)
+      break;
+    const uint64_t age = uint64_t(timestamp) - uint64_t(pts);
+    if (age > span || !(frame->GetUserFlag() & MediaBuffer::kIntra))
+      continue;
+    if (age >= window || first == vid_cached_buffers.end())
+      first = it;
+    if (age <= window)
+      break;
   }
+  if (first == vid_cached_buffers.end() || GetVideoExtradata(*first) ||
+      !video_extra)
+    return true;
 
-  if (flow->manual_split)
-    flow->ManualSplit();
-
-  if (flow->manual_split_record)
-    duration_us = flow->manual_split_file_duration;
-  else
-    duration_us = flow->file_duration;
-
-  if (flow->pre_record_time > 0 &&
-      flow->pre_record_cache_time >= flow->pre_record_time) {
-    if (flow->audio_in && aud_buffer != nullptr)
-      flow->DequePushBack(&(flow->aud_cached_buffers), aud_buffer, false);
-
-    if (flow->video_in && vid_buffer != nullptr)
-      flow->DequePushBack(&(flow->vid_cached_buffers), vid_buffer, true);
+  last_ts = (*first)->GetUSTimeStamp();
+  auto audio = aud_cached_buffers.begin();
+  while (audio != aud_cached_buffers.end() && (*audio)->GetUSTimeStamp() < last_ts)
+    ++audio;
+  for (auto it = first; it != vid_cached_buffers.end(); ++it) {
+    if ((*it)->GetUSTimeStamp() >= timestamp)
+      break;
+    if (!video_recorder->Write(this, *it))
+      return false;
+    auto next = it + 1;
+    const int64_t end = next == vid_cached_buffers.end()
+                            ? timestamp
+                            : std::min(timestamp, (*next)->GetUSTimeStamp());
+    while (audio != aud_cached_buffers.end() && (*audio)->GetUSTimeStamp() < end) {
+      if (!video_recorder->Write(this, *audio++))
+        return false;
+    }
   }
+  return true;
+}
 
-  flow->CheckRecordEnd(duration_us, vid_buffer);
+bool save_buffer(Flow *f, MediaBufferVector &input) {
+  auto *flow = static_cast<MuxerFlow *>(f);
+  if (input[2] == flow->stop_marker)
+    flow->StopStream();
 
-  if (recorder == nullptr) {
-    recorder = flow->NewRecorder(flow->GenFilePath().c_str());
+  const auto &video = input[0];
+  const auto &audio = input[1];
+  if (!video && !audio)
+    return true;
+  if (!flow->Recording())
+    return true;
+
+  auto &recorder = flow->video_recorder;
+  const auto fail = [&]() {
+    recorder.reset();
+    flow->video_extra.reset();
+    flow->enable_streaming = false;
+    flow->manual_split_record = false;
+    flow->split_request = 0;
+    return false;
+  };
+  if (video) {
+    const int duration = flow->split_request.exchange(0);
+    if (duration > 0) {
+      flow->manual_split_file_duration = duration;
+      flow->ManualSplit();
+    }
+  }
+  const int64_t duration = flow->manual_split_record
+                               ? flow->manual_split_file_duration
+                               : flow->file_duration.load();
+  flow->CheckRecordEnd(duration, video);
+  if (!recorder) {
+    const auto name = flow->GenFilePath();
+    if (name.empty() && !flow->is_use_customio) {
+      MuxerEvent event = {};
+      event.type = MUX_EVENT_ERR_CREATE_FILE_FAIL;
+      event.value = -EINVAL;
+      flow->DispatchEvent(&event);
+      return fail();
+    }
+    recorder = flow->NewRecorder(name.c_str());
     flow->last_ts = 0;
     flow->real_file_duration = 0;
-    if (recorder == nullptr) {
-      flow->enable_streaming = false;
-      flow->manual_split = false;
-      flow->manual_split_record = false;
-    } else {
-      flow->PreRecordWrite();
-    }
+    if (!recorder || (video && !flow->PreRecordWrite(video->GetUSTimeStamp())))
+      return fail();
   }
 
-  // process audio stream here
-  do {
-    if (!flow->audio_in || aud_buffer == nullptr)
-      break;
-
-    if (!recorder->Write(flow, aud_buffer)) {
-      recorder.reset();
-      flow->enable_streaming = false;
-      flow->manual_split_record = false;
-      return true;
-    }
-  } while (0);
-
-  // process video stream here
-  do {
-    if (!flow->video_in || vid_buffer == nullptr)
-      break;
-
-    if (!flow->video_extra &&
-        (vid_buffer->GetUserFlag() & MediaBuffer::kIntra)) {
-      if (flow->GetVideoExtradata(vid_buffer))
-        break;
-    }
-
-    if (!recorder->Write(flow, vid_buffer)) {
-      recorder.reset();
-      flow->enable_streaming = false;
-      flow->manual_split_record = false;
-      return true;
-    }
-
-    if (flow->last_ts == 0 || vid_buffer->GetUSTimeStamp() < flow->last_ts) {
-      flow->last_ts = vid_buffer->GetUSTimeStamp();
-    }
-  } while (0);
+  // Write the current packet only once, after replaying earlier packets.
+  if (flow->video_in && video) {
+    if (!flow->video_extra && (video->GetUserFlag() & MediaBuffer::kIntra) &&
+        flow->GetVideoExtradata(video))
+      return fail();
+    if (!recorder->Write(flow, video))
+      return fail();
+    if (!flow->last_ts || video->GetUSTimeStamp() < flow->last_ts)
+      flow->last_ts = video->GetUSTimeStamp();
+  }
+  if (flow->audio_in && audio && !recorder->Write(flow, audio))
+    return fail();
+  if (flow->pre_record_time && flow->pre_record_cache_time >= flow->pre_record_time) {
+    if (flow->video_in && video)
+      flow->Cache(flow->vid_cached_buffers, video);
+    if (flow->audio_in && audio)
+      flow->Cache(flow->aud_cached_buffers, audio);
+  }
   return true;
 }
 
@@ -676,25 +594,26 @@ VideoRecorder::VideoRecorder(const char *param, Flow *f, const char *rpath,
     ProcessEvent(MUX_EVENT_ERR_CREATE_FILE_FAIL, -1);
     return;
   }
-  if (customio)
-    muxer->SetWriteCallback(muxer_flow, &muxer_buffer_callback);
+  if (customio && !muxer->SetWriteCallback(muxer_flow, &muxer_buffer_callback)) {
+    muxer.reset();
+    ProcessEvent(MUX_EVENT_ERR_CREATE_FILE_FAIL, -1);
+    return;
+  }
 
   MuxerFlow *muxer_flow_ptr = static_cast<MuxerFlow *>(muxer_flow);
   if (muxer_flow_ptr->manual_split_record)
     ProcessEvent(MUX_EVENT_FILE_BEGIN,
                  (int)muxer_flow_ptr->manual_split_file_duration);
   else
-    ProcessEvent(MUX_EVENT_FILE_BEGIN, (int)muxer_flow_ptr->file_duration);
+    ProcessEvent(MUX_EVENT_FILE_BEGIN, (int)muxer_flow_ptr->file_duration.load());
 }
 
 VideoRecorder::~VideoRecorder() {
   if (!muxer || !muxer_flow)
     return;
   if (vid_stream_id != -1) {
-    auto buffer = easymedia::MediaBuffer::Alloc(1);
-    buffer->SetEOF(true);
-    buffer->SetValidSize(0);
-    muxer->Write(buffer, vid_stream_id);
+    if (!muxer->Write(nullptr, vid_stream_id))
+      ProcessEvent(MUX_EVENT_ERR_WRITE_FILE_FAIL, -1);
   }
 
   MuxerFlow *muxer_flow_ptr = static_cast<MuxerFlow *>(muxer_flow);
@@ -737,6 +656,7 @@ bool VideoRecorder::Write(MuxerFlow *f, std::shared_ptr<MediaBuffer> buffer) {
                                vid_stream_id)) {
       RKMEDIA_LOGE("NewMuxerStream failed for video\n");
       ProcessEvent(MUX_EVENT_ERR_CREATE_FILE_FAIL, -1);
+      return false;
     } else {
       RKMEDIA_LOGI("Video: create video stream finished!\n");
     }
@@ -746,6 +666,8 @@ bool VideoRecorder::Write(MuxerFlow *f, std::shared_ptr<MediaBuffer> buffer) {
                                  aud_stream_id)) {
         RKMEDIA_LOGE("NewMuxerStream failed for audio\n");
         ProcessEvent(MUX_EVENT_ERR_CREATE_FILE_FAIL, -2);
+        ClearStream();
+        return false;
       } else {
         RKMEDIA_LOGI("Audio: create audio stream finished!\n");
       }

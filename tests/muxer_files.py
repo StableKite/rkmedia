@@ -65,6 +65,24 @@ def main(exe, work):
                "-f", codec, str(video))
         pixels = decode(video, "video")
         require(len(pixels) == 160 * 96 * 3 // 2, video)
+        if codec == "h264" and sys.argv[2:] == ["1"]:
+            for mode in ("stop", "split", "queued"):
+                folder = work / mode
+                folder.mkdir()
+                subprocess.run([exe, mode, str(video), str(folder)], check=True)
+                expected = [6, 6] if mode == "split" else [8]
+                recordings = sorted(folder.glob("*.mp4"))
+                require(len(recordings) == len(expected), recordings)
+                for path, frames in zip(recordings, expected):
+                    require(decode(path, "video") == pixels * frames, path)
+                    packets = json.loads(subprocess.check_output([
+                        "ffprobe", "-v", "error", "-show_packets",
+                        "-of", "json", str(path)]))["packets"]
+                    times = [float(p["pts_time"]) for p in packets]
+                    require(len(times) == frames and all(
+                        abs(t - times[0] - i / 4) < 1e-5
+                        for i, t in enumerate(times)), times)
+                    print(mode, path.name, frames, "frames at 4 fps")
         for mode in ("file", "callback"):
             for fmt in ("mp4", "mpegts"):
                 recording = work / (codec + "-" + mode + "." + fmt)

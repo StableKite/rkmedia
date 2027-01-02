@@ -2,6 +2,12 @@
 #include "buffer.h"
 #include "check.h"
 #include "codec.h"
+#ifdef TEST_MUXER_FLOW
+#include "flow.h"
+#include <atomic>
+#include <chrono>
+#include <thread>
+#endif
 
 #include <cstring>
 #include <fstream>
@@ -169,7 +175,94 @@ static void Record(char **args) {
   }
 }
 
+#ifdef TEST_MUXER_FLOW
+static void WaitUntilEmpty(const std::shared_ptr<Flow> &flow) {
+  for (int i = 0; i < 3000 && !flow->IsAllBuffEmpty(); ++i)
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  CHECK(flow->IsAllBuffEmpty());
+}
+
+struct RecordingState {
+  std::atomic<int> stopped{0};
+  std::atomic<bool> began{false};
+  std::atomic<bool> ready{false};
+};
+
+static void RecordFlow(const char *packet, const char *path, const std::string &mode) {
+  RecordingState state;
+  const bool queued = mode == "queued";
+  state.ready = !queued;
+  const std::string outer = std::string("name=muxer_flow\noutput_data_type=mp4\n"
+      "pre_record_time=1\npre_record_cache_time=2\nfile_index=1\n"
+      "file_prefix=clip\npath=") + path + "\n";
+  const std::string video =
+      "input_data_type=image:nv12\noutput_data_type=video:h264\n"
+      "width=160\nheight=96\nvirtual_width=160\nvirtual_height=96\n"
+      "framerate=4/1\nframerate_in=4/1\nbitrate=500000\nprofile=100\nlevel=40\n";
+  auto args = JoinFlowParam(outer, 1, video);
+  for (auto invalid : {"pre_record_time=-1", "file_duration=bad",
+                       "file_time=2", "muxer_id=4294967296",
+                       "pre_record_cache_time=bad", "file_index=NaN"}) {
+    auto params = JoinFlowParam(std::string("name=muxer_flow\n") + invalid + "\n",
+                                1, video);
+    CHECK(!REFLECTOR(Flow)::Create<Flow>("muxer_flow", params.c_str()));
+  }
+  auto flow = REFLECTOR(Flow)::Create<Flow>("muxer_flow", args.c_str());
+  CHECK(flow);
+  flow->SetEventCallBack(&state, [](void *user, void *data) {
+    auto &recording = *static_cast<RecordingState *>(user);
+    auto event = static_cast<MuxerEvent *>(data);
+    CHECK(event->type != MUX_EVENT_ERR_CREATE_FILE_FAIL);
+    CHECK(event->type != MUX_EVENT_ERR_WRITE_FILE_FAIL);
+    if (event->type == MUX_EVENT_FILE_BEGIN) {
+      recording.began = true;
+      while (!recording.ready)
+        std::this_thread::yield();
+    }
+    if (event->type == MUX_EVENT_STREAM_STOP)
+      ++recording.stopped;
+  });
+  std::thread settings([&] {
+    for (int i = 0; i < 128; ++i) {
+      CHECK(!flow->Control(S_MUXER_FILE_DURATION, 40 + i));
+      CHECK(!flow->Control(S_MUXER_FILE_PATH, path));
+      CHECK(!flow->Control(S_MUXER_FILE_PREFIX, "clip"));
+    }
+  });
+  for (int i = 0; i < 8; ++i) {
+    if (mode == "split" && i == 6)
+      CHECK(!flow->Control(S_MANUAL_SPLIT_STREAM, 4));
+    auto frame = Load(packet, 0);
+    frame->SetType(Type::Video);
+    frame->SetUserFlag(MediaBuffer::kIntra);
+    frame->SetUSTimeStamp(10000000000LL + i * 250000);
+    flow->SendInput(frame, 0);
+    if (queued && !i) {
+      for (int j = 0; j < 3000 && !state.began; ++j)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      CHECK(state.began);
+    }
+    if (!queued)
+      WaitUntilEmpty(flow);
+  }
+  settings.join();
+  CHECK(!flow->Control(S_STOP_SRTEAM));
+  CHECK(!flow->Control(S_STOP_SRTEAM));
+  state.ready = true;
+  if (!queued)
+    WaitUntilEmpty(flow);
+  flow.reset();
+  CHECK(state.stopped == 1);
+}
+#endif
+
 int main(int argc, char **argv) {
+#ifdef TEST_MUXER_FLOW
+  if (argc == 4) {
+    RecordFlow(argv[2], argv[3], argv[1]);
+    return 0;
+  }
+#endif
   if (argc == 1)
     State();
   else {

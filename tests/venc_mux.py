@@ -44,6 +44,7 @@ def check(recording):
 
 if __name__ == '__main__':
     with tempfile.TemporaryDirectory() as tmp:
-        path = Path(tmp) / 'frames.mp4'
-        subprocess.run([sys.argv[1], str(path)], check=True)
-        check(path)
+        for mode, flags in [('single', []), ('callback', ['--callback'])]:
+            path = Path(tmp) / (mode + '.mp4')
+            subprocess.run([sys.argv[1], str(path), *flags], check=True)
+            check(path)

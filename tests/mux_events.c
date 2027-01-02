@@ -28,6 +28,20 @@ int main(void) {
   CHECK(RK_MPI_MUXER_EnableChn(0, &attr) == -RK_ERR_MUXER_ILLEGAL_PARAM);
   char path[] = "/dev/null";
   attr.pcOutputFile = path;
+  MUXER_CHN_ATTR_S invalid = attr;
+  invalid.stVideoStreamParam.u16Fps = 0;
+  CHECK(RK_MPI_MUXER_EnableChn(0, &invalid) == -RK_ERR_MUXER_ILLEGAL_PARAM);
+  invalid = attr;
+  invalid.stAudioStreamParam.u32Channels = 1;
+  CHECK(RK_MPI_MUXER_EnableChn(0, &invalid) == -RK_ERR_MUXER_ILLEGAL_PARAM);
+  invalid = attr;
+  invalid.stVideoStreamParam.enCodecType = RK_CODEC_TYPE_AAC;
+  CHECK(RK_MPI_MUXER_EnableChn(0, &invalid) == -RK_ERR_MUXER_ILLEGAL_PARAM);
+  MUXER_MANUAL_SPLIT_ATTR_S split = {0};
+  split.enManualType = MUXER_PRE_MANUAL_SPLIT;
+  CHECK(RK_MPI_MUXER_ManualSplit(0, &split) == -RK_ERR_MUXER_ILLEGAL_PARAM);
+  split.stPreSplitAttr.u32DurationSec = (RK_U32)-1;
+  CHECK(RK_MPI_MUXER_ManualSplit(0, &split) == -RK_ERR_MUXER_ILLEGAL_PARAM);
   for (int i = 0; i < 3; ++i) {
     int starts = 0;
     CHECK(!RK_MPI_MUXER_EnableChn(0, &attr));

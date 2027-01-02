@@ -168,6 +168,10 @@ void FlowCoroutine::RunOnce() {
                            (int)(ad.Get() / 1000));
     }
 #endif // DEBUG
+  } else {
+    // A run limit can discard a recorder's queued stop marker.
+    AutoLockMutex guard(flow->cond_mtx);
+    flow->cond_mtx.notify();
   }
 
   for (int idx : out_slots) {

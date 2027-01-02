@@ -321,6 +321,8 @@ private:
   std::shared_ptr<EventHandler> CurrentEventHandler();
 
   friend class FlowCoroutine;
+  // The recorder orders a stop marker with both asynchronous input queues.
+  friend class MuxerFlow;
 
   LinkVideoHandler link_video_handler_;
   LinkAudioHandler link_audio_handler_;

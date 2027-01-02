@@ -5637,6 +5637,21 @@ RK_S32 RK_MPI_VMIX_SetLineInfo(VMIX_DEV VmDev, VMIX_CHN VmChn,
   return RK_ERR_SYS_OK;
 }
 
+// The file-name callback runs on the recorder thread. Its binding must
+// outlive the worker, even after the channel slot has been detached.
+struct MuxerFileRequest {
+  RkmediaChannel *channel;
+  MUXER_NAME_CALLBCAK_S registration;
+  std::shared_ptr<Flow> worker;
+
+  static int Invoke(void *arg, char *path, unsigned id) {
+    auto &request = *static_cast<MuxerFileRequest *>(arg);
+    OutputCallbackScope scope(request.channel);
+    return request.registration.pcbRequestFileNames(
+        request.registration.pCallBackHandle, path, id);
+  }
+};
+
 RK_S32 RK_MPI_MUXER_EnableChn(MUXER_CHN VmChn, MUXER_CHN_ATTR_S *pstAttr) {
   if ((VmChn < 0) || (VmChn >= MUXER_MAX_CHN_NUM))
     return -RK_ERR_MUXER_INVALID_CHNID;
@@ -5729,8 +5744,21 @@ RK_S32 RK_MPI_MUXER_EnableChn(MUXER_CHN VmChn, MUXER_CHN_ATTR_S *pstAttr) {
     return -RK_ERR_MUXER_ILLEGAL_PARAM;
   }
 
-  // VideoParam check: ToDo....
-  // AudioParam check: ToDo....
+  const auto &video = pstAttr->stVideoStreamParam;
+  const auto &audio = pstAttr->stAudioStreamParam;
+  if (!video.u32Width || !video.u32Height || video.u32Width > INT_MAX ||
+      video.u32Height > INT_MAX || !video.u16Fps ||
+      (video.enCodecType != RK_CODEC_TYPE_H264 &&
+       video.enCodecType != RK_CODEC_TYPE_H265) ||
+      ImageTypeToString(video.enImageType).empty())
+    return -RK_ERR_MUXER_ILLEGAL_PARAM;
+  if ((audio.u32Channels || audio.u32SampleRate) &&
+      (!audio.u32Channels || !audio.u32SampleRate ||
+       audio.u32Channels > INT_MAX || audio.u32SampleRate > INT_MAX ||
+       audio.u32NbSamples > INT_MAX ||
+       SampleFormatToString(audio.enSampFmt).empty() ||
+       !string_start_withs(CodecToString(audio.enCodecType), AUDIO_PREFIX)))
+    return -RK_ERR_MUXER_ILLEGAL_PARAM;
 
   std::string VideoParamStr = "";
   PARAM_STRING_APPEND(
@@ -5745,13 +5773,8 @@ RK_S32 RK_MPI_MUXER_EnableChn(MUXER_CHN VmChn, MUXER_CHN_ATTR_S *pstAttr) {
   PARAM_STRING_APPEND_TO(VideoParamStr, KEY_BUFFER_VIR_HEIGHT,
                          pstAttr->stVideoStreamParam.u32Height);
 
-  std::stringstream FpsStrStream;
-  std::string FpsStr;
-  FpsStrStream << pstAttr->stVideoStreamParam.u16Fps;
-  FpsStrStream << "/";
-  FpsStrStream << 1;
-  FpsStrStream >> FpsStr;
-  PARAM_STRING_APPEND(VideoParamStr, KEY_FPS, FpsStr);
+  PARAM_STRING_APPEND(VideoParamStr, KEY_FPS,
+                      std::to_string(video.u16Fps) + "/1");
   PARAM_STRING_APPEND(VideoParamStr, KEY_FPS_IN,
                       "1/1"); // no use for muxer, but must exist.
   PARAM_STRING_APPEND_TO(VideoParamStr, KEY_COMPRESS_BITRATE,
@@ -5804,20 +5827,20 @@ RK_S32 RK_MPI_MUXER_EnableChn(MUXER_CHN VmChn, MUXER_CHN_ATTR_S *pstAttr) {
 
   if (pstAttr->enMode == MUXER_MODE_AUTOSPLIT &&
       pstAttr->stSplitAttr.enSplitNameType == MUXER_SPLIT_NAME_TYPE_CALLBACK) {
-    RKMEDIA_LOGD(
-        "[%s]: auto split with [name callback] type. cb:%p, handle:%p\n",
-        __func__, pstAttr->stSplitAttr.stNameCallBackAttr.pcbRequestFileNames,
-        pstAttr->stSplitAttr.stNameCallBackAttr.pCallBackHandle);
-    if (MuxerFlow->Control(
-            easymedia::S_MUXER_FILE_NAME_CB,
-            pstAttr->stSplitAttr.stNameCallBackAttr.pcbRequestFileNames,
-            pstAttr->stSplitAttr.stNameCallBackAttr.pCallBackHandle)) {
+    auto callback = std::make_shared<MuxerFileRequest>();
+    callback->channel = &g_muxer_chns[VmChn];
+    callback->registration = pstAttr->stSplitAttr.stNameCallBackAttr;
+    callback->worker = MuxerFlow;
+    if (MuxerFlow->Control(easymedia::S_MUXER_FILE_NAME_CB,
+                           &MuxerFileRequest::Invoke,
+                           static_cast<void *>(callback.get()))) {
       RKMEDIA_LOGE("[%s]: set name callback failed!\n", __func__);
       MuxerFlow.reset();
       g_muxer_chns[VmChn].status = CHN_STATUS_CLOSED;
       g_muxer_mtx.unlock();
       return -RK_ERR_MUXER_ILLEGAL_PARAM;
     }
+    MuxerFlow = std::shared_ptr<Flow>(callback, callback->worker.get());
   }
 
   g_muxer_chns[VmChn].rkmedia_flow = MuxerFlow;
@@ -5832,7 +5855,8 @@ RK_S32 RK_MPI_MUXER_DisableChn(MUXER_CHN VmChn) {
   if ((VmChn < 0) || (VmChn >= MUXER_MAX_CHN_NUM))
     return -RK_ERR_MUXER_INVALID_CHNID;
 
-  if (InEvent(RK_ID_MUXER, VmChn))
+  if (InEvent(RK_ID_MUXER, VmChn) ||
+      OutputCallbackScope::Contains(&g_muxer_chns[VmChn]))
     return -RK_ERR_MUXER_BUSY;
   std::shared_ptr<Flow> retired;
   std::lock_guard<std::mutex> guard(g_muxer_mtx);
@@ -5961,7 +5985,9 @@ RK_S32 RK_MPI_MUXER_ManualSplit(MUXER_CHN VmChn,
 
   if (!pstSplitAttr)
     return -RK_ERR_MUXER_ILLEGAL_PARAM;
-  if (pstSplitAttr->enManualType != MUXER_PRE_MANUAL_SPLIT) {
+  if (pstSplitAttr->enManualType != MUXER_PRE_MANUAL_SPLIT ||
+      !pstSplitAttr->stPreSplitAttr.u32DurationSec ||
+      pstSplitAttr->stPreSplitAttr.u32DurationSec > INT_MAX) {
     RKMEDIA_LOGE("[%s]: Unsupported manual split type: %d\n", __func__,
                  pstSplitAttr->enManualType);
     return -RK_ERR_MUXER_ILLEGAL_PARAM;
@@ -5980,7 +6006,7 @@ RK_S32 RK_MPI_MUXER_ManualSplit(MUXER_CHN VmChn,
 
   int ret = g_muxer_chns[VmChn].rkmedia_flow->Control(
       easymedia::S_MANUAL_SPLIT_STREAM,
-      pstSplitAttr->stPreSplitAttr.u32DurationSec);
+      static_cast<int>(pstSplitAttr->stPreSplitAttr.u32DurationSec));
   g_muxer_mtx.unlock();
 
   return (ret == 0) ? RK_ERR_SYS_OK : RK_ERR_MUXER_ILLEGAL_PARAM;

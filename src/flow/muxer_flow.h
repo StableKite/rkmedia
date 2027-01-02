@@ -5,20 +5,14 @@
 #ifndef __MUXER_FLOW_H__
 #define __MUXER_FLOW_H__
 
-#include <sys/time.h>
-
 #include "buffer.h"
 #include "flow.h"
 #include "muxer.h"
 #include "utils.h"
 
-#include "fcntl.h"
-#include "stdint.h"
-#include "stdio.h"
-#include "unistd.h"
+#include <mutex>
 
 namespace easymedia {
-#define PRE_RECORD_DEBUG 0
 #define MUXER_FLOW_FILE_NAME_LEN 256
 
 typedef int (*GET_FILE_NAMES_CB)(void *handle, char *file_name,
@@ -40,6 +34,8 @@ public:
 
 private:
   void StartStream();
+  void RequestStop();
+  bool Recording();
   void StopStream();
   void ManualSplit();
   std::shared_ptr<VideoRecorder> NewRecorder(const char *path);
@@ -47,25 +43,27 @@ private:
   int GetVideoExtradata(std::shared_ptr<MediaBuffer> vid_buffer);
   void CheckRecordEnd(int64_t duration_us,
                       std::shared_ptr<MediaBuffer> vid_buffer);
-  void DequePushBack(std::deque<std::shared_ptr<MediaBuffer>> *deque,
-                     std::shared_ptr<MediaBuffer> buffer, bool is_video);
-  void PreRecordWrite();
+  void Cache(std::deque<std::shared_ptr<MediaBuffer>> &frames,
+             const std::shared_ptr<MediaBuffer> &buffer);
+  bool PreRecordWrite(int64_t timestamp);
   friend bool save_buffer(Flow *f, MediaBufferVector &input_vector);
   friend int muxer_buffer_callback(void *handler, uint8_t *buf, int buf_size);
 
 private:
   std::shared_ptr<MediaBuffer> video_extra;
+  const std::shared_ptr<MediaBuffer> stop_marker = std::make_shared<MediaBuffer>();
+  std::mutex settings_mutex;
   std::string muxer_param;
   std::string file_prefix;
   std::string file_path;
   std::string output_format;       // ffmpeg customio output format.
   std::string ffmpeg_avdictionary; // examples: key1-value,key2-value,key3-value
   std::shared_ptr<VideoRecorder> video_recorder;
-  MediaConfig vid_enc_config;
-  MediaConfig aud_enc_config;
+  MediaConfig vid_enc_config = {};
+  MediaConfig aud_enc_config = {};
   bool video_in;
   bool audio_in;
-  int64_t file_duration;      // s
+  std::atomic<int64_t> file_duration; // s
   int64_t real_file_duration; // ms
   int64_t file_index;
   int64_t last_ts;
@@ -76,17 +74,13 @@ private:
   GET_FILE_NAMES_CB file_name_cb;
   void *file_name_handle;
   unsigned int muxer_id;
-  bool manual_split;
+  std::atomic<int> split_request{0};
   bool manual_split_record;
   int64_t manual_split_file_duration;
   unsigned int pre_record_time;
   unsigned int pre_record_cache_time;
   std::deque<std::shared_ptr<MediaBuffer>> vid_cached_buffers;
   std::deque<std::shared_ptr<MediaBuffer>> aud_cached_buffers;
-#if PRE_RECORD_DEBUG
-  size_t vid_buffer_size;
-  size_t aud_buffer_size;
-#endif
 };
 
 class VideoRecorder {
@@ -94,6 +88,7 @@ public:
   VideoRecorder(const char *param, Flow *f, const char *rpath, int customio);
   ~VideoRecorder();
 
+  bool Ready() const { return bool(muxer); }
   bool Write(MuxerFlow *f, std::shared_ptr<MediaBuffer> buffer);
   void ProcessEvent(MuxerEventType type, int value);
 

@@ -6,8 +6,16 @@
 
 enum { width = 320, height = 240, frames = 12 };
 
+static int file_name(void *user, char *out, RK_U32 id) {
+  CHECK(id == 17 && user && out);
+  CHECK(RK_MPI_MUXER_DisableChn(MUXER_MAX_CHN_NUM - 1) == -RK_ERR_MUXER_BUSY);
+  int n = snprintf(out, MUXER_FILE_NAME_LEN, "%s", (const char *)user);
+  CHECK(n > 0 && n < MUXER_FILE_NAME_LEN);
+  return 0;
+}
+
 // Verify MPP packets with an independent software decoder through the C API.
-static void round_trip(CODEC_TYPE_E codec, char *recording) {
+static void round_trip(CODEC_TYPE_E codec, char *recording, int callback) {
   const int enc = VENC_MAX_CHN_NUM - 1, dec = VDEC_MAX_CHN_NUM - 1;
   const int video = codec == RK_CODEC_TYPE_H264 || codec == RK_CODEC_TYPE_H265;
   fprintf(stderr, "RKMedia C channel, codec %d\n", codec);
@@ -33,9 +41,19 @@ static void round_trip(CODEC_TYPE_E codec, char *recording) {
                              MUXER_MAX_CHN_NUM - 1};
   if (recording) {
     MUXER_CHN_ATTR_S mux = {0};
-    mux.enMode = MUXER_MODE_SINGLE;
     mux.enType = MUXER_TYPE_MP4;
-    mux.pcOutputFile = recording;
+    if (callback) {
+      mux.u32MuxerId = 17;
+      mux.enMode = MUXER_MODE_AUTOSPLIT;
+      mux.stSplitAttr.enSplitType = MUXER_SPLIT_TYPE_TIME;
+      mux.stSplitAttr.u32TimeLenSec = 10;
+      mux.stSplitAttr.enSplitNameType = MUXER_SPLIT_NAME_TYPE_CALLBACK;
+      mux.stSplitAttr.stNameCallBackAttr.pcbRequestFileNames = file_name;
+      mux.stSplitAttr.stNameCallBackAttr.pCallBackHandle = recording;
+    } else {
+      mux.enMode = MUXER_MODE_SINGLE;
+      mux.pcOutputFile = recording;
+    }
     mux.stVideoStreamParam = (MUXER_VIDEO_STREAM_PARAM_S){
         codec, IMAGE_TYPE_NV12, width, height, 500000, 25, 100, 40};
     CHECK(!RK_MPI_MUXER_EnableChn(track.s32ChnId, &mux));
@@ -113,13 +131,13 @@ static void round_trip(CODEC_TYPE_E codec, char *recording) {
 }
 
 int main(int argc, char **argv) {
-  CHECK(argc == 1 || argc == 2);
+  CHECK(argc == 1 || argc == 2 || (argc == 3 && !strcmp(argv[2], "--callback")));
   CHECK(!RK_MPI_SYS_Init());
-  round_trip(RK_CODEC_TYPE_H264, argc == 2 ? argv[1] : NULL);
+  round_trip(RK_CODEC_TYPE_H264, argc >= 2 ? argv[1] : NULL, argc == 3);
   if (argc == 1) {
-    round_trip(RK_CODEC_TYPE_H265, NULL);
-    round_trip(RK_CODEC_TYPE_JPEG, NULL);
-    round_trip(RK_CODEC_TYPE_MJPEG, NULL);
+    round_trip(RK_CODEC_TYPE_H265, NULL, 0);
+    round_trip(RK_CODEC_TYPE_JPEG, NULL, 0);
+    round_trip(RK_CODEC_TYPE_MJPEG, NULL, 0);
   }
   return 0;
 }
