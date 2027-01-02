@@ -9,32 +9,9 @@
 #include <climits>
 #include <cstring>
 #include <future>
-#ifdef _WIN32
-#include <io.h>
-#else
-#include <poll.h>
-#endif
 #include <thread>
 
-static int WaitForPacket(int fd, int timeout_ms) {
-#ifdef _WIN32
-  const auto deadline = std::chrono::steady_clock::now() +
-                        std::chrono::milliseconds(timeout_ms);
-  HANDLE pipe = reinterpret_cast<HANDLE>(_get_osfhandle(fd));
-  do {
-    DWORD available = 0;
-    if (!PeekNamedPipe(pipe, nullptr, 0, nullptr, &available, nullptr))
-      return -1;
-    if (available)
-      return 1;
-    std::this_thread::yield();
-  } while (std::chrono::steady_clock::now() < deadline);
-  return 0;
-#else
-  pollfd ready{fd, POLLIN, 0};
-  return poll(&ready, 1, timeout_ms);
-#endif
-}
+#include "wait_packet.h"
 
 namespace easymedia {
 

@@ -5,6 +5,10 @@
 #include "filter.h"
 #include "video_encoder.h"
 
+#include <algorithm>
+#include <chrono>
+#include <thread>
+
 using namespace easymedia;
 
 static void TestAudioBuffers() {
@@ -142,9 +146,9 @@ static void TestAAC() {
       data[0] = 0xff;
       data[1] = 0xf1;
       data[2] = 0x4c;
-      data[3] = 0x80 | (size >> 11);
-      data[4] = size >> 3;
-      data[5] = ((size & 7) << 5) | 31;
+      data[3] = static_cast<unsigned char>(0x80 | (size >> 11));
+      data[4] = static_cast<unsigned char>(size >> 3);
+      data[5] = static_cast<unsigned char>(((size & 7) << 5) | 31);
       data[6] = 0xfc;
       memcpy(data + 7, packet->GetPtr(), size - 7);
       memset(data + size, 0, padding);
@@ -351,7 +355,101 @@ static void TestVideo() {
   CHECK(!enc->FetchOutput() && errno == 0);
 }
 
+static void TestAudioFilters() {
+  const char *fifo_params =
+      "sample_format=audio:pcm_s16\nchannel_num=1\nsample_rate=8000\nframe_num=80\n";
+  auto fifo = REFLECTOR(Filter)::Create<Filter>("ffmpeg_audio_fifo", fifo_params);
+  CHECK(fifo);
+  const int64_t base = 4398046511175LL;
+  auto block = [](int64_t pts, int samples, int value) {
+    auto storage = MediaBuffer::Alloc2(samples * sizeof(int16_t));
+    auto in = std::make_shared<SampleBuffer>(
+        storage, SampleInfo{SAMPLE_FMT_S16, 1, 8000, samples});
+    CHECK(in->GetPtr());
+    in->SetSamples(samples);
+    auto data = static_cast<int16_t *>(in->GetPtr());
+    std::fill(data, data + samples, static_cast<int16_t>(value));
+    in->SetUSTimeStamp(pts);
+    return in;
+  };
+  CHECK(!fifo->SendInput(block(base, 120, 25)));
+  CHECK(!fifo->SendInput(block(base + 15000, 120, 39)));
+  for (int i = 0; i < 3; ++i) {
+    auto chunk = fifo->FetchOutput();
+    CHECK(chunk && chunk->GetValidSize() == 160);
+    CHECK(chunk->GetUSTimeStamp() == base + 10000 * i);
+    auto data = static_cast<int16_t *>(chunk->GetPtr());
+    for (int j = 0; j < 80; ++j)
+      CHECK(data[j] == (80 * i + j < 120 ? 25 : 39));
+  }
+  CHECK(!fifo->FetchOutput());
+  std::thread producer([&] {
+    for (int i = 0; i < 200; ++i)
+      CHECK(!fifo->SendInput(block(base + i * 12000, 80, i)));
+  });
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  for (int i = 0; i < 200; ++i) {
+    std::shared_ptr<MediaBuffer> chunk;
+    while (!(chunk = fifo->FetchOutput())) {
+      CHECK(std::chrono::steady_clock::now() < deadline);
+      std::this_thread::yield();
+    }
+    CHECK(chunk->GetUSTimeStamp() == base + 12000 * i);
+    CHECK(*static_cast<int16_t *>(chunk->GetPtr()) == i);
+  }
+  producer.join();
+  CHECK(!fifo->FetchOutput());
+  CHECK(fifo->SendInput(block(INT64_MAX, 80, 1)) == -EOVERFLOW);
+  CHECK(!fifo->SendInput(block(INT64_MIN, 160, 1)));
+  for (int i = 0; i < 2; ++i) {
+    auto unknown = fifo->FetchOutput();
+    CHECK(unknown && unknown->GetUSTimeStamp() == INT64_MIN);
+  }
+  CHECK(!fifo->FetchOutput());
+
+  const char *params =
+      "sample_format=audio:pcm_s16\nchannel_num=1\nsample_rate=16000\n";
+  auto convert = REFLECTOR(Filter)::Create<Filter>("ffmpeg_resample", params);
+  CHECK(convert);
+  auto out = std::make_shared<MediaBuffer>();
+  auto in = block(base, 160, 0);
+  CHECK(!convert->Process(in, out) && out->GetValidSize() > 0);
+  auto same = block(base, 160, 35);
+  same->GetSampleInfo().sample_rate = 16000;
+  CHECK(!convert->Process(same, out) && out == same);
+  same->SetValidSize(1);
+  CHECK(convert->Process(same, out) == -EINVAL);
+  auto stereo = block(base, 960, 0);
+  stereo->GetSampleInfo() = {SAMPLE_FMT_S16, 2, 48000, 480};
+  CHECK(!convert->Process(stereo, out) && out->GetValidSize() <= 320);
+  const auto previous = out;
+  stereo->SetValidSize(stereo->GetSize() + 1);
+  CHECK(convert->Process(stereo, out) == -EINVAL && out == previous);
+  stereo->SetValidSize(stereo->GetSize());
+  stereo->GetSampleInfo().fmt = SAMPLE_FMT_S16P;
+  auto convert_frames = [&] {
+    auto local = std::make_shared<MediaBuffer>();
+    for (int i = 0; i < 64; ++i) {
+      CHECK(!convert->Process(stereo, local));
+      CHECK(local->GetValidSize() > 0 && local->GetValidSize() <= 320);
+    }
+  };
+  std::thread second(convert_frames);
+  convert_frames();
+  second.join();
+  auto invalid = MediaBuffer::Alloc(80);
+  invalid->SetType(Type::Audio);
+  invalid->SetValidSize(80);
+  CHECK(convert->Process(invalid, out) == -EINVAL);
+  CHECK(fifo->SendInput(invalid) == -EINVAL);
+  CHECK(!REFLECTOR(Filter)::Create<Filter>("ffmpeg_resample",
+      "sample_format=audio:pcm_s16\nchannel_num=1\nsample_rate=8000z\n"));
+  CHECK(!REFLECTOR(Filter)::Create<Filter>("ffmpeg_audio_fifo",
+      "sample_format=audio:pcm_s16\nchannel_num=1\nsample_rate=8000\nframe_num=80z\n"));
+}
+
 int main() {
+  TestAudioFilters();
   TestAudioBuffers();
   TestJpeg(true);
   TestJpeg(false);

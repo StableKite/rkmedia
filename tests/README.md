@@ -30,6 +30,14 @@ Windows checks an explicitly selected `RKMEDIA_LOG_FILE` on log level reads
 at most ten times per second. It leaves the file intact. No worker runs
 when the DLL is unloaded.
 
+For the FFmpeg profile make the development package visible to pkg-config,
+add its DLLs to `PATH` and configure with `-DFFMPEG=ON`. The test encoder is
+selected with `$env:RKMEDIA_TEST_H264_ENCODER = "h264_mf"` for builds that
+provide Media Foundation. Set it before running CTest. The optional
+`-DRKMEDIA_MUXER_INTEGRATION_TESTS=ON` also needs Python, ffprobe and an
+ffmpeg executable with libx264 and libx265 for generating test inputs.
+These FFmpeg tests do not require a Rockchip SDK.
+
 ## Linux host
 
 ```sh

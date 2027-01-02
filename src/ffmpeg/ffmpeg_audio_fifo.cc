@@ -4,8 +4,12 @@
 
 #include "buffer.h"
 #include "filter.h"
+#include "../parse_number.h"
+#include <algorithm>
 #include <assert.h>
+#include <deque>
 #include <inttypes.h>
+#include <mutex>
 extern "C" {
 #define __STDC_CONSTANT_MACROS
 #include <libavutil/audio_fifo.h>
@@ -23,8 +27,8 @@ public:
   AudioFifo(const char *param);
   virtual ~AudioFifo();
   static const char *GetFilterName() { return "ffmpeg_audio_fifo"; }
-  virtual int SendInput(std::shared_ptr<MediaBuffer> input _UNUSED);
-  virtual std::shared_ptr<MediaBuffer> FetchOutput();
+  int SendInput(std::shared_ptr<MediaBuffer> input) override;
+  std::shared_ptr<MediaBuffer> FetchOutput() override;
 
 private:
   int channels;
@@ -32,9 +36,15 @@ private:
   SampleFormat format;
   int nb_samples;
   AVAudioFifo *fifo;
-  int64_t in_timestamp; // timebase 1/AV_TIME_BASE
-  int64_t in_pts;       // timebase 1/samplerate
-  int64_t out_pts;      // timebase 1/samplerate
+  // The head sample can belong to any previous input, including a partial
+  // block. Keep each block's original PTS so gaps and rounding are preserved.
+  struct Block {
+    int64_t timestamp;
+    int samples;
+    int offset;
+  };
+  std::deque<Block> blocks;
+  std::mutex mutex;
 
 #if DEBUG_FILE
   std::ofstream infile;
@@ -44,7 +54,7 @@ private:
 
 AudioFifo::AudioFifo(const char *param)
     : channels(0), sample_rate(0), format(SAMPLE_FMT_NONE), nb_samples(0),
-      fifo(nullptr), in_timestamp(0), in_pts(0), out_pts(0) {
+      fifo(nullptr) {
   std::string s_format;
   std::string s_channels;
   std::string s_sample_rate;
@@ -60,18 +70,19 @@ AudioFifo::AudioFifo(const char *param)
   req_list.push_back(
       std::pair<const std::string, std::string &>(KEY_FRAMES, s_nb_samples));
   parse_media_param_match(param, params, req_list);
-  if (!s_channels.empty())
-    channels = std::atoi(s_channels.c_str());
-  if (!s_sample_rate.empty())
-    sample_rate = std::atoi(s_sample_rate.c_str());
+  if (!ParseInt(s_channels, channels) || !ParseInt(s_sample_rate, sample_rate) ||
+      !ParseInt(s_nb_samples, nb_samples)) {
+    SetError(-EINVAL);
+    return;
+  }
   if (!s_format.empty())
     format = StringToSampleFmt(s_format.c_str());
-  if (!s_nb_samples.empty())
-    nb_samples = std::atoi(s_nb_samples.c_str());
 
   SampleInfo info = {format, channels, sample_rate, nb_samples};
   if (!SampleInfoIsValid(info) || nb_samples <= 0 ||
-      channels > NUM_DATA_POINTERS || SampleFmtToAVSamFmt(format) == AV_SAMPLE_FMT_NONE) {
+      channels > NUM_DATA_POINTERS || SampleFmtToAVSamFmt(format) == AV_SAMPLE_FMT_NONE ||
+      av_samples_get_buffer_size(nullptr, channels, nb_samples,
+                                 SampleFmtToAVSamFmt(format), 1) <= 0) {
     SetError(-EINVAL);
     return;
   }
@@ -106,11 +117,12 @@ AudioFifo::~AudioFifo() {
 #endif
 }
 
-int AudioFifo::SendInput(std::shared_ptr<MediaBuffer> input _UNUSED) {
+int AudioFifo::SendInput(std::shared_ptr<MediaBuffer> input) {
   int src_linesize = 0;
   uint8_t *src_data[NUM_DATA_POINTERS] = {NULL};
 
-  if (!input || input->GetType() != Type::Audio || !input->IsValid())
+  if (!input || input->GetType() != Type::Audio || !input->IsValid() ||
+      input->GetSampleFormat() != format)
     return -EINVAL;
 
   auto in = std::static_pointer_cast<easymedia::SampleBuffer>(input);
@@ -124,19 +136,27 @@ int AudioFifo::SendInput(std::shared_ptr<MediaBuffer> input _UNUSED) {
   const int samples = in->GetSamples();
   const auto fmt = SampleFmtToAVSamFmt(format);
   const int bytes = av_samples_get_buffer_size(nullptr, channels, samples, fmt, 1);
-  if (bytes <= 0 || !in->GetPtr() ||
-      static_cast<size_t>(bytes) > in->GetValidSize() ||
-      static_cast<size_t>(bytes) > in->GetSize())
+  if (bytes <= 0 || !in->GetPtr() || in->GetValidSize() > in->GetSize() ||
+      static_cast<size_t>(bytes) > in->GetValidSize())
     return -EINVAL;
   if (av_samples_fill_arrays(src_data, &src_linesize,
                              static_cast<const uint8_t *>(in->GetPtr()),
                              channels, samples, fmt, 1) < 0)
     return -EINVAL;
+  const auto timestamp = in->GetUSTimeStamp();
+  if (timestamp > INT64_MAX - av_rescale(samples - 1, AV_TIME_BASE, sample_rate))
+    return -EOVERFLOW;
+  std::lock_guard<std::mutex> guard(mutex);
+  const int queued = av_audio_fifo_size(fifo);
+  if (samples > INT_MAX - queued ||
+      av_samples_get_buffer_size(nullptr, channels, samples + queued, fmt, 1) <= 0)
+    return -EOVERFLOW;
+  blocks.push_back({timestamp, samples, 0});
   // av_audio_fifo_write grows the FIFO when the current allocation is full.
-  if (av_audio_fifo_write(fifo, (void **)src_data, samples) != samples)
+  if (av_audio_fifo_write(fifo, (void **)src_data, samples) != samples) {
+    blocks.pop_back();
     return -EIO;
-  in_timestamp = in->GetUSTimeStamp();
-  in_pts += samples;
+  }
 
 #if DEBUG_FILE
   infile.write((const char *)in->GetPtr(), in->GetValidSize());
@@ -148,6 +168,7 @@ std::shared_ptr<MediaBuffer> AudioFifo::FetchOutput() {
   int linesize = 0;
   uint8_t *dst_data[NUM_DATA_POINTERS] = {NULL};
 
+  std::lock_guard<std::mutex> guard(mutex);
   if (av_audio_fifo_size(fifo) >= nb_samples) {
     const int dst_nb_samples = nb_samples;
     int size = av_samples_get_buffer_size(NULL, channels, dst_nb_samples,
@@ -161,25 +182,35 @@ std::shared_ptr<MediaBuffer> AudioFifo::FetchOutput() {
     if (!dst->GetPtr())
       return nullptr;
 
-    av_samples_fill_arrays(dst_data, &linesize, (const uint8_t *)dst->GetPtr(),
-                           channels, dst_nb_samples,
-                           SampleFmtToAVSamFmt(format), 1);
+    if (av_samples_fill_arrays(dst_data, &linesize,
+                               static_cast<uint8_t *>(dst->GetPtr()), channels,
+                               dst_nb_samples, SampleFmtToAVSamFmt(format), 1) < 0)
+      return nullptr;
 
     if (av_audio_fifo_read(fifo, (void **)dst_data, dst_nb_samples) <
         dst_nb_samples) {
       RKMEDIA_LOGI("Could not read data from FIFO\n");
       return NULL;
     }
-    out_pts += dst_nb_samples;
-
+    const auto &head = blocks.front();
+    const int64_t timestamp = head.timestamp == AV_NOPTS_VALUE
+                                  ? AV_NOPTS_VALUE
+                                  : head.timestamp + av_rescale(
+                                        head.offset, AV_TIME_BASE, sample_rate);
+    for (int remaining = dst_nb_samples; remaining > 0;) {
+      auto &block = blocks.front();
+      const int consumed = (std::min)(remaining, block.samples - block.offset);
+      block.offset += consumed;
+      remaining -= consumed;
+      if (block.offset == block.samples)
+        blocks.pop_front();
+    }
     dst->SetSamples(dst_nb_samples);
-    dst->SetUSTimeStamp(
-        in_timestamp + av_rescale(out_pts - in_pts, AV_TIME_BASE, sample_rate));
+    dst->SetUSTimeStamp(timestamp);
 
 #if DEBUG_FILE
     outfile.write((const char *)dst->GetPtr(), dst->GetValidSize());
-    RKMEDIA_LOGI("diff pts: %" PRId64 "us\n",
-                 dst->GetUSTimeStamp() - in_timestamp);
+    RKMEDIA_LOGI("output pts: %" PRId64 "us\n", timestamp);
 #endif
     return dst;
   }

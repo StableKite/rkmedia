@@ -4,8 +4,10 @@
 
 #include "buffer.h"
 #include "filter.h"
+#include "../parse_number.h"
 #include <assert.h>
 #include <inttypes.h>
+#include <mutex>
 extern "C" {
 #define __STDC_CONSTANT_MACROS
 #include <libavutil/avassert.h>
@@ -39,6 +41,8 @@ private:
   int sample_rate;
   SampleFormat format;
   SwrContext *swr_ctx;
+  std::mutex mutex;
+  SampleInfo source{};
 
 #if DEBUG_FILE
   std::ofstream infile;
@@ -60,12 +64,15 @@ ResampleFilter::ResampleFilter(const char *param)
   req_list.push_back(std::pair<const std::string, std::string &>(
       KEY_SAMPLE_RATE, s_sample_rate));
   parse_media_param_match(param, params, req_list);
-  if (!s_channels.empty())
-    channels = std::atoi(s_channels.c_str());
-  if (!s_sample_rate.empty())
-    sample_rate = std::atoi(s_sample_rate.c_str());
+  if (!ParseInt(s_channels, channels) || !ParseInt(s_sample_rate, sample_rate)) {
+    SetError(-EINVAL);
+    return;
+  }
   if (!s_format.empty())
     format = StringToSampleFmt(s_format.c_str());
+  if (sample_rate <= 0 || channels <= 0 || channels > NUM_DATA_POINTERS ||
+      SampleFmtToAVSamFmt(format) == AV_SAMPLE_FMT_NONE)
+    SetError(-EINVAL);
 }
 
 ResampleFilter::~ResampleFilter() {
@@ -76,26 +83,13 @@ ResampleFilter::~ResampleFilter() {
 
 int ResampleFilter::Process(std::shared_ptr<MediaBuffer> input,
                             std::shared_ptr<MediaBuffer> &output) {
-  if (!input || input->GetType() != Type::Audio)
-    return -EINVAL;
-  if (!output)
+  if (!input || !output || input->GetType() != Type::Audio ||
+      input->GetSampleFormat() == SAMPLE_FMT_NONE)
     return -EINVAL;
 
   auto src = std::static_pointer_cast<easymedia::SampleBuffer>(input);
-  SampleInfo src_info = src->GetSampleInfo();
-  if (src_info.fmt == format && src_info.channels == channels &&
-      src_info.sample_rate == sample_rate) {
-    output = input;
-    return 0;
-  }
-
   std::shared_ptr<SampleBuffer> dst;
   SampleInfo dst_info = {format, channels, sample_rate, 0};
-  if (!SampleInfoIsValid(dst_info)) {
-    RKMEDIA_LOGI("check resample parameter failed\n");
-    return -1;
-  }
-
   int ret = Resample(src, dst_info, dst);
   if (ret < 0)
     return ret;
@@ -128,9 +122,20 @@ int ResampleFilter::Resample(std::shared_ptr<SampleBuffer> src,
   int src_nb_samples = src_info.nb_samples;
   int required = av_samples_get_buffer_size(nullptr, src_nb_channels,
                                             src_nb_samples, src_sample_fmt, 1);
-  if (required < 0 || static_cast<size_t>(required) > src->GetValidSize() ||
-      static_cast<size_t>(required) > src->GetSize())
+  if (required <= 0 || static_cast<size_t>(required) > src->GetValidSize() ||
+      src->GetValidSize() > src->GetSize())
     return -EINVAL;
+  std::lock_guard<std::mutex> guard(mutex);
+  // Delay lines and plane layout belong to a single input format.
+  if (swr_ctx && (source.fmt != src_info.fmt ||
+                  source.channels != src_nb_channels ||
+                  source.sample_rate != src_sample_rate))
+    swr_free(&swr_ctx);
+  if (src_info.fmt == format && src_nb_channels == channels &&
+      src_sample_rate == sample_rate) {
+    dst = src;
+    return 0;
+  }
   uint8_t *src_data[NUM_DATA_POINTERS] = {NULL};
 
   int dst_nb_channels = dst_info.channels;
@@ -197,6 +202,7 @@ int ResampleFilter::Resample(std::shared_ptr<SampleBuffer> src,
       swr_free(&swr_ctx);
       return ret;
     }
+    source = src_info;
 #if DEBUG_FILE
     static int id = 0;
     id++;
@@ -223,15 +229,19 @@ int ResampleFilter::Resample(std::shared_ptr<SampleBuffer> src,
       av_rescale(src->GetUSTimeStamp(),
                  (int64_t)src_sample_rate * dst_sample_rate, AV_TIME_BASE);
   int64_t outpts = swr_next_pts(swr_ctx, inpts);
-  outpts = ROUNDED_DIV(outpts, src_sample_rate);
+  outpts = av_rescale_rnd(outpts, 1, src_sample_rate,
+                          static_cast<AVRounding>(AV_ROUND_NEAR_INF |
+                                                  AV_ROUND_PASS_MINMAX));
 
-  dst_nb_samples =
-      av_rescale_rnd(swr_get_delay(swr_ctx, src_sample_rate) + src_nb_samples,
-                     dst_sample_rate, src_sample_rate, AV_ROUND_UP);
-  if (dst_nb_samples <= 0) {
-    RKMEDIA_LOGI("av_rescale_rnd error \n");
-    return -1;
-  }
+  const int64_t delay = swr_get_delay(swr_ctx, src_sample_rate);
+  if (delay < 0 || delay > INT64_MAX - src_nb_samples)
+    return -EOVERFLOW;
+  const int64_t capacity = av_rescale_rnd(delay + src_nb_samples,
+                                          dst_sample_rate, src_sample_rate,
+                                          AV_ROUND_UP);
+  if (capacity <= 0 || capacity > INT_MAX)
+    return -EOVERFLOW;
+  dst_nb_samples = static_cast<int>(capacity);
 
   int size = av_samples_get_buffer_size(NULL, dst_nb_channels, dst_nb_samples,
                                         dst_sample_fmt, 1);
@@ -244,12 +254,13 @@ int ResampleFilter::Resample(std::shared_ptr<SampleBuffer> src,
     RKMEDIA_LOGI("Alloc audio frame buffer failed:%d!\n", size);
     return -1;
   }
-  av_samples_fill_arrays(dst_data, &dst_linesize,
-                         (const uint8_t *)dst->GetPtr(), dst_nb_channels,
-                         dst_nb_samples, dst_sample_fmt, 1);
-  av_samples_fill_arrays(src_data, &src_linesize,
-                         (const uint8_t *)src->GetPtr(), src_nb_channels,
-                         src_nb_samples, src_sample_fmt, 1);
+  if (av_samples_fill_arrays(dst_data, &dst_linesize,
+                             static_cast<uint8_t *>(dst->GetPtr()), dst_nb_channels,
+                             dst_nb_samples, dst_sample_fmt, 1) < 0 ||
+      av_samples_fill_arrays(src_data, &src_linesize,
+                             static_cast<uint8_t *>(src->GetPtr()), src_nb_channels,
+                             src_nb_samples, src_sample_fmt, 1) < 0)
+    return -EINVAL;
   ret = swr_convert(swr_ctx, dst_data, dst_nb_samples,
                     (const uint8_t **)src_data, src_nb_samples);
   if (ret <= 0) {

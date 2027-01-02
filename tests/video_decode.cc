@@ -9,6 +9,7 @@
 #include "video_packets.h"
 
 #include <cerrno>
+#include <climits>
 #include <cmath>
 #include <cstring>
 
@@ -305,10 +306,13 @@ static void CDecode(const Clip &clip, CODEC_TYPE_E codec, VIDEO_MODE_E mode) {
   attr.enMode = mode;
   CHECK(!RK_MPI_VDEC_CreateChn(ch, &attr));
   CHECK(RK_MPI_VDEC_CreateChn(ch, &attr) == -RK_ERR_VDEC_EXIST);
-  CHECK(!RK_MPI_SYS_SetMediaBufferDepth(RK_ID_VDEC, ch, clip.packets.size()));
+  CHECK(clip.packets.size() <= INT_MAX);
+  CHECK(!RK_MPI_SYS_SetMediaBufferDepth(
+      RK_ID_VDEC, ch, static_cast<int>(clip.packets.size())));
   for (size_t i = 0; i <= clip.packets.size(); ++i) {
     auto packet = i < clip.packets.size() ? clip.packets[i] : nullptr;
-    auto size = packet ? packet->GetValidSize() : 0;
+    CHECK(!packet || packet->GetValidSize() <= UINT32_MAX);
+    const auto size = packet ? static_cast<RK_U32>(packet->GetValidSize()) : 0;
     auto in = RK_MPI_MB_CreateBuffer(size ? size : 1, RK_FALSE, 0);
     CHECK(in && RK_MPI_MB_GetPtr(in));
     if (packet) {

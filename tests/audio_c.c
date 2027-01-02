@@ -1,7 +1,7 @@
 #include "check.h"
 #include "rkmedia_api.h"
 
-#include <poll.h>
+#include "wait_packet.h"
 #include <string.h>
 
 static void check_audio(CODEC_TYPE_E codec) {
@@ -20,8 +20,8 @@ static void check_audio(CODEC_TYPE_E codec) {
   CHECK(RK_MPI_ADEC_CreateChn(0, &dec) == 0);
   CHECK(RK_MPI_AENC_CreateChn(0, &enc) == -RK_ERR_AENC_BUSY);
   CHECK(RK_MPI_ADEC_CreateChn(0, &dec) == -RK_ERR_ADEC_BUSY);
-  struct pollfd fd = {RK_MPI_AENC_GetFd(0), POLLIN, 0};
-  CHECK(fd.fd >= 0);
+  const int fd = RK_MPI_AENC_GetFd(0);
+  CHECK(fd >= 0);
   MB_POOL_PARAM_S params = {0};
   params.enMediaType = MB_TYPE_AUDIO;
   params.u32Cnt = 1;
@@ -44,12 +44,12 @@ static void check_audio(CODEC_TYPE_E codec) {
     CHECK(!RK_MPI_MB_SetTimestamp(in, ts));
     CHECK(!RK_MPI_SYS_SendMediaBuffer(RK_ID_AENC, 0, in));
     CHECK(!RK_MPI_MB_ReleaseBuffer(in));
-    CHECK(poll(&fd, 1, 3000) == 1 && (fd.revents & POLLIN));
+    CHECK(WaitForPacket(fd, 3000) == 1);
     MEDIA_BUFFER packet = RK_MPI_SYS_GetMediaBuffer(RK_ID_AENC, 0, 3000);
     CHECK(packet && RK_MPI_MB_GetSize(packet) == 160);
     CHECK(RK_MPI_MB_GetModeID(packet) == RK_ID_AENC);
     CHECK(RK_MPI_MB_GetTimestamp(packet) == ts);
-    CHECK(!poll(&fd, 1, 0));
+    CHECK(WaitForPacket(fd, 0) == 0);
     CHECK(!RK_MPI_SYS_SendMediaBuffer(RK_ID_ADEC, 0, packet));
     MEDIA_BUFFER pcm = RK_MPI_SYS_GetMediaBuffer(RK_ID_ADEC, 0, 3000);
     CHECK(pcm && RK_MPI_MB_GetSize(pcm) == 320);
@@ -72,9 +72,9 @@ static void check_audio(CODEC_TYPE_E codec) {
   CHECK(!RK_MPI_MB_SetTimestamp(pending, 10000060000ULL));
   CHECK(!RK_MPI_SYS_DevSendMediaBuffer(RK_ID_AENC, 0, 0, pending));
   CHECK(!RK_MPI_MB_ReleaseBuffer(pending));
-  CHECK(poll(&fd, 1, 3000) == 1 && (fd.revents & POLLIN));
+  CHECK(WaitForPacket(fd, 3000) == 1);
   CHECK(!RK_MPI_SYS_StopGetMediaBuffer(RK_ID_AENC, 0));
-  CHECK(!poll(&fd, 1, 0));
+  CHECK(WaitForPacket(fd, 0) == 0);
   CHECK(!RK_MPI_SYS_StartGetMediaBuffer(RK_ID_AENC, 0));
   CHECK(!RK_MPI_SYS_GetMediaBuffer(RK_ID_AENC, 0, 0));
   CHECK(!RK_MPI_AENC_DestroyChn(0));
