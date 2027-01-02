@@ -1,6 +1,7 @@
 #include "buffer.h"
 #include "check.h"
 #include "decoder.h"
+#include "key_string.h"
 #include "media_type.h"
 #ifdef TEST_INTERNAL_FORMATS
 #include "../src/c_api/rkmedia_utils.h"
@@ -84,14 +85,40 @@ static void TestFormats() {
   const auto text = ImageRectToString(large);
   CHECK(text == "(-1,0,11000,2147483647)");
   CHECK(TwoImageRectToString({large, large}) == text + "->" + text);
-#ifdef TEST_INTERNAL_FORMATS
   auto rects = StringToTwoImageRect(text + "->" + text);
   CHECK(rects.size() == 2 && rects[0].x == -1 && rects[1].h == INT_MAX);
   CHECK(StringToImageRect(text + text).size() == 2);
   CHECK(StringToImageRect("(0,0,3,4)(5,6,7,8").empty());
   CHECK(StringToImageRect("(0,0,9999999999999999999999,1)").empty());
   CHECK(StringToTwoImageRect(text + "->(1,2,3,4").empty());
-#endif
+}
+
+static void TestPublicParameters() {
+  std::list<std::string> tokens;
+  CHECK(!parse_media_param_list(nullptr, tokens));
+  CHECK(parse_media_param_list("x,y,,z", tokens, ','));
+  CHECK(tokens == std::list<std::string>({"x", "y", "", "z"}));
+  std::string first, second = "untouched";
+  std::list<std::pair<const std::string, std::string &>> keys;
+  keys.emplace_back("first", first);
+  keys.emplace_back("second", second);
+  std::map<std::string, std::string> args;
+  CHECK(parse_media_param_match(nullptr, args, keys) == 0);
+  const char *values = "first=old\nfirst=new=value\n";
+  CHECK(parse_media_param_match(values, args, keys) == 1);
+  CHECK(first == "new=value" && second == "untouched");
+  CHECK(get_media_value_by_key(values, "first") == first);
+  CHECK(get_media_value_by_key(values, "absent").empty());
+  CHECK(get_media_value_by_key(nullptr, "first").empty());
+  CHECK(get_media_value_by_key(values, nullptr).empty());
+  SampleInfo info = {SAMPLE_FMT_FLTP, 2, 44100, 256};
+  CHECK(parse_media_param_map(to_param_string(info).c_str(), args));
+  SampleInfo parsed = {};
+  CHECK(ParseSampleInfoFromMap(args, parsed));
+  CHECK(parsed.fmt == info.fmt && parsed.channels == info.channels &&
+        parsed.sample_rate == info.sample_rate && parsed.nb_samples == info.nb_samples);
+  args[KEY_FRAMES] = "256x";
+  CHECK(!ParseSampleInfoFromMap(args, parsed) && parsed.nb_samples == 256);
 }
 
 static void TestClone() {
@@ -180,6 +207,7 @@ int main() {
 #endif
   CHECK(result.error == status && !result.backend && !result.bytes);
   TestMediaTypes();
+  TestPublicParameters();
   TestAudioFormats();
   TestFormats();
   TestClone();

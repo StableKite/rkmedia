@@ -99,8 +99,8 @@ _API size_t GetSampleSize(const SampleInfo &sample_info);
 #include <map>
 #include <string>
 namespace easymedia {
-bool ParseSampleInfoFromMap(std::map<std::string, std::string> &params,
-                            SampleInfo &si);
+_API bool ParseSampleInfoFromMap(std::map<std::string, std::string> &params,
+                                 SampleInfo &si);
 std::string _API to_param_string(const SampleInfo &si);
 } // namespace easymedia
 

@@ -338,14 +338,11 @@ int parse_media_param_match(
     return 0;
   int match_num = 0;
   for (auto &key : list) {
-    const std::string &req_key = key.first;
-    for (auto &entry : map) {
-      const std::string &entry_key = entry.first;
-      if (req_key == entry_key) {
-        key.second = entry.second;
-        match_num++;
-        break;
-      }
+    const auto entry = map.find(key.first);
+    if (entry != map.end()) {
+      key.second = entry->second;
+      if (match_num < INT_MAX)
+        ++match_num;
     }
   }
 
@@ -396,9 +393,9 @@ bool has_intersection(const char *str, const char *expect,
 
 std::string get_media_value_by_key(const char *param, const char *key) {
   std::map<std::string, std::string> param_map;
-  if (!parse_media_param_map(param, param_map))
+  if (!key || !parse_media_param_map(param, param_map))
     return std::string();
-  return param_map[key];
+  return ParameterView(param_map)[key];
 }
 
 bool string_start_withs(std::string const &fullString,

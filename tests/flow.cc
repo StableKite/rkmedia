@@ -335,6 +335,7 @@ static void TestSlotParameters() {
   args[KEY_FPS] = "30000/1001";
   args[KEY_INPUT_CACHE_NUM] = "4";
   ParseParamToSlotMap(args, slots, limit);
+  CHECK(args.size() == 2);
   CHECK(limit == 4 && slots.interval > 33.36f && slots.interval < 33.37f);
   args[KEY_FPS] = "12.5";
   args[KEY_INPUT_CACHE_NUM] = "0";
@@ -345,6 +346,66 @@ static void TestSlotParameters() {
     ParseParamToSlotMap(args, slots, limit);
     CHECK(limit == 0 && slots.interval == 80);
   }
+}
+
+static void TestSharedParameters() {
+  CHECK(GetModelByString(KEY_ASYNCCOMMON) == Model::ASYNCCOMMON);
+  CHECK(GetModelByString(KEY_ASYNCATOMIC) == Model::ASYNCATOMIC);
+  CHECK(GetModelByString(KEY_SYNC) == Model::SYNC);
+  CHECK(GetModelByString("?") == Model::NONE);
+  CHECK(GetInputModelByString(KEY_BLOCKING) == InputMode::BLOCKING);
+  CHECK(GetInputModelByString(KEY_DROPFRONT) == InputMode::DROPFRONT);
+  CHECK(GetInputModelByString(KEY_DROPCURRENT) == InputMode::DROPCURRENT);
+  CHECK(GetInputModelByString("?") == InputMode::NONE);
+  std::map<std::string, std::string> sparse = {{KEY_FPS, "25"}};
+  std::map<std::string, std::string> full = {
+      {KEY_INPUTDATATYPE, "image:nv12"}, {KEY_OUTPUTDATATYPE, "video:h264"},
+      {KEK_THREAD_SYNC_MODEL, KEY_SYNC}, {KEK_INPUT_MODEL, KEY_DROPFRONT}};
+  std::vector<std::thread> threads;
+  for (int i = 0; i < 6; ++i)
+    threads.emplace_back([&] {
+      for (int j = 0; j < 300; ++j) {
+        int limit = 4;
+        SlotMap slot;
+        ParseParamToSlotMap(sparse, slot, limit);
+        CHECK(limit == 4 && slot.interval == 40 && slot.thread_model == Model::NONE);
+        ParseParamToSlotMap(full, slot, limit);
+        CHECK(slot.thread_model == Model::SYNC && slot.mode_when_full == InputMode::DROPFRONT);
+        CHECK(gen_datatype_rule(sparse).empty());
+        CHECK(gen_datatype_rule(full) ==
+              "input_data_type=image:nv12\noutput_data_type=video:h264\n");
+      }
+    });
+  for (auto &t : threads)
+    t.join();
+  CHECK(sparse.size() == 1 && full.size() == 4);
+}
+
+static void TestOutputOwnership() {
+  std::shared_ptr<MediaBuffer> output;
+  MediaBufferVector inputs;
+  CHECK(!FlowOutputHoldInput(output, inputs));
+  CHECK(!FlowOutputInheritFromInput(output, inputs));
+  CHECK(!(void_transaction<0, 0>(nullptr, inputs)));
+  Flow empty;
+  CHECK(!(void_transaction<0, 0>(&empty, inputs)));
+  output = std::make_shared<MediaBuffer>();
+  std::weak_ptr<MediaBuffer> observer = output;
+  auto input = std::make_shared<MediaBuffer>();
+  auto payload = std::make_shared<int>(17);
+  input->SetRelatedSPtr(payload);
+  input->SetRelatedSPtr(output);
+  input->SetRelatedSPtr(std::shared_ptr<void>(output, payload.get()));
+  inputs = {nullptr, input, output};
+  CHECK(FlowOutputInheritFromInput(output, inputs) == 1);
+  CHECK(output->GetRelatedSPtrs().size() == 1 &&
+        output->GetRelatedSPtrs().front() == payload);
+  input->GetRelatedSPtrs().clear();
+  CHECK(FlowOutputHoldInput(output, inputs) == inputs.size());
+  CHECK(output->GetRelatedSPtrs().at(1) == input);
+  inputs.clear();
+  output.reset();
+  CHECK(observer.expired());
 }
 
 namespace easymedia {
@@ -409,6 +470,8 @@ int main() {
   TestSlotOrder();
   TestSlotGrowth();
   TestSlotParameters();
+  TestSharedParameters();
+  TestOutputOwnership();
   TestFullQueue(InputMode::BLOCKING);
   TestFullQueue(InputMode::DROPFRONT);
   TestFullQueue(InputMode::DROPCURRENT);

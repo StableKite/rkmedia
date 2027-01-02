@@ -294,6 +294,8 @@ protected:
 
   template <int in_index, int out_index>
   friend bool void_transaction(Flow *f, MediaBufferVector &input_vector) {
+    if (!f || static_cast<size_t>(in_index) >= input_vector.size())
+      return false;
     return f->SetOutput(input_vector[in_index], out_index);
   }
   static const FunctionProcess void_transaction00;
@@ -348,15 +350,15 @@ private:
   DECLARE_PART_FINAL_EXPOSE_PRODUCT(Flow)
 };
 
-std::string gen_datatype_rule(std::map<std::string, std::string> &params);
-Model GetModelByString(const std::string &model);
-InputMode GetInputModelByString(const std::string &in_model);
+_API std::string gen_datatype_rule(std::map<std::string, std::string> &params);
+_API Model GetModelByString(const std::string &model);
+_API InputMode GetInputModelByString(const std::string &in_model);
 _API void ParseParamToSlotMap(std::map<std::string, std::string> &params,
                               SlotMap &sm, int &input_maxcachenum);
-size_t FlowOutputHoldInput(std::shared_ptr<MediaBuffer> &out_buffer,
-                           const MediaBufferVector &input_vector);
-size_t FlowOutputInheritFromInput(std::shared_ptr<MediaBuffer> &out_buffer,
-                                  const MediaBufferVector &input_vector);
+_API size_t FlowOutputHoldInput(std::shared_ptr<MediaBuffer> &out_buffer,
+                                const MediaBufferVector &input_vector);
+_API size_t FlowOutputInheritFromInput(std::shared_ptr<MediaBuffer> &out_buffer,
+                                       const MediaBufferVector &input_vector);
 
 // the separator of flow params and flow core element params
 #define FLOW_PARAM_SEPARATE_CHAR ' '

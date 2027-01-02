@@ -1154,18 +1154,21 @@ bool Flow::Input::ASyncFullDropCurrentBehavior(volatile bool &) {
   return false;
 }
 
-std::string gen_datatype_rule(std::map<std::string, std::string> &params) {
+std::string gen_datatype_rule(std::map<std::string, std::string> &values) {
+  const ParameterView params(values);
+  const auto &input = params[KEY_INPUTDATATYPE];
+  const auto &output = params[KEY_OUTPUTDATATYPE];
+  // Generic filters need no rule. Each factory decides whether it needs one.
+  if (input.empty() || output.empty())
+    return {};
   std::string rule;
-  std::string value;
-  CHECK_EMPTY_SETERRNO_RETURN(, value, params, KEY_INPUTDATATYPE, , "");
-  PARAM_STRING_APPEND(rule, KEY_INPUTDATATYPE, value);
-  CHECK_EMPTY_SETERRNO_RETURN(, value, params, KEY_OUTPUTDATATYPE, , "");
-  PARAM_STRING_APPEND(rule, KEY_OUTPUTDATATYPE, value);
+  PARAM_STRING_APPEND(rule, KEY_INPUTDATATYPE, input);
+  PARAM_STRING_APPEND(rule, KEY_OUTPUTDATATYPE, output);
   return rule;
 }
 
 Model GetModelByString(const std::string &model) {
-  static std::map<std::string, Model> model_map = {
+  static const std::map<std::string, Model> model_map = {
       {KEY_ASYNCCOMMON, Model::ASYNCCOMMON},
       {KEY_ASYNCATOMIC, Model::ASYNCATOMIC},
       {KEY_SYNC, Model::SYNC}};
@@ -1176,7 +1179,7 @@ Model GetModelByString(const std::string &model) {
 }
 
 InputMode GetInputModelByString(const std::string &in_model) {
-  static std::map<std::string, InputMode> in_model_map = {
+  static const std::map<std::string, InputMode> in_model_map = {
       {KEY_BLOCKING, InputMode::BLOCKING},
       {KEY_DROPFRONT, InputMode::DROPFRONT},
       {KEY_DROPCURRENT, InputMode::DROPCURRENT}};
@@ -1211,14 +1214,15 @@ static bool ParseInterval(const std::string &rate, float &interval) {
   return true;
 }
 
-void ParseParamToSlotMap(std::map<std::string, std::string> &params,
+void ParseParamToSlotMap(std::map<std::string, std::string> &values,
                          SlotMap &sm, int &input_maxcachenum) {
+  const ParameterView params(values);
   const auto &rate = params[KEY_FPS];
   if (!rate.empty() && !ParseInterval(rate, sm.interval))
     RKMEDIA_LOGW("Ignoring invalid flow frame rate\n");
   sm.thread_model = GetModelByString(params[KEK_THREAD_SYNC_MODEL]);
   sm.mode_when_full = GetInputModelByString(params[KEK_INPUT_MODEL]);
-  std::string &cache_num_str = params[KEY_INPUT_CACHE_NUM];
+  const auto &cache_num_str = params[KEY_INPUT_CACHE_NUM];
   int cache_num = -1;
   if (!cache_num_str.empty()) {
     if (ParseInt(cache_num_str, cache_num) && cache_num >= 0)
@@ -1228,12 +1232,22 @@ void ParseParamToSlotMap(std::map<std::string, std::string> &params,
   }
 }
 
+// An aliasing shared_ptr can point at a different address while owning
+// the same object. Neither form should keep a buffer alive through itself.
+template <typename T>
+static bool OwnsOutput(const std::shared_ptr<T> &ptr,
+                       const std::shared_ptr<MediaBuffer> &output) {
+  return ptr.get() == output.get() ||
+         (!ptr.owner_before(output) && !output.owner_before(ptr));
+}
+
 size_t FlowOutputHoldInput(std::shared_ptr<MediaBuffer> &out_buffer,
                            const MediaBufferVector &input_vector) {
-  assert(out_buffer);
+  if (!out_buffer)
+    return 0;
   size_t i = 0;
   for (; i < input_vector.size(); i++)
-    if (out_buffer != input_vector[i])
+    if (!OwnsOutput(input_vector[i], out_buffer))
       out_buffer->SetRelatedSPtr(input_vector[i],
                                   i <= INT_MAX ? static_cast<int>(i) : -1);
   return i;
@@ -1241,17 +1255,18 @@ size_t FlowOutputHoldInput(std::shared_ptr<MediaBuffer> &out_buffer,
 
 size_t FlowOutputInheritFromInput(std::shared_ptr<MediaBuffer> &out_buffer,
                                   const MediaBufferVector &input_vector) {
-  assert(out_buffer);
-  size_t ret = 0;
+  if (!out_buffer)
+    return 0;
   auto &vec = out_buffer->GetRelatedSPtrs();
-  for (size_t i = 0; i < input_vector.size(); i++) {
-    if (!input_vector[i] || input_vector[i] == out_buffer)
+  const auto initial = vec.size();
+  for (const auto &input : input_vector) {
+    if (!input || OwnsOutput(input, out_buffer))
       continue;
-    auto &input_vec = input_vector[i]->GetRelatedSPtrs();
-    ret += input_vec.size();
-    vec.insert(vec.end(), input_vec.begin(), input_vec.end());
+    for (const auto &item : input->GetRelatedSPtrs())
+      if (!OwnsOutput(item, out_buffer))
+        vec.push_back(item);
   }
-  return ret;
+  return vec.size() - initial;
 }
 
 std::string JoinFlowParam(

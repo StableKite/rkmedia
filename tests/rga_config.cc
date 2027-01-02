@@ -15,6 +15,10 @@
 using namespace easymedia;
 
 static void TestInvalidGeometry() {
+  CHECK(get_rga_format(PIX_FMT_NONE) < 0);
+  CHECK(get_rga_format(PIX_FMT_NV12) >= 0);
+  std::vector<ImageBorder> lines;
+  CHECK(rga_blit(nullptr, nullptr, lines, {}, nullptr) == -EINVAL);
   constexpr int pixels = 128 * 64;
   auto yuv = MediaBuffer::Alloc(pixels * 3 / 2);
   auto rgba = MediaBuffer::Alloc(pixels * 4);
@@ -30,6 +34,7 @@ static void TestInvalidGeometry() {
   RgaFilter filter("rect=(0,0,128,64)->(0,0,128,64)\n");
   auto reject = [&] {
     CHECK(filter.Process(src, output) == -EINVAL);
+    CHECK(rga_blit(src, dst, lines, {}, nullptr) == -EINVAL);
     CHECK(output == dst && output->GetUSTimeStamp() == 17);
     CHECK(output->GetValidSize() == pixels * 4);
     for (int i = 0; i < pixels * 4; ++i)

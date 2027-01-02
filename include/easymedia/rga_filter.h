@@ -103,13 +103,14 @@ private:
                              sizeof(luma_stopped)] _UNUSED;
 };
 
-int rga_blit(std::shared_ptr<ImageBuffer> src, std::shared_ptr<ImageBuffer> dst,
-             std::vector<ImageBorder> &lines, std::map<int, OsdInfo> osds,
-             ImageRegionLuma *region_luma, ImageRect *src_rect = nullptr,
-             ImageRect *dst_rect = nullptr, int rotate = 0,
-             FlipEnum flip = FLIP_NULL, int hide = 0);
+_API int rga_blit(std::shared_ptr<ImageBuffer> src,
+                  std::shared_ptr<ImageBuffer> dst,
+                  std::vector<ImageBorder> &lines, std::map<int, OsdInfo> osds,
+                  ImageRegionLuma *region_luma, ImageRect *src_rect = nullptr,
+                  ImageRect *dst_rect = nullptr, int rotate = 0,
+                  FlipEnum flip = FLIP_NULL, int hide = 0);
 
-int get_rga_format(PixelFormat f);
+_API int get_rga_format(PixelFormat f);
 
 } // namespace easymedia
 

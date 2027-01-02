@@ -185,15 +185,15 @@ namespace easymedia {
 // delim: '=', '\n'
 _API bool parse_media_param_map(const char *param,
                                 std::map<std::string, std::string> &map);
-bool parse_media_param_list(const char *param, std::list<std::string> &list,
-                            const char delim = '\n');
-int parse_media_param_match(
+_API bool parse_media_param_list(const char *param, std::list<std::string> &list,
+                                 const char delim = '\n');
+_API int parse_media_param_match(
     const char *param, std::map<std::string, std::string> &map,
     std::list<std::pair<const std::string, std::string &>> &list);
 _API bool has_intersection(const char *str, const char *expect,
                            std::list<std::string> *expect_list);
 
-std::string get_media_value_by_key(const char *param, const char *key);
+_API std::string get_media_value_by_key(const char *param, const char *key);
 
 _API bool string_start_withs(std::string const &fullString,
                              std::string const &starting);
