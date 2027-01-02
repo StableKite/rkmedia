@@ -814,55 +814,27 @@ RK_S32 RK_MPI_SYS_RegisterOutCb(const MPP_CHN_S *pstChn, OutCbFunc cb) {
   if (!ValidChannel(pstChn))
     return -RK_ERR_SYS_ILLEGAL_PARAM;
 
-  RkmediaChannel *target_chn = nullptr;
-  std::unique_lock<std::mutex> guard;
-  if (pstChn->enModId == RK_ID_VI)
-    guard = std::unique_lock<std::mutex>(g_vi_mtx);
-  else if (pstChn->enModId == RK_ID_VENC)
-    guard = std::unique_lock<std::mutex>(g_venc_mtx);
-  else if (pstChn->enModId == RK_ID_RGA)
-    guard = std::unique_lock<std::mutex>(g_rga_mtx);
-
-  switch (pstChn->enModId) {
-  case RK_ID_VI:
-    target_chn = &g_vi_chns[pstChn->s32ChnId];
-    break;
-  case RK_ID_VENC:
-    target_chn = &g_venc_chns[pstChn->s32ChnId];
-    break;
-  case RK_ID_AI:
-    target_chn = &g_ai_chns[pstChn->s32ChnId];
-    break;
-  case RK_ID_AENC:
-    target_chn = &g_aenc_chns[pstChn->s32ChnId];
-    break;
-  case RK_ID_RGA:
-    target_chn = &g_rga_chns[pstChn->s32ChnId];
-    break;
-  case RK_ID_ADEC:
-    target_chn = &g_adec_chns[pstChn->s32ChnId];
-    break;
-  case RK_ID_VO:
-    target_chn = &g_vo_chns[pstChn->s32ChnId];
-    break;
-  case RK_ID_VDEC:
-    target_chn = &g_vdec_chns[pstChn->s32ChnId];
-    break;
-  default:
+  if (pstChn->enModId == RK_ID_VMIX)
     return -RK_ERR_SYS_NOT_SUPPORT;
+  std::mutex *mutex = nullptr;
+  auto *channel = BufferChannel(pstChn->enModId, pstChn->s32ChnId, mutex);
+  if (pstChn->enModId == RK_ID_VO) {
+    channel = &g_vo_chns[pstChn->s32ChnId];
+    mutex = &g_vo_mtx;
   }
-
-  if (target_chn->status < CHN_STATUS_OPEN)
+  if (!channel)
+    return -RK_ERR_SYS_NOT_SUPPORT;
+  std::lock_guard<std::mutex> guard(*mutex);
+  if (channel->status < CHN_STATUS_OPEN || !channel->rkmedia_flow)
     return -RK_ERR_SYS_NOTREADY;
 
-  target_chn->out_cb = cb;
-  if (cb && (pstChn->enModId == RK_ID_VENC || pstChn->enModId == RK_ID_RGA ||
-             pstChn->enModId == RK_ID_VI)) {
-    auto &flow = target_chn->rkmedia_flow_list.empty()
-                     ? target_chn->rkmedia_flow
-                     : target_chn->rkmedia_flow_list.back();
-    flow->SetOutputCallBack(target_chn, FlowOutputCallback);
-    target_chn->rkmedia_out_cb_status = CHN_OUT_CB_USER;
+  channel->out_cb = cb;
+  if (cb && pstChn->enModId != RK_ID_VO) {
+    auto &flow = channel->rkmedia_flow_list.empty()
+                     ? channel->rkmedia_flow
+                     : channel->rkmedia_flow_list.back();
+    flow->SetOutputCallBack(channel, FlowOutputCallback);
+    channel->rkmedia_out_cb_status = CHN_OUT_CB_USER;
   }
   return RK_ERR_SYS_OK;
 }
@@ -1118,9 +1090,12 @@ RK_S32 RK_MPI_SYS_SendMediaBuffer(MOD_ID_E enModID, RK_S32 s32ChnID,
   }
 
   MEDIA_BUFFER_IMPLE *mb = (MEDIA_BUFFER_IMPLE *)buffer;
-  if (enModID == RK_ID_RGA) {
+  if (enModID == RK_ID_RGA || enModID == RK_ID_VDEC || enModID == RK_ID_VENC ||
+      enModID == RK_ID_ADEC || enModID == RK_ID_AENC) {
+    // Synchronous codecs can enter the application here. An asynchronous
+    // input may also block until the worker returns from an output callback.
     if (OutputCallbackScope::Contains(target_chn))
-      return -RK_ERR_RGA_BUSY;
+      return enModID == RK_ID_RGA ? -RK_ERR_RGA_BUSY : -RK_ERR_SYS_BUSY;
     std::unique_lock<std::mutex> guard(*target_mutex);
     if (target_chn->status < CHN_STATUS_OPEN || !target_chn->rkmedia_flow)
       return -RK_ERR_SYS_NOT_PERM;
@@ -1586,9 +1561,9 @@ RK_S32 RK_MPI_VI_DisableChn(VI_PIPE ViPipe, VI_CHN ViChn) {
     channel.luma_buf_cond.notify_all();
   }
   guard.unlock();
-  if (flow)
-    flow->SetOutputCallBack(nullptr, nullptr);
   RkmediaChnClearBuffer(&channel);
+  if (flow)
+    FlowConnection::DisconnectOutput(*flow);
   flow.reset();
   guard.lock();
   channel.out_cb = nullptr;
@@ -3291,8 +3266,12 @@ RK_S32 RK_MPI_VENC_DestroyChn(VENC_CHN VeChn) {
 
   // An in-flight callback may need the channel mutex before it can return.
   // Keep the slot unavailable until all workers and pending readers retire.
-  (stages.empty() ? head : stages.back())->SetOutputCallBack(nullptr, nullptr);
+  head->SetDisable();
   RkmediaChnClearBuffer(&channel);
+  FlowConnection::DisconnectOutput(*(stages.empty() ? head : stages.back()));
+  guard.lock();
+  channel.sends_done.wait(guard, [&] { return !channel.active_sends; });
+  guard.unlock();
   while (!stages.empty()) {
     auto tail = std::move(stages.back());
     stages.pop_back();
@@ -3753,6 +3732,7 @@ RK_S32 RK_MPI_AI_EnableChn(AI_CHN AiChn) {
     return -RK_ERR_AI_BUSY;
   }
   RkmediaChnInitBuffer(&g_ai_chns[AiChn]);
+  g_ai_chns[AiChn].rkmedia_out_cb_status = CHN_OUT_CB_INIT;
   g_ai_chns[AiChn].rkmedia_flow->SetOutputCallBack(&g_ai_chns[AiChn],
                                                    FlowOutputCallback);
   g_ai_chns[AiChn].status = CHN_STATUS_OPEN;
@@ -3761,23 +3741,53 @@ RK_S32 RK_MPI_AI_EnableChn(AI_CHN AiChn) {
   return RK_ERR_SYS_OK;
 }
 
+// Single-flow channels. Release the module mutex before
+// waking senders, waiting for callbacks, or joining the worker. STOPPING
+// prevents a concurrent create from replacing the slot during this interval.
+static RK_S32 CloseOutputChannel(RkmediaChannel &channel, std::mutex &mutex,
+                                 RK_S32 busy) {
+  if (OutputCallbackScope::Contains(&channel))
+    return busy;
+  std::unique_lock<std::mutex> guard(mutex);
+  if (channel.status == CHN_STATUS_CLOSED)
+    return RK_ERR_SYS_OK;
+  if (channel.status == CHN_STATUS_BIND || channel.status == CHN_STATUS_STOPPING)
+    return busy;
+  channel.status = CHN_STATUS_STOPPING;
+  auto flow = std::move(channel.rkmedia_flow);
+  guard.unlock();
+
+  if (flow) {
+    if (channel.mode_id == RK_ID_RGA)
+      flow->Control(S_RGA_STOP_LUMA);
+    flow->SetDisable();
+  }
+  RkmediaChnClearBuffer(&channel);
+  if (flow)
+    FlowConnection::DisconnectOutput(*flow);
+  guard.lock();
+  channel.sends_done.wait(guard, [&] { return !channel.active_sends; });
+  guard.unlock();
+  flow.reset();
+  guard.lock();
+  channel.out_cb = nullptr;
+  if (channel.mode_id == RK_ID_AI)
+    g_ai_nodes[channel.chn_id].clear();
+  for (int &fd : channel.wake_fd) {
+    if (fd >= 0)
+      CloseQueueFd(fd);
+    fd = -1;
+  }
+  channel.status = CHN_STATUS_CLOSED;
+  return RK_ERR_SYS_OK;
+}
+
 RK_S32 RK_MPI_AI_DisableChn(AI_CHN AiChn) {
   if ((AiChn < 0) || (AiChn >= AI_MAX_CHN_NUM))
     return -RK_ERR_AI_INVALID_CHNID;
 
-  RKMEDIA_LOGI("%s: Disable AI[%d] Start...\n", __func__, AiChn);
-  std::lock_guard<std::mutex> lock(g_ai_mtx);
-  if (g_ai_chns[AiChn].status == CHN_STATUS_BIND) {
-    return -RK_ERR_AI_BUSY;
-  }
-
-  g_ai_chns[AiChn].rkmedia_flow.reset();
-  RkmediaChnClearBuffer(&g_ai_chns[AiChn]);
-  g_ai_nodes[AiChn].clear();
-  g_ai_chns[AiChn].status = CHN_STATUS_CLOSED;
-  RKMEDIA_LOGI("%s: Disable AI[%d] End...\n", __func__, AiChn);
-
-  return RK_ERR_SYS_OK;
+  return CloseOutputChannel(g_ai_chns[AiChn], g_ai_mtx,
+                            -RK_ERR_AI_BUSY);
 }
 
 RK_S32 RK_MPI_AI_SetVolume(AI_CHN AiChn, RK_S32 s32Volume) {
@@ -4224,26 +4234,8 @@ RK_S32 RK_MPI_AENC_DestroyChn(AENC_CHN AencChn) {
   if ((AencChn < 0) || (AencChn >= AENC_MAX_CHN_NUM))
     return -RK_ERR_AENC_INVALID_CHNID;
 
-  std::lock_guard<std::mutex> guard(g_aenc_mtx);
-  auto &channel = g_aenc_chns[AencChn];
-  if (channel.status == CHN_STATUS_BIND) {
-    return -RK_ERR_AENC_BUSY;
-  }
-
-  channel.rkmedia_flow.reset();
-  channel.out_cb = nullptr;
-  RkmediaChnClearBuffer(&channel);
-  channel.status = CHN_STATUS_CLOSED;
-  if (channel.wake_fd[0] >= 0) {
-    CloseQueueFd(channel.wake_fd[0]);
-    channel.wake_fd[0] = -1;
-  }
-  if (channel.wake_fd[1] >= 0) {
-    CloseQueueFd(channel.wake_fd[1]);
-    channel.wake_fd[1] = -1;
-  }
-
-  return RK_ERR_SYS_OK;
+  return CloseOutputChannel(g_aenc_chns[AencChn], g_aenc_mtx,
+                            -RK_ERR_AENC_BUSY);
 }
 
 RK_S32 RK_MPI_AENC_GetFd(AENC_CHN AencChn) {
@@ -4562,28 +4554,8 @@ RK_S32 RK_MPI_RGA_DestroyChn(RGA_CHN RgaChn) {
   if ((RgaChn < 0) || (RgaChn >= RGA_MAX_CHN_NUM))
     return -RK_ERR_RGA_INVALID_CHNID;
 
-  auto &channel = g_rga_chns[RgaChn];
-  if (OutputCallbackScope::Contains(&channel))
-    return -RK_ERR_RGA_BUSY;
-  std::unique_lock<std::mutex> guard(g_rga_mtx);
-  if (channel.status == CHN_STATUS_CLOSED)
-    return RK_ERR_SYS_OK;
-  if (channel.status != CHN_STATUS_OPEN)
-    return -RK_ERR_RGA_BUSY;
-  channel.status = CHN_STATUS_STOPPING;
-  auto flow = std::move(channel.rkmedia_flow);
-  guard.unlock();
-  flow->SetOutputCallBack(nullptr, nullptr);
-  flow->Control(S_RGA_STOP_LUMA);
-  RkmediaChnClearBuffer(&channel);
-  guard.lock();
-  channel.sends_done.wait(guard, [&] { return !channel.active_sends; });
-  guard.unlock();
-  flow.reset();
-  guard.lock();
-  channel.out_cb = nullptr;
-  channel.status = CHN_STATUS_CLOSED;
-  return RK_ERR_SYS_OK;
+  return CloseOutputChannel(g_rga_chns[RgaChn], g_rga_mtx,
+                            -RK_ERR_RGA_BUSY);
 }
 
 RK_S32 RK_MPI_RGA_SetChnAttr(RGA_CHN id, const RGA_ATTR_S *attr) {
@@ -4821,18 +4793,8 @@ RK_S32 RK_MPI_ADEC_DestroyChn(ADEC_CHN AdecChn) {
   if ((AdecChn < 0) || (AdecChn >= ADEC_MAX_CHN_NUM))
     return -RK_ERR_ADEC_INVALID_CHNID;
 
-  std::lock_guard<std::mutex> guard(g_adec_mtx);
-  auto &channel = g_adec_chns[AdecChn];
-  if (channel.status == CHN_STATUS_BIND) {
-    return -RK_ERR_ADEC_BUSY;
-  }
-
-  channel.rkmedia_flow.reset();
-  channel.out_cb = nullptr;
-  RkmediaChnClearBuffer(&channel);
-  channel.status = CHN_STATUS_CLOSED;
-
-  return RK_ERR_SYS_OK;
+  return CloseOutputChannel(g_adec_chns[AdecChn], g_adec_mtx,
+                            -RK_ERR_ADEC_BUSY);
 }
 
 /********************************************************************
@@ -5059,6 +5021,7 @@ RK_S32 RK_MPI_VO_DestroyChn(VO_CHN VoChn) {
   }
 
   g_vo_chns[VoChn].rkmedia_flow.reset();
+  g_vo_chns[VoChn].out_cb = nullptr;
   g_vo_chns[VoChn].status = CHN_STATUS_CLOSED;
   g_vo_mtx.unlock();
 
@@ -5165,6 +5128,7 @@ RK_S32 RK_MPI_VDEC_CreateChn(VDEC_CHN VdChn, const VDEC_CHN_ATTR_S *pstAttr) {
   }
   g_vdec_chns[VdChn].rkmedia_flow = video_decoder_flow;
   RkmediaChnInitBuffer(&g_vdec_chns[VdChn]);
+  g_vdec_chns[VdChn].rkmedia_out_cb_status = CHN_OUT_CB_INIT;
   g_vdec_chns[VdChn].status = CHN_STATUS_OPEN;
   g_vdec_chns[VdChn].rkmedia_flow->SetOutputCallBack(&g_vdec_chns[VdChn],
                                                      FlowOutputCallback);
@@ -5177,18 +5141,8 @@ RK_S32 RK_MPI_VDEC_DestroyChn(VDEC_CHN VdChn) {
   if ((VdChn < 0) || (VdChn >= VDEC_MAX_CHN_NUM))
     return -RK_ERR_VDEC_INVALID_CHNID;
 
-  g_vdec_mtx.lock();
-  if (g_vdec_chns[VdChn].status == CHN_STATUS_BIND) {
-    g_vdec_mtx.unlock();
-    return -RK_ERR_VDEC_BUSY;
-  }
-
-  g_vdec_chns[VdChn].rkmedia_flow.reset();
-  RkmediaChnClearBuffer(&g_vdec_chns[VdChn]);
-  g_vdec_chns[VdChn].status = CHN_STATUS_CLOSED;
-  g_vdec_mtx.unlock();
-
-  return RK_ERR_SYS_OK;
+  return CloseOutputChannel(g_vdec_chns[VdChn], g_vdec_mtx,
+                            -RK_ERR_VDEC_BUSY);
 }
 
 /********************************************************************
@@ -6077,9 +6031,9 @@ RK_S32 RK_MPI_VP_DisableChn(VP_PIPE VpPipe, VP_CHN VpChn) {
   channel.status = CHN_STATUS_STOPPING;
   auto flow = std::move(channel.rkmedia_flow);
   guard.unlock();
-  if (flow)
-    flow->SetOutputCallBack(nullptr, nullptr);
   RkmediaChnClearBuffer(&channel);
+  if (flow)
+    FlowConnection::DisconnectOutput(*flow);
   flow.reset();
   guard.lock();
   channel.out_cb = nullptr;

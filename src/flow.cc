@@ -362,6 +362,7 @@ const FunctionProcess Flow::void_transaction00 = void_transaction<0, 0>;
 struct Flow::EventSlot {
   std::shared_ptr<EventHandler> handler;
   std::shared_ptr<void> callback_owner;
+  unsigned active_outputs = 0;
 };
 
 Flow::Flow()
@@ -442,8 +443,20 @@ void Flow::DispatchEvent(void *data, int id, size_t size) {
 
 void Flow::SetOutputCallBack(CallBackHandler handler, OutputCallBack callback) {
   AutoLockMutex guard(cond_mtx);
+  if (callback && !event_handler_)
+    event_handler_.reset(new EventSlot);
   out_handler_ = handler;
   out_callback_ = callback;
+}
+
+void FlowConnection::DisconnectOutput(Flow &flow) {
+  // A downstream snapshot can retain the flow after unbind. Waiting for
+  // destruction alone cannot protect a channel that is subsequently reused.
+  AutoLockMutex guard(flow.cond_mtx);
+  flow.out_callback_ = nullptr;
+  flow.out_handler_ = nullptr;
+  while (flow.event_handler_ && flow.event_handler_->active_outputs)
+    flow.cond_mtx.wait();
 }
 
 int Flow::SetInputFpsControl(int in, int out) {
@@ -982,9 +995,20 @@ bool Flow::SetOutput(const std::shared_ptr<MediaBuffer> &output,
       AutoLockMutex guard(cond_mtx);
       callback = out_callback_;
       handler = out_handler_;
+      if (callback)
+        ++event_handler_->active_outputs;
     }
-    if (callback)
+    if (callback) {
+      struct Delivery {
+        Flow &flow;
+        ~Delivery() {
+          AutoLockMutex guard(flow.cond_mtx);
+          if (!--flow.event_handler_->active_outputs && !flow.out_callback_)
+            flow.cond_mtx.notify();
+        }
+      } delivery{*this};
       callback(handler, output);
+    }
   }
 
   if (enable) {

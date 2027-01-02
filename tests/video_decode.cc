@@ -343,6 +343,17 @@ static void CDecode(const Clip &clip, CODEC_TYPE_E codec, VIDEO_MODE_E mode) {
   CHECK(!RK_MPI_VDEC_DestroyChn(ch));
 }
 
+static unsigned callback_frames;
+static void OnDecodedFrame(MEDIA_BUFFER frame) {
+  CHECK(RK_MPI_MB_GetModeID(frame) == RK_ID_VDEC);
+  CHECK(RK_MPI_MB_GetTimestamp(frame) == 13);
+  CHECK(!RK_MPI_SYS_SetMediaBufferDepth(RK_ID_VDEC, 0, 3));
+  CHECK(RK_MPI_VDEC_DestroyChn(0) == -RK_ERR_VDEC_BUSY);
+  CHECK(RK_MPI_SYS_SendMediaBuffer(RK_ID_VDEC, 0, frame) == -RK_ERR_SYS_BUSY);
+  CHECK(!RK_MPI_MB_ReleaseBuffer(frame));
+  ++callback_frames;
+}
+
 static void ChannelControls() {
   const int ch = 0;
   VDEC_CHN_ATTR_S attr = {};
@@ -400,6 +411,18 @@ static void ChannelControls() {
   send(12);
   receive(11);
   receive(0);
+  CHECK(!RK_MPI_VDEC_DestroyChn(ch));
+  const MPP_CHN_S sink = {RK_ID_VDEC, 0, ch};
+  CHECK(RK_MPI_SYS_RegisterOutCb(&sink, OnDecodedFrame) == -RK_ERR_SYS_NOTREADY);
+  CHECK(!RK_MPI_VDEC_CreateChn(ch, &attr));
+  CHECK(!RK_MPI_SYS_RegisterOutCb(&sink, OnDecodedFrame));
+  send(13);
+  CHECK(callback_frames == 1);
+  CHECK(!RK_MPI_VDEC_DestroyChn(ch));
+  CHECK(!RK_MPI_VDEC_CreateChn(ch, &attr));
+  send(14);
+  receive(14);
+  CHECK(callback_frames == 1);
   CHECK(!RK_MPI_MB_ReleaseBuffer(packet));
   CHECK(!RK_MPI_VDEC_DestroyChn(ch));
   CHECK(RK_MPI_SYS_StopGetMediaBuffer(RK_ID_VDEC, ch) < 0);

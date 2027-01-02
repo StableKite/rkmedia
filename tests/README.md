@@ -455,3 +455,20 @@ Backend zero means that the SDK did not report a selection. Hardware is 1
 and FULL VPU is 2. A build without the MPP decoder returns `-ENOSYS`.
 On a Rockchip board use `rkmedia_test_mpp_jpeg fixture/first.jpg
 fixture/first.nv12 --device` with the uniform FFmpeg fixture above.
+
+## Channel connections and callbacks
+
+With FFmpeg enabled, run
+`ctest --test-dir build -R '^(flow|mux_bind|video_decode|venc_control)$' --output-on-failure`.
+The tests cover duplicate connections, cycles, disconnecting an unrelated
+pair, callback registration before binding and shutdown with a full input
+queue. On a board with RGA, `rga_control` also checks that removing one
+connection to VMIX leaves the second input working.
+
+An output callback owns the delivered handle. Release it exactly once.
+The callback can run synchronously inside a submission or on a worker.
+Closing the same channel from its callback returns a busy error. For
+RGA, AENC, ADEC, VENC and VDEC, submitting recursively to the same channel
+also returns a busy error. Close the channel from another thread and allow
+the callback to return. Closing waits for outstanding calls to finish.
+Release a binding before destroying either endpoint.
