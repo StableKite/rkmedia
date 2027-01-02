@@ -19,9 +19,9 @@ RK_S32 color_tbl_argb_to_avuy(const RK_U32 *pu32RgbaTbl, RK_U32 *pu32AvuyTbl) {
     b = (pu32RgbaTbl[i] & 0x000000FF);
 
     // BT601
-    y = 16 + 0.257 * r + 0.504 * g + 0.098 * b;
-    u = 128 - 0.148 * r - 0.291 * g + 0.439 * b;
-    v = 128 + 0.439 * r - 0.368 * g - 0.071 * b;
+    y = static_cast<unsigned char>(16 + 0.257 * r + 0.504 * g + 0.098 * b);
+    u = static_cast<unsigned char>(128 - 0.148 * r - 0.291 * g + 0.439 * b);
+    v = static_cast<unsigned char>(128 + 0.439 * r - 0.368 * g - 0.071 * b);
     alpha = a;
 
     pu32AvuyTbl[i] = (RK_U32(alpha) << 24) | (v << 16) | (u << 8) | y;

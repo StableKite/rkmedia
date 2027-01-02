@@ -6,7 +6,6 @@
 #include "../parse_number.h"
 
 #include <assert.h>
-#include <unistd.h>
 
 #include "buffer.h"
 #ifdef RKMEDIA_MPP_HAS_DEC_BACKEND

@@ -201,6 +201,8 @@ _CAPI RK_S32 RK_MPI_VENC_RGN_SetPaletteId(
 _CAPI RK_S32 RK_MPI_VENC_StartRecvFrame(
     VENC_CHN VencChn, const VENC_RECV_PIC_PARAM_S *pstRecvParam);
 _CAPI RK_S32 RK_MPI_VENC_DestroyChn(VENC_CHN VencChn);
+// Borrowed readiness descriptor. Do not read or close it. Use poll on Linux
+// or PeekNamedPipe on the CRT descriptor's _get_osfhandle on Windows.
 _CAPI RK_S32 RK_MPI_VENC_GetFd(VENC_CHN VencChn);
 _CAPI RK_S32 RK_MPI_VENC_QueryStatus(VENC_CHN VencChn,
                                      VENC_CHN_STATUS_S *pstStatus);
@@ -251,6 +253,7 @@ _CAPI RK_S32 RK_MPI_AO_ClearChnBuf(AO_CHN AoChn);
 _CAPI RK_S32 RK_MPI_AENC_CreateChn(AENC_CHN AencChn,
                                    const AENC_CHN_ATTR_S *pstAttr);
 _CAPI RK_S32 RK_MPI_AENC_DestroyChn(AENC_CHN AencChn);
+// Same ownership and readiness rules as RK_MPI_VENC_GetFd.
 _CAPI RK_S32 RK_MPI_AENC_GetFd(AENC_CHN AencChn);
 /********************************************************************
  * Algorithm::Move Detection api

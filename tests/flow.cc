@@ -200,7 +200,7 @@ public:
       auto *routes = static_cast<Routes *>(flow);
       CHECK(in.size() == 1);
       if (in[0])
-        return routes->SetOutput(in[0], in[0]->GetUSTimeStamp());
+        return routes->SetOutput(in[0], static_cast<int>(in[0]->GetUSTimeStamp()));
       std::lock_guard<std::mutex> guard(routes->mutex);
       ++routes->ticks;
       routes->cond.notify_one();

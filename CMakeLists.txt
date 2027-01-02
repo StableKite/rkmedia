@@ -108,7 +108,7 @@ set_property(GLOBAL PROPERTY PREDEFINED_TARGETS_FOLDER "CMakeTargets")
 # ----------------------------------------------------------------------------
 # Compiler detection
 # ----------------------------------------------------------------------------
-if("${CMAKE_CXX_COMPILER_ID}" STREQUAL "Clang")
+if("${CMAKE_CXX_COMPILER_ID}" STREQUAL "Clang" AND NOT MSVC)
   set(CLANG true)
 endif()
 if("${CMAKE_CXX_COMPILER_ID}" STREQUAL "GNU")
@@ -250,18 +250,14 @@ if(CMAKE_BUILD_TYPE MATCHES "Release")
   set(CMAKE_CXX_VISIBILITY_PRESET hidden)
 endif()
 
-# set c++11
-set(CMAKE_CXX_STANDARD 11)
-# rtti may be expensive on Embedded Platform, obey Google C++ Style Guide
-# add_definitions(-fno-rtti)
-set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fno-rtti")
-
-# add PIC flag
-add_definitions(-fPIC)
-# set (CMAKE_SHARED_LINKER_FLAGS ${CMAKE_EXE_LINKER_FLAGS})
-
-# add_definitions(-fvisibility=hidden -fvisibility-inlines-hidden)
-set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fvisibility=hidden -fvisibility-inlines-hidden")
+if(WIN32)
+  set(CMAKE_CXX_STANDARD 17)
+  add_definitions(-DNOMINMAX -D_CRT_SECURE_NO_WARNINGS)
+else()
+  set(CMAKE_CXX_STANDARD 11)
+  add_definitions(-fPIC)
+  set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fno-rtti -fvisibility=hidden -fvisibility-inlines-hidden")
+endif()
 include_directories(./)
 
 if(USE_RKAIQ)
@@ -298,18 +294,20 @@ if(SANITIZER_DYNAMIC)
 	link_libraries(asan)
 endif()
 
-pkg_check_modules(LIBDRM libdrm)
-if(LIBDRM_FOUND)
-  add_definitions(-DLIBDRM)
-  include_directories(${LIBDRM_INCLUDE_DIRS})
-  set(EASY_MEDIA_DEPENDENT_LIBS drm)
-else()
-pkg_check_modules(LIBION libion)
-if(LIBION_FOUND)
-  add_definitions(-DLIBION)
-  include_directories(${LIBION_INCLUDE_DIRS})
-  set(EASY_MEDIA_DEPENDENT_LIBS ion)
-endif()
+if(NOT WIN32)
+  pkg_check_modules(LIBDRM libdrm)
+  if(LIBDRM_FOUND)
+    add_definitions(-DLIBDRM)
+    include_directories(${LIBDRM_INCLUDE_DIRS})
+    set(EASY_MEDIA_DEPENDENT_LIBS drm)
+  else()
+    pkg_check_modules(LIBION libion)
+    if(LIBION_FOUND)
+      add_definitions(-DLIBION)
+      include_directories(${LIBION_INCLUDE_DIRS})
+      set(EASY_MEDIA_DEPENDENT_LIBS ion)
+    endif()
+  endif()
 endif()
 
 if (MINILOGGER)
@@ -332,9 +330,16 @@ add_subdirectory(src)
 # Static factories register themselves in translation-unit initializers.
 # Keep all of them when linking an in-tree executable, as in the .pc file.
 add_library(rkmedia_runtime INTERFACE)
+if(BUILD_SHARED_LIBS AND CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
+  # In-tree clients use the same runtime and STL layout as the DLL.
+  target_compile_options(rkmedia_runtime INTERFACE $<$<COMPILE_LANGUAGE:CXX>:/wd4251>)
+endif()
 if(NOT BUILD_SHARED_LIBS AND UNIX)
   target_link_libraries(rkmedia_runtime INTERFACE
                         -Wl,--whole-archive easymedia -Wl,--no-whole-archive)
+elseif(NOT BUILD_SHARED_LIBS AND MSVC)
+  target_link_libraries(rkmedia_runtime INTERFACE easymedia
+                        "-WHOLEARCHIVE:\"$<TARGET_FILE:easymedia>\"")
 else()
   target_link_libraries(rkmedia_runtime INTERFACE easymedia)
 endif()

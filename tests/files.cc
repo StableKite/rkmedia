@@ -7,9 +7,14 @@
 
 #include <climits>
 #include <cstring>
-#include <dirent.h>
 #include <future>
+#ifdef _WIN32
+#include <filesystem>
+#include <process.h>
+#else
+#include <dirent.h>
 #include <unistd.h>
+#endif
 
 using namespace easymedia;
 
@@ -47,13 +52,15 @@ static void Files(const std::string &path) {
   CHECK(writer->Write(nullptr, 1, 1) != 1);
   CHECK(writer->Write(buf, SIZE_MAX, 2) != 2);
   CHECK(!ops.close(writer.get()));
-  CHECK(!unlink(renamed.c_str()));
+  CHECK(!remove(renamed.c_str()));
 
+#ifndef _WIN32
   if (access("/dev/full", W_OK) == 0) {
     auto full = Open(true, "/dev/full", "w");
     CHECK(full && full->WriteAndClose("x", 1, 1) == SIZE_MAX);
     CHECK(!full->Writeable());
   }
+#endif
 }
 
 static void Images(const std::string &path) {
@@ -122,20 +129,27 @@ static void WriteFlow(const std::string &dir, bool single) {
           std::future_status::ready);
   }
   sink.reset();
+  std::vector<std::string> names;
+#ifdef _WIN32
+  for (const auto &entry : std::filesystem::directory_iterator(dir))
+    if (entry.path().filename().string().find("out") == 0)
+      names.emplace_back(entry.path().string());
+#else
   DIR *files = opendir(dir.c_str());
   CHECK(files);
-  std::vector<std::string> names;
   while (auto entry = readdir(files))
     if (!strncmp(entry->d_name, "out", 3))
       names.emplace_back(dir + "/" + entry->d_name);
   closedir(files);
+#endif
   CHECK(names.size() == (single ? 2 : 1));
   for (const auto &name : names) {
     auto file = Open(false, name, "r");
     char data[10] = {};
     CHECK(file && file->Read(data, 1, sizeof(data)) == (single ? 4 : 8));
     CHECK(!strcmp(data, single ? "test" : "testtest"));
-    CHECK(!unlink(name.c_str()));
+    file.reset();
+    CHECK(!remove(name.c_str()));
   }
 }
 
@@ -203,8 +217,13 @@ static void Flows(const std::string &path) {
 #endif
 
 int main() {
+#ifdef _WIN32
+  const auto dir = "rkmedia-files-" + std::to_string(_getpid());
+  CHECK(std::filesystem::create_directory(dir));
+#else
   char dir[] = "/tmp/rkmedia-files-XXXXXX";
   CHECK(mkdtemp(dir));
+#endif
   const std::string path = std::string(dir) + "/frames";
   Files(path);
 #ifdef TEST_FILE_FLOW
@@ -213,5 +232,10 @@ int main() {
   WriteFlow(dir, true);
 #endif
   Images(path);
-  CHECK(!unlink(path.c_str()) && !rmdir(dir));
+  CHECK(!remove(path.c_str()));
+#ifdef _WIN32
+  CHECK(std::filesystem::remove(dir));
+#else
+  CHECK(!rmdir(dir));
+#endif
 }

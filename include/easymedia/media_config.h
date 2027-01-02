@@ -194,12 +194,12 @@ typedef struct RgaConfig_ {
 #include <map>
 
 namespace easymedia {
-extern const char *rc_quality_strings[7];
-extern const char *rc_mode_strings[4];
-const char *ConvertRcQuality(const std::string &s);
-const char *ConvertRcMode(const std::string &s);
-bool ParseMediaConfigFromMap(std::map<std::string, std::string> &params,
-                             MediaConfig &mc);
+extern _API const char *rc_quality_strings[7];
+extern _API const char *rc_mode_strings[4];
+_API const char *ConvertRcQuality(const std::string &s);
+_API const char *ConvertRcMode(const std::string &s);
+_API bool ParseMediaConfigFromMap(std::map<std::string, std::string> &params,
+                                 MediaConfig &mc);
 _API std::vector<EncROIRegion>
 StringToRoiRegions(const std::string &str_regions);
 _API std::string to_param_string(const ImageConfig &img_cfg);

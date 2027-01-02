@@ -7,7 +7,7 @@
 #include <climits>
 #include <cmath>
 #include <cstring>
-#include <strings.h>
+#include "platform.h"
 
 #include "encoder.h"
 #include "key_string.h"
@@ -26,7 +26,7 @@ const char *rc_mode_strings[4] = {KEY_VBR, KEY_CBR, KEY_FIXQP, KEY_AVBR};
 static const char *convert2constchar(const std::string &s, const char *array[],
                                      size_t array_len) {
   for (size_t i = 0; i < array_len; i++)
-    if (!strcasecmp(s.c_str(), array[i]))
+    if (EqualIgnoreCase(s.c_str(), array[i]))
       return array[i];
   return nullptr;
 }
@@ -552,7 +552,8 @@ int video_move_detect_set_rects(std::shared_ptr<Flow> &md_flow,
   if (rects.empty() ||
       rects.size() > sizeof(MoveDetectEvent::data) / sizeof(MoveDetecInfo))
     return -EINVAL;
-  return video_move_detect_set_rects(md_flow, rects.data(), rects.size());
+  return video_move_detect_set_rects(md_flow, rects.data(),
+                                     static_cast<int>(rects.size()));
 }
 
 int video_encoder_set_split(std::shared_ptr<Flow> &enc_flow, unsigned int mode,

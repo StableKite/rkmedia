@@ -12,6 +12,7 @@
 #include "muxer.h"
 #include "muxer_flow.h"
 #include "../parse_number.h"
+#include "../platform.h"
 #include "utils.h"
 
 namespace easymedia {
@@ -255,7 +256,7 @@ std::string MuxerFlow::GenFilePath() {
   if (file_time_en) {
     time_t t = time(NULL);
     struct tm tm = {};
-    if (!localtime_r(&t, &tm))
+    if (!LocalTime(t, tm))
       return {};
     char time_str[128] = {0};
 

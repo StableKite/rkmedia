@@ -10,9 +10,11 @@
 #include <fcntl.h>
 #include <new>
 #include <string.h>
+#ifndef _WIN32
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#endif
 
 #include "key_string.h"
 #include "utils.h"
@@ -428,6 +430,7 @@ void MediaBuffer::CopyAttribute(MediaBuffer &src_attr) {
   eof = src_attr.IsEOF();
 }
 
+#ifndef _WIN32
 struct dma_buf_sync {
   uint64_t flags;
 };
@@ -439,10 +442,17 @@ struct dma_buf_sync {
 #define DMA_BUF_SYNC_END (1 << 2)
 #define DMA_BUF_BASE 'b'
 #define DMA_BUF_IOCTL_SYNC _IOW(DMA_BUF_BASE, 0, struct dma_buf_sync)
+#endif
 
 int SyncDmaBuffer(int fd, bool readonly, bool start) {
   if (fd < 0)
     return 0;
+#ifdef _WIN32
+  (void)readonly;
+  (void)start;
+  errno = ENOTSUP;
+  return -1;
+#else
   struct dma_buf_sync sync = {};
   sync.flags = (readonly ? DMA_BUF_SYNC_READ : DMA_BUF_SYNC_RW) |
                (start ? DMA_BUF_SYNC_START : DMA_BUF_SYNC_END);
@@ -453,6 +463,7 @@ int SyncDmaBuffer(int fd, bool readonly, bool start) {
   if (ret < 0)
     RKMEDIA_LOGI("%s: %s\n", __func__, strerror(errno));
   return ret;
+#endif
 }
 
 void MediaBuffer::BeginCPUAccess(bool readonly) {

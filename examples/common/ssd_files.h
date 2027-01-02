@@ -13,6 +13,40 @@
 #define NUM_RESULTS 1917
 #define NUM_CLASS 91
 
+static int ssd_read_line(char **line, size_t *capacity, FILE *fp) {
+#ifndef _WIN32
+  const ssize_t len = getline(line, capacity, fp);
+  return len < 0 || memchr(*line, '\0', (size_t)len) ? -1 : 0;
+#else
+  size_t used = 0;
+  for (;;) {
+    const int c = fgetc(fp);
+    if (c == EOF) {
+      if (!used || ferror(fp))
+        return -1;
+      break;
+    }
+    if (!c)
+      return -1;
+    if (used + 1 >= *capacity) {
+      if (*capacity > (size_t)-1 / 2)
+        return -1;
+      const size_t next = *capacity ? *capacity * 2 : 128;
+      char *grown = (char *)realloc(*line, next);
+      if (!grown)
+        return -1;
+      *line = grown;
+      *capacity = next;
+    }
+    (*line)[used++] = (char)c;
+    if (c == '\n')
+      break;
+  }
+  (*line)[used] = '\0';
+  return 0;
+#endif
+}
+
 static int loadLabelName(const char *path, char names[][OBJ_NAME_MAX_SIZE]) {
   FILE *fp = fopen(path, "r");
   if (!fp)
@@ -22,7 +56,7 @@ static int loadLabelName(const char *path, char names[][OBJ_NAME_MAX_SIZE]) {
   char *line = NULL;
   size_t capacity = 0;
   for (int i = 0; i < NUM_CLASS; ++i) {
-    if (getline(&line, &capacity, fp) < 0)
+    if (ssd_read_line(&line, &capacity, fp) < 0)
       goto done;
     size_t length = strcspn(line, "\r\n");
     if (length == 0 || length >= OBJ_NAME_MAX_SIZE)
@@ -46,7 +80,7 @@ static int loadBoxPriors(const char *path, float priors[][NUM_RESULTS]) {
   char *line = NULL;
   size_t capacity = 0;
   for (int i = 0; i < 4; ++i) {
-    if (getline(&line, &capacity, fp) < 0)
+    if (ssd_read_line(&line, &capacity, fp) < 0)
       goto done;
     char *start = line;
     for (int j = 0; j < NUM_RESULTS; ++j) {

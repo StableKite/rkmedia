@@ -4,17 +4,23 @@
 
 #include "utils.h"
 #include "parse_number.h"
+#include "platform.h"
+#include "log_level.h"
 
 #include <errno.h>
+#include <stdio.h>
+#include <string.h>
+#ifdef _WIN32
+#include <atomic>
+#include <windows.h>
+#else
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
-#include <strings.h>
 #include <sys/eventfd.h>
-#include <stdio.h>
-#include <string.h>
 #include <sys/inotify.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <mutex>
@@ -27,6 +33,7 @@ enum { LOG_METHOD_MINILOG, LOG_METHOD_PRINT };
 
 int rkmedia_log_method = LOG_METHOD_PRINT;
 
+#ifndef _WIN32
 static bool WriteAll(int fd, const void *buffer, size_t size) {
   const char *ptr = static_cast<const char *>(buffer);
   while (size > 0) {
@@ -42,6 +49,7 @@ static bool WriteAll(int fd, const void *buffer, size_t size) {
   }
   return true;
 }
+#endif
 
 _API short g_level_list[RK_ID_BUTT] = {
     LOG_LEVEL_INFO, // g_unknow_log_level
@@ -73,40 +81,60 @@ _API const char *mod_tag_list[RK_ID_BUTT] = {
     "ADEC", "ALGO_MD", "ALGO_OD", "RGA", "VMIX", "MUXER"};
 
 #ifndef RKMEDIA_LOG_FILE_PATH
+#ifdef _WIN32
+#define RKMEDIA_LOG_FILE_PATH ""
+#else
 #define RKMEDIA_LOG_FILE_PATH "/tmp/loglevel"
+#endif
 #endif
 #define LOG_FILE_PATH RKMEDIA_LOG_FILE_PATH
 namespace {
 
-void ReadLogLevel(const char *path) {
+bool ReadLogLevel(const char *path) {
+  char text[64];
+#ifdef _WIN32
+  FILE *file = fopen(path, "rb");
+  if (!file)
+    return false;
+  const size_t len = fread(text, 1, sizeof(text), file);
+  const bool failed = ferror(file) != 0;
+  if (fclose(file) || failed)
+    return false;
+#else
   int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
   if (fd < 0)
-    return;
-  char text[64];
+    return false;
   ssize_t len;
   do {
     len = read(fd, text, sizeof(text));
   } while (len < 0 && errno == EINTR);
   close(fd);
+#endif
   if (len <= 0 || static_cast<size_t>(len) == sizeof(text))
-    return;
+    return false;
   text[len] = '\0';
   char *eq = strchr(text, '=');
   if (!eq)
-    return;
+    return false;
   *eq++ = '\0';
   int level;
   if (!easymedia::ParseInt(eq, level) || level < SHRT_MIN || level > SHRT_MAX)
-    return;
-  const bool all = !strcasecmp(text, "all");
+    return false;
+  const bool all = easymedia::EqualIgnoreCase(text, "all");
   for (int i = 0; i < RK_ID_BUTT; ++i) {
-    if (all || !strcasecmp(text, mod_tag_list[i]))
-      __atomic_store_n(&g_level_list[i], level, __ATOMIC_RELAXED);
+    if (all || easymedia::EqualIgnoreCase(text, mod_tag_list[i]))
+      SetLogLevel(i, level);
   }
+  return true;
 }
 
-// A single joinable worker owns the watch. The wake descriptor allows
-// deinitialization to finish immediately even if the log file never changes.
+#ifdef _WIN32
+// Loading or unloading a Windows DLL must not wait for a worker holding
+// the loader lock. Refresh at most ten times per second on log reads.
+std::atomic<bool> monitoring{false};
+#endif
+
+// Linux uses a joinable inotify worker and a wake descriptor for shutdown.
 class LogMonitor {
 public:
   ~LogMonitor() { Stop(); }
@@ -133,9 +161,17 @@ public:
     else if (level && strstr(level, "DBG"))
       initial = LOG_LEVEL_DBG;
     for (int i = 0; i < RK_ID_BUTT; ++i)
-      __atomic_store_n(&g_level_list[i], initial, __ATOMIC_RELAXED);
+      SetLogLevel(i, initial);
     const char *file = getenv("RKMEDIA_LOG_FILE");
     path = file && *file ? file : LOG_FILE_PATH;
+#ifdef _WIN32
+    // Monitoring is opt-in. Do not truncate an existing configuration.
+    if (!path.empty()) {
+      modified = {};
+      next_check = 0;
+      monitoring = true;
+    }
+#else
     int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC |
                                     O_NONBLOCK, 0644);
     if (fd < 0)
@@ -159,6 +195,7 @@ public:
       CloseDescriptors();
       return;
     }
+#endif
     running = true;
   }
 
@@ -166,14 +203,40 @@ public:
     std::lock_guard<std::mutex> guard(lock);
     if (!running)
       return;
+#ifdef _WIN32
+    monitoring = false;
+#else
     const uint64_t signal = 1;
     WriteAll(wake, &signal, sizeof(signal));
     pthread_join(thread, nullptr);
-    running = false;
     CloseDescriptors();
+#endif
+    running = false;
   }
 
+#ifdef _WIN32
+  void Refresh() {
+    const auto now = GetTickCount64();
+    if (now < next_check.load(std::memory_order_relaxed))
+      return;
+    std::unique_lock<std::mutex> guard(lock, std::try_to_lock);
+    if (!guard.owns_lock() || !running || now < next_check)
+      return;
+    next_check = now + 100;
+    WIN32_FILE_ATTRIBUTE_DATA attr;
+    if (GetFileAttributesExA(path.c_str(), GetFileExInfoStandard, &attr) &&
+        !(attr.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
+        CompareFileTime(&modified, &attr.ftLastWriteTime) != 0 &&
+        ReadLogLevel(path.c_str()))
+      modified = attr.ftLastWriteTime;
+  }
+#endif
+
 private:
+#ifdef _WIN32
+  FILETIME modified{};
+  std::atomic<ULONGLONG> next_check{0};
+#else
   static void *Run(void *arg) {
     auto &state = *static_cast<LogMonitor *>(arg);
     struct pollfd fds[] = {{state.watch, POLLIN, 0}, {state.wake, POLLIN, 0}};
@@ -205,11 +268,12 @@ private:
     wake = watch = -1;
   }
 
-  std::mutex lock;
-  std::string path;
   pthread_t thread{};
   int wake = -1;
   int watch = -1;
+#endif
+  std::mutex lock;
+  std::string path;
   bool running = false;
 };
 
@@ -219,6 +283,17 @@ LogMonitor &Monitor() {
 }
 
 } // namespace
+
+#ifdef _WIN32
+short rkmedia_read_log_level(short *level) {
+  if (monitoring.load(std::memory_order_relaxed)) {
+    const int saved_errno = errno;
+    Monitor().Refresh();
+    errno = saved_errno;
+  }
+  return _InterlockedCompareExchange16(level, 0, 0);
+}
+#endif
 
 _API void LOG_INIT() { Monitor().Start(); }
 _API void LOG_DEINIT() { Monitor().Stop(); }
@@ -349,6 +424,13 @@ bool string_end_withs(std::string const &fullString,
 _API bool DumpToFile(std::string path, const char *ptr, size_t len) {
   if (!ptr && len)
     return false;
+#ifdef _WIN32
+  FILE *file = fopen(path.c_str(), "wb");
+  if (!file)
+    return false;
+  const bool written = !len || fwrite(ptr, 1, len, file) == len;
+  return fclose(file) == 0 && written;
+#else
   int fd = open(path.c_str(), O_CREAT | O_WRONLY | O_TRUNC | O_SYNC | O_CLOEXEC, 0644);
   if (fd < 0) {
     RKMEDIA_LOGI("Fail to open %s\n", path.c_str());
@@ -357,6 +439,7 @@ _API bool DumpToFile(std::string path, const char *ptr, size_t len) {
   RKMEDIA_LOGD("dump to %s, size %zu\n", path.c_str(), len);
   bool written = WriteAll(fd, ptr, len);
   return close(fd) == 0 && written;
+#endif
 }
 
 

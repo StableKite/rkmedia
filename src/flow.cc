@@ -9,7 +9,7 @@
 #include <climits>
 #include <cmath>
 #include <sstream>
-#include <sys/prctl.h>
+#include "platform.h"
 
 #include "buffer.h"
 #include "key_string.h"
@@ -189,7 +189,7 @@ void FlowCoroutine::RunOnce() {
 }
 
 void FlowCoroutine::WhileRun() {
-  prctl(PR_SET_NAME, this->name.c_str());
+  SetWorkerName(this->name.c_str());
   RKMEDIA_LOGD("flow-name %s\n", this->name.c_str());
   while (!flow->quit && flow->enable)
     RunOnce();
@@ -200,7 +200,7 @@ void FlowCoroutine::WhileRunSleep() {
   const auto period = duration_cast<steady_clock::duration>(
       duration<double, std::milli>(interval));
   auto next = steady_clock::now();
-  prctl(PR_SET_NAME, this->name.c_str());
+  SetWorkerName(this->name.c_str());
   RKMEDIA_LOGD("flow-name %s\n", this->name.c_str());
 
   while (flow->enable) {
@@ -507,8 +507,9 @@ int Flow::GetCachedBufferNum(unsigned int &total, unsigned int &used) {
   for (auto &worker : coroutines)
     if (worker->IsProcessing())
       ++occupied;
-  total = std::min<uint64_t>(UINT_MAX, std::max(capacity, occupied));
-  used = std::min<uint64_t>(UINT_MAX, occupied);
+  total = static_cast<unsigned>(
+      std::min<uint64_t>(UINT_MAX, (std::max)(capacity, occupied)));
+  used = static_cast<unsigned>(std::min<uint64_t>(UINT_MAX, occupied));
   return 0;
 }
 
@@ -873,7 +874,11 @@ void Flow::UpdateDownFlowCount() {
     if (!dm.valid)
       continue;
     AutoLockMutex lock(dm.list_mtx);
-    down_flow_num += dm.flows.size();
+    if (dm.flows.size() >= static_cast<size_t>(INT_MAX - down_flow_num)) {
+      down_flow_num = INT_MAX;
+      break;
+    }
+    down_flow_num += static_cast<int>(dm.flows.size());
   }
   if (down_flow_num)
     source_start_cond_mtx->notify();
@@ -1165,7 +1170,8 @@ size_t FlowOutputHoldInput(std::shared_ptr<MediaBuffer> &out_buffer,
   size_t i = 0;
   for (; i < input_vector.size(); i++)
     if (out_buffer != input_vector[i])
-      out_buffer->SetRelatedSPtr(input_vector[i], i);
+      out_buffer->SetRelatedSPtr(input_vector[i],
+                                  i <= INT_MAX ? static_cast<int>(i) : -1);
   return i;
 }
 

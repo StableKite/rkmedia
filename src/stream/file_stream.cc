@@ -6,11 +6,59 @@
 
 #include <errno.h>
 #include <stdio.h>
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#include <windows.h>
+#endif
 
 #include "media_type.h"
 #include "utils.h"
 
 namespace easymedia {
+
+#ifdef _WIN32
+// Allow ReName while the stream remains open. Translate the POSIX "e"
+// modifier to non-inheritance without passing it to the Windows CRT.
+static FILE *OpenMediaFile(const char *path, const std::string &mode) {
+  const char operation = mode.front();
+  const bool update = mode.find('+') != std::string::npos;
+  const bool text = mode.find('t') != std::string::npos;
+  const bool exclusive = mode.find('x') != std::string::npos;
+  if (mode.find_first_not_of("+btex", 1) != std::string::npos ||
+      (exclusive && operation != 'w') ||
+      (text && mode.find('b') != std::string::npos)) {
+    errno = EINVAL;
+    return nullptr;
+  }
+  const DWORD access = update ? GENERIC_READ | GENERIC_WRITE
+                              : operation == 'r' ? GENERIC_READ : GENERIC_WRITE;
+  const DWORD create = exclusive ? CREATE_NEW : operation == 'r' ? OPEN_EXISTING
+                                   : operation == 'a' ? OPEN_ALWAYS : CREATE_ALWAYS;
+  HANDLE h = CreateFileA(path, access,
+                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                         nullptr, create, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (h == INVALID_HANDLE_VALUE) {
+    const DWORD error = GetLastError();
+    errno = error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND
+                ? ENOENT : error == ERROR_FILE_EXISTS ? EEXIST : EACCES;
+    return nullptr;
+  }
+  int flags = _O_NOINHERIT | (text ? _O_TEXT : _O_BINARY);
+  if (operation == 'a')
+    flags |= _O_APPEND;
+  const int fd = _open_osfhandle(reinterpret_cast<intptr_t>(h), flags);
+  if (fd < 0) {
+    CloseHandle(h);
+    return nullptr;
+  }
+  const char crt_mode[] = {operation, text ? 't' : 'b', update ? '+' : '\0', '\0'};
+  FILE *file = _fdopen(fd, crt_mode);
+  if (!file)
+    _close(fd);
+  return file;
+}
+#endif
 
 class FileStream : public Stream {
 public:
@@ -41,12 +89,16 @@ public:
       errno = EBADF;
       return -1;
     }
+#ifdef _WIN32
+    return _fseeki64(file, offset, whence);
+#else
     const auto position = static_cast<off_t>(offset);
     if (position != offset) {
       errno = EOVERFLOW;
       return -1;
     }
     return fseeko(file, position, whence);
+#endif
   }
 
   long Tell() final {
@@ -121,7 +173,11 @@ public:
       errno = EINVAL;
       return -1;
     }
+#ifdef _WIN32
+    file = OpenMediaFile(path.c_str(), open_mode);
+#else
     file = fopen(path.c_str(), open_mode.c_str());
+#endif
     if (!file)
       return -1;
     SetReadable(!output);

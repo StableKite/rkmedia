@@ -4,7 +4,12 @@
 
 #include <climits>
 #include <thread>
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#else
 #include <unistd.h>
+#endif
 
 using namespace easymedia;
 
@@ -170,13 +175,21 @@ static void TestDmaSync() {
   CHECK(!RK_MPI_MB_BeginCPUAccess(mb, RK_TRUE));
   CHECK(!RK_MPI_MB_EndCPUAccess(mb, RK_TRUE));
   int pipes[2];
+#ifdef _WIN32
+  CHECK(!_pipe(pipes, 4096, _O_BINARY | _O_NOINHERIT));
+#else
   CHECK(!pipe(pipes));
+#endif
   mb->rkmedia_mb->SetFD(pipes[0]);
   CHECK(RK_MPI_MB_BeginCPUAccess(mb, RK_TRUE) < 0);
   CHECK(RK_MPI_MB_EndCPUAccess(mb, RK_FALSE) < 0);
   CHECK(!RK_MPI_MB_SetSize(mb, 32));
   CHECK(!MediaBuffer::Clone(*mb->rkmedia_mb));
+#ifdef _WIN32
+  CHECK(!_close(pipes[0]) && !_close(pipes[1]));
+#else
   CHECK(!close(pipes[0]) && !close(pipes[1]));
+#endif
   CHECK(!RK_MPI_MB_ReleaseBuffer(mb));
 }
 
@@ -201,10 +214,16 @@ static void TestBounds() {
   CHECK(mb.GetUSTimeStamp() == 42000500);
   mb.SetAtomicTimeVal({-3, 250000});
   CHECK(mb.GetAtomicClock() == -2750000);
-  if (sizeof(time_t) == 8) {
-    mb.SetTimeVal({static_cast<time_t>(INT64_MAX / 1000000), 999999});
-    mb.SetAtomicTimeVal({static_cast<time_t>(INT64_MIN), 0});
+  using Seconds = decltype(timeval::tv_sec);
+  if (sizeof(Seconds) == 8) {
+    mb.SetTimeVal({static_cast<Seconds>(INT64_MAX / 1000000), 999999});
+    mb.SetAtomicTimeVal({static_cast<Seconds>(INT64_MIN), 0});
     CHECK(mb.GetUSTimeStamp() == 42000500 && mb.GetAtomicClock() == -2750000);
+  } else {
+    mb.SetTimeVal({INT32_MAX, 999999});
+    mb.SetAtomicTimeVal({INT32_MIN, 0});
+    CHECK(mb.GetUSTimeStamp() == INT32_MAX * 1000000LL + 999999);
+    CHECK(mb.GetAtomicClock() == INT32_MIN * 1000000LL);
   }
   SampleInfo info = {SAMPLE_FMT_S16, 2, 48000, 0};
   SampleBuffer samples(mb, info);

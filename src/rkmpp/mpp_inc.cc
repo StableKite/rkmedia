@@ -8,6 +8,7 @@
 
 #include "media_config.h"
 #include "media_type.h"
+#include "../platform.h"
 #include "utils.h"
 
 namespace easymedia {
@@ -136,7 +137,7 @@ MppEncRcQuality GetMPPRCQuality(const char *quality) {
   if (!quality)
     return MPP_ENC_RC_QUALITY_BUTT;
   for (size_t i = 0; i < ARRAY_ELEMS(rc_quality_strings); i++)
-    if (!strcasecmp(quality, rc_quality_strings[i]))
+    if (EqualIgnoreCase(quality, rc_quality_strings[i]))
       return mpp_rc_qualitys[i];
 
   return MPP_ENC_RC_QUALITY_BUTT;
@@ -152,7 +153,7 @@ MppEncRcMode GetMPPRCMode(const char *rc_mode) {
   if (!rc_mode)
     return MPP_ENC_RC_MODE_BUTT;
   for (size_t i = 0; i < ARRAY_ELEMS(rc_mode_strings); i++)
-    if (!strcasecmp(rc_mode, rc_mode_strings[i]))
+    if (EqualIgnoreCase(rc_mode, rc_mode_strings[i]))
       return mpp_rc_modes[i];
 
   return MPP_ENC_RC_MODE_BUTT;

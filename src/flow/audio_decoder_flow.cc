@@ -133,7 +133,7 @@ AudioDecoderFlow::AudioDecoderFlow(const char *param) {
     SetError(-EINVAL);
     return;
   }
-  input_size = samples * stride;
+  input_size = static_cast<int>(samples * stride);
 
   SlotMap sm;
   sm.input_slots.push_back(0);

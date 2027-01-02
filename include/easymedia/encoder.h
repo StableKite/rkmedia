@@ -29,7 +29,7 @@ DECLARE_REFLECTOR(Encoder)
   DEFINE_MEDIA_CHILD_FACTORY_EXTRA(REAL_PRODUCT)                               \
   DEFINE_MEDIA_NEW_PRODUCT_BY(REAL_PRODUCT, Encoder, Init() != true)
 
-class Encoder : public Codec {
+class _API Encoder : public Codec {
 public:
   virtual ~Encoder() = default;
   virtual bool InitConfig(const MediaConfig &cfg);

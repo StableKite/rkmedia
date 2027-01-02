@@ -104,8 +104,11 @@ int main() { MpiCmd cmd = MPP_DEC_GET_BACKEND;
       "encoding support without the obsolete smart-RC MV-list hint.")
   endif()
 
+  if(NOT ROCKCHIP_MPP_LINK_LIBRARIES)
+    set(ROCKCHIP_MPP_LINK_LIBRARIES ${ROCKCHIP_MPP_LIBRARIES})
+  endif()
   set(EASY_MEDIA_DEPENDENT_LIBS
-    ${EASY_MEDIA_DEPENDENT_LIBS} ${ROCKCHIP_MPP_LIBRARIES})
+    ${EASY_MEDIA_DEPENDENT_LIBS} ${ROCKCHIP_MPP_LINK_LIBRARIES})
 
   if (RKMPP_ENCODER)
     if (RKMPP_ENCODER_OSD)
@@ -152,9 +155,11 @@ endif()
 option(FLOW "compile: flow" ON)
 if(FLOW)
   add_subdirectory(flow)
-  set(EASY_MEDIA_DEPENDENT_LIBS ${EASY_MEDIA_DEPENDENT_LIBS} pthread)
-  if(COMPILES_MINIMEDIA)
-    set(MINI_MEDIA_DEPENDENT_LIBS ${MINI_MEDIA_DEPENDENT_LIBS} pthread)
+  if(NOT WIN32)
+    set(EASY_MEDIA_DEPENDENT_LIBS ${EASY_MEDIA_DEPENDENT_LIBS} pthread)
+    if(COMPILES_MINIMEDIA)
+      set(MINI_MEDIA_DEPENDENT_LIBS ${MINI_MEDIA_DEPENDENT_LIBS} pthread)
+    endif()
   endif()
 endif()
 
@@ -206,6 +211,15 @@ set(LIBRARY_VERSION 1.0.1)
 set(LIBRARY_NAME easymedia)
 
 add_library(${LIBRARY_NAME} ${EASY_MEDIA_SOURCE_FILES})
+if(WIN32 AND BUILD_SHARED_LIBS)
+  target_compile_definitions(${LIBRARY_NAME} PRIVATE EASYMEDIA_BUILD_DLL
+                             INTERFACE EASYMEDIA_USE_DLL)
+  if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
+    # The existing C++ ABI includes STL members. The DLL and its C++
+    # clients must use the same MSVC runtime and iterator debug level.
+    target_compile_options(${LIBRARY_NAME} PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/wd4251>)
+  endif()
+endif()
 if(RKMPP AND RKMPP_DECODER)
   target_compile_definitions(${LIBRARY_NAME} PRIVATE RKMEDIA_MPP_DECODER_ENABLED)
 endif()
@@ -259,6 +273,7 @@ endif()
 # cmake-format: on
 
 install(TARGETS ${LIBRARY_NAME}
+        RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
         ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
         LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
         PUBLIC_HEADER DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/easymedia")
@@ -266,6 +281,11 @@ install(TARGETS ${LIBRARY_NAME}
 # Static registrars need the entire archive, followed by its dependencies.
 # Strip build-time SDK paths so the installed .pc also works in a sysroot.
 set(RKMEDIA_PC_EASYMEDIA_LIBS "-leasymedia")
+if(WIN32 AND BUILD_SHARED_LIBS)
+  set(RKMEDIA_PC_DEFINITIONS " -DEASYMEDIA_USE_DLL")
+elseif(MSVC)
+  set(RKMEDIA_PC_EASYMEDIA_LIBS "-leasymedia -WHOLEARCHIVE:easymedia.lib")
+endif()
 if(NOT BUILD_SHARED_LIBS AND UNIX)
   set(RKMEDIA_PC_EASYMEDIA_LIBS "-Wl,--whole-archive -leasymedia -Wl,--no-whole-archive")
   foreach(dep IN LISTS EASY_MEDIA_DEPENDENT_LIBS)

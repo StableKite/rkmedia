@@ -3,6 +3,33 @@
 Use a fresh build directory per profile. The test targets are opt-in. The normal
 full SDK dependency checks remain enabled unless explicitly disabled.
 
+## Windows x64 core
+
+From a Visual Studio x64 developer prompt with CMake and Ninja, run
+
+```powershell
+cmake -S . -B build/win -G Ninja -DRKMEDIA_FULL_BUILD=OFF -DRKMEDIA_BUILD_TESTS=ON -DBUILD_SHARED_LIBS=ON -DRKMEDIA_ENABLE_LTO=OFF
+cmake --build build/win -j4
+$env:PATH = "$PWD/build/win/src;$env:PATH"
+ctest --test-dir build/win --output-on-failure
+cmake --install build/win --prefix "$PWD/build/sdk"
+```
+
+Use C++17 and the same MSVC runtime, architecture and iterator debug level
+as the DLL. Define `EASYMEDIA_USE_DLL`, include `sdk/include/easymedia`,
+link `sdk/lib/easymedia.lib` and deploy `sdk/bin/easymedia.dll`.
+The existing C++ interface contains STL members. The MSVC DLL and its
+in-tree clients use `/wd4251` for this layout. No other warning is disabled.
+For a static
+build use a fresh directory, set `BUILD_SHARED_LIBS=OFF`, omit the DLL
+definition and use `/WHOLEARCHIVE:easymedia.lib` to keep static factories.
+The core profile includes the C API, buffers, flows, file streams and
+configuration. Hardware integration and external codecs need their SDKs.
+Without an MPP decoder, `DecodeJpegToNv12` reports `-ENOSYS`.
+Windows checks an explicitly selected `RKMEDIA_LOG_FILE` on log level reads
+at most ten times per second. It leaves the file intact. No worker runs
+when the DLL is unloaded.
+
 ## Linux host
 
 ```sh

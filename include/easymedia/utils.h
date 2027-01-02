@@ -27,13 +27,13 @@
 #define MOD_TAG RK_ID_SYS
 #endif
 
-extern short g_level_list[RK_ID_BUTT];
-extern int rkmedia_log_method;
-extern const char *mod_tag_list[RK_ID_BUTT];
+extern _API short g_level_list[RK_ID_BUTT];
+extern _API int rkmedia_log_method;
+extern _API const char *mod_tag_list[RK_ID_BUTT];
 
-#if defined(_MSC_VER) && !defined(__clang__)
-#include <intrin.h>
-#define RKMEDIA_LOG_LEVEL(p) _InterlockedCompareExchange16((p), 0, 0)
+#ifdef _WIN32
+_API short rkmedia_read_log_level(short *level);
+#define RKMEDIA_LOG_LEVEL(p) rkmedia_read_log_level(p)
 #else
 #define RKMEDIA_LOG_LEVEL(p) __atomic_load_n((p), __ATOMIC_RELAXED)
 #endif

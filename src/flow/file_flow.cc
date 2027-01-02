@@ -9,6 +9,7 @@
 #include "buffer.h"
 #include "flow.h"
 #include "stream.h"
+#include "../platform.h"
 #include "utils.h"
 
 namespace easymedia {
@@ -214,7 +215,7 @@ std::string FileWriteFlow::GenFilePath() {
   const auto now = time(nullptr);
   struct tm local;
   char time_str[32];
-  if (!localtime_r(&now, &local) ||
+  if (!LocalTime(now, local) ||
       !strftime(time_str, sizeof(time_str), "_%Y%m%d_%H%M%S", &local))
     return {};
 

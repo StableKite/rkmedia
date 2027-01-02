@@ -44,7 +44,7 @@ DECLARE_REFLECTOR(Decoder)
 #define DEFINE_AUDIO_DECODER_FACTORY(REAL_PRODUCT)                             \
   DEFINE_DECODER_FACTORY(REAL_PRODUCT, AudioDecoder)
 
-class Decoder : public Codec {
+class _API Decoder : public Codec {
 public:
   virtual ~Decoder() = default;
   virtual bool InitConfig(const MediaConfig &cfg);

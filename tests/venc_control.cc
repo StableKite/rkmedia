@@ -9,8 +9,32 @@
 #include <climits>
 #include <cstring>
 #include <future>
+#ifdef _WIN32
+#include <io.h>
+#else
 #include <poll.h>
+#endif
 #include <thread>
+
+static int WaitForPacket(int fd, int timeout_ms) {
+#ifdef _WIN32
+  const auto deadline = std::chrono::steady_clock::now() +
+                        std::chrono::milliseconds(timeout_ms);
+  HANDLE pipe = reinterpret_cast<HANDLE>(_get_osfhandle(fd));
+  do {
+    DWORD available = 0;
+    if (!PeekNamedPipe(pipe, nullptr, 0, nullptr, &available, nullptr))
+      return -1;
+    if (available)
+      return 1;
+    std::this_thread::yield();
+  } while (std::chrono::steady_clock::now() < deadline);
+  return 0;
+#else
+  pollfd ready{fd, POLLIN, 0};
+  return poll(&ready, 1, timeout_ms);
+#endif
+}
 
 namespace easymedia {
 
@@ -378,8 +402,8 @@ int main() {
   CHECK(!RK_MPI_VENC_StartRecvFrame(id, &limit));
   CHECK(RK_MPI_VENC_StartRecvFrame(id, nullptr) != 0);
   Send();
-  pollfd ready{RK_MPI_VENC_GetFd(id), POLLIN, 0};
-  CHECK(ready.fd >= 0 && poll(&ready, 1, 3000) == 1);
+  const int ready = RK_MPI_VENC_GetFd(id);
+  CHECK(ready >= 0 && WaitForPacket(ready, 3000) == 1);
   CHECK(ChannelProbe::applied & VideoEncoder::kSuperFrmChange);
   CHECK(ChannelProbe::applied & VideoEncoder::kUserDataChange);
   CHECK(ChannelProbe::applied & VideoEncoder::kROICfgChange);
@@ -390,7 +414,7 @@ int main() {
   auto packet = RK_MPI_SYS_GetMediaBuffer(RK_ID_VENC, id, 1000);
   CHECK(packet && RK_MPI_MB_GetTimestamp(packet) == 987654);
   CHECK(!RK_MPI_MB_ReleaseBuffer(packet));
-  CHECK(poll(&ready, 1, 0) == 0);
+  CHECK(WaitForPacket(ready, 0) == 0);
   CHECK(!RK_MPI_VENC_DestroyChn(id));
   CHECK(RK_MPI_VENC_QueryStatus(id, &status) != 0);
   CHECK(!RK_MPI_VENC_CreateChn(id, &config));

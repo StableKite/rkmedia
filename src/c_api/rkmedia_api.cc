@@ -10,8 +10,17 @@
 #include <cerrno>
 #include <sstream>
 #include <string>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <io.h>
+#include <winsock2.h>
+#else
 #include <unistd.h>
+#endif
 
+#include "../log_level.h"
 #include "encoder.h"
 #include "image.h"
 #include "key_string.h"
@@ -237,6 +246,22 @@ static int get_rga_format(PixelFormat f) {
 }
 #endif
 
+static int OpenQueuePipe(int fds[2]) {
+#ifdef _WIN32
+  return _pipe(fds, 4096, _O_BINARY | _O_NOINHERIT);
+#else
+  return pipe2(fds, O_CLOEXEC | O_NONBLOCK);
+#endif
+}
+
+static void CloseQueueFd(int fd) {
+#ifdef _WIN32
+  _close(fd);
+#else
+  close(fd);
+#endif
+}
+
 // The descriptor is readable while the queue is non-empty. A single token
 // avoids blocking a producer on pipe capacity for large configured depths.
 static void SignalQueue(RkmediaChannel &channel, bool ready) {
@@ -244,11 +269,25 @@ static void SignalQueue(RkmediaChannel &channel, bool ready) {
   if (fd < 0)
     return;
   int token = 0;
+#ifdef _WIN32
+  // Only the queue owner consumes notifications. Check for an empty pipe
+  // before draining, since the Windows CRT does not support O_NONBLOCK.
+  if (!ready) {
+    DWORD bytes = 0;
+    HANDLE handle = reinterpret_cast<HANDLE>(_get_osfhandle(fd));
+    if (!PeekNamedPipe(handle, nullptr, 0, nullptr, &bytes, nullptr) ||
+        bytes < sizeof(token))
+      return;
+  }
+  int result = ready ? _write(fd, &token, sizeof(token))
+                     : _read(fd, &token, sizeof(token));
+#else
   ssize_t result;
   do {
     result = ready ? write(fd, &token, sizeof(token))
                    : read(fd, &token, sizeof(token));
   } while (result < 0 && errno == EINTR);
+#endif
   if (result < 0 && errno != EAGAIN)
     RKMEDIA_LOGE("Queue notification failed: %s\n", strerror(errno));
 }
@@ -1527,8 +1566,8 @@ RK_S32 RK_MPI_SYS_SetFrameRate(MOD_ID_E enModID, RK_S32 s32ChnID,
   }
 
   RK_S32 ret = 0;
-  ret = target_chn->rkmedia_flow->SetInputFpsControl(s32FpsInRatio,
-                                                     s32FpsOutRatio);
+  ret = target_chn->rkmedia_flow->SetInputFpsControl(
+      static_cast<int>(s32FpsInRatio), static_cast<int>(s32FpsOutRatio));
   target_mutex->unlock();
   if (ret)
     return -RK_ERR_SYS_ILLEGAL_PARAM;
@@ -1627,15 +1666,14 @@ RK_S32 RK_MPI_LOG_SetLevelConf(LOG_LEVEL_CONF_S *pstConf) {
 
   if (!strncmp(pstConf->cModName, "all", sizeof(pstConf->cModName))) {
     for (int i = 0; i < RK_ID_BUTT; i++) {
-      __atomic_store_n(&g_level_list[i], pstConf->s32Level, __ATOMIC_RELAXED);
+      SetLogLevel(i, pstConf->s32Level);
     }
     return RK_ERR_SYS_OK;
   }
 
   if ((pstConf->enModId < 0) || (pstConf->enModId >= RK_ID_BUTT))
     return -RK_ERR_SYS_ILLEGAL_PARAM;
-  __atomic_store_n(&g_level_list[pstConf->enModId], pstConf->s32Level,
-                   __ATOMIC_RELAXED);
+  SetLogLevel(pstConf->enModId, pstConf->s32Level);
 
   return RK_ERR_SYS_OK;
 }
@@ -1646,8 +1684,7 @@ RK_S32 RK_MPI_LOG_GetLevelConf(LOG_LEVEL_CONF_S *pstConf) {
 
   if ((pstConf->enModId < 0) || (pstConf->enModId >= RK_ID_BUTT))
     return -RK_ERR_SYS_ILLEGAL_PARAM;
-  pstConf->s32Level =
-      __atomic_load_n(&g_level_list[pstConf->enModId], __ATOMIC_RELAXED);
+  pstConf->s32Level = RKMEDIA_LOG_LEVEL(&g_level_list[pstConf->enModId]);
   snprintf(pstConf->cModName, sizeof(pstConf->cModName), "%s",
            ModIdToString(pstConf->enModId));
   return RK_ERR_SYS_OK;
@@ -2492,7 +2529,7 @@ static RK_S32 RkmediaCreateJpegSnapPipeline(RkmediaChannel *VenChn) {
   if (bEnableRga)
     VenChn->rkmedia_flow_list.push_back(video_rga_flow);
   VenChn->rkmedia_flow_list.push_back(video_jpeg_flow);
-  if (pipe2(VenChn->wake_fd, O_CLOEXEC | O_NONBLOCK) == -1) {
+  if (OpenQueuePipe(VenChn->wake_fd) == -1) {
     VenChn->wake_fd[0] = -1;
     VenChn->wake_fd[1] = -1;
     RKMEDIA_LOGW("Create pipe failed!\n");
@@ -2634,7 +2671,7 @@ static RK_S32 RkmediaCreateJpegLight(RkmediaChannel *VenChn) {
 
   VenChn->rkmedia_flow = video_jpeg_flow;
   VenChn->rkmedia_flow_list.push_back(video_jpeg_flow);
-  if (pipe2(VenChn->wake_fd, O_CLOEXEC | O_NONBLOCK) == -1) {
+  if (OpenQueuePipe(VenChn->wake_fd) == -1) {
     VenChn->wake_fd[0] = -1;
     VenChn->wake_fd[1] = -1;
     RKMEDIA_LOGW("Create pipe failed!\n");
@@ -3064,7 +3101,7 @@ RK_S32 RK_MPI_VENC_CreateChn(VENC_CHN VeChn, VENC_CHN_ATTR_S *stVencChnAttr) {
   RkmediaChnInitBuffer(&g_venc_chns[VeChn]);
   g_venc_chns[VeChn].rkmedia_flow->SetOutputCallBack(&g_venc_chns[VeChn],
                                                      FlowOutputCallback);
-  if (pipe2(g_venc_chns[VeChn].wake_fd, O_CLOEXEC | O_NONBLOCK) == -1) {
+  if (OpenQueuePipe(g_venc_chns[VeChn].wake_fd) == -1) {
     g_venc_chns[VeChn].wake_fd[0] = -1;
     g_venc_chns[VeChn].wake_fd[1] = -1;
     RKMEDIA_LOGW("Create pipe failed!\n");
@@ -3556,7 +3593,7 @@ RK_S32 RK_MPI_VENC_DestroyChn(VENC_CHN VeChn) {
   channel.out_cb = nullptr;
   for (int &fd : channel.wake_fd) {
     if (fd >= 0)
-      close(fd);
+      CloseQueueFd(fd);
     fd = -1;
   }
   channel.status = CHN_STATUS_CLOSED;
@@ -3599,7 +3636,8 @@ RK_S32 RK_MPI_VENC_QueryStatus(VENC_CHN VeChn, VENC_CHN_STATUS_S *pstStatus) {
 
   g_venc_chns[VeChn].buffer_list_mtx.lock();
   pstStatus->u32TotalPackets = g_venc_chns[VeChn].buffer_depth.load();
-  pstStatus->u32LeftPackets = g_venc_chns[VeChn].buffer_list.size();
+  pstStatus->u32LeftPackets =
+      static_cast<RK_U32>(g_venc_chns[VeChn].buffer_list.size());
   g_venc_chns[VeChn].buffer_list_mtx.unlock();
 
   return RK_ERR_SYS_OK;
@@ -4454,7 +4492,7 @@ RK_S32 RK_MPI_AENC_CreateChn(AENC_CHN AencChn, const AENC_CHN_ATTR_S *pstAttr) {
   if (!channel.rkmedia_flow)
     return -RK_ERR_AENC_BUSY;
   int fds[2];
-  if (pipe2(fds, O_CLOEXEC | O_NONBLOCK) < 0) {
+  if (OpenQueuePipe(fds) < 0) {
     channel.rkmedia_flow.reset();
     return -RK_ERR_AENC_BUSY;
   }
@@ -4483,11 +4521,11 @@ RK_S32 RK_MPI_AENC_DestroyChn(AENC_CHN AencChn) {
   RkmediaChnClearBuffer(&channel);
   channel.status = CHN_STATUS_CLOSED;
   if (channel.wake_fd[0] >= 0) {
-    close(channel.wake_fd[0]);
+    CloseQueueFd(channel.wake_fd[0]);
     channel.wake_fd[0] = -1;
   }
   if (channel.wake_fd[1] >= 0) {
-    close(channel.wake_fd[1]);
+    CloseQueueFd(channel.wake_fd[1]);
     channel.wake_fd[1] = -1;
   }
 

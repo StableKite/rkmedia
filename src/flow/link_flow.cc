@@ -106,16 +106,17 @@ bool process_buffer(Flow *f, MediaBufferVector &input_vector) {
   if (size > buffer->GetSize() || size > UINT_MAX || (size && !ptr))
     return false;
 
+  const auto bytes = static_cast<unsigned>(size);
   if (flow->link_type_ == LINK_VIDEO) {
     if (auto handler = flow->GetVideoHandler())
-      handler(ptr, size, buffer->GetUSTimeStamp(),
+      handler(ptr, bytes, buffer->GetUSTimeStamp(),
               (buffer->GetUserFlag() & MediaBuffer::kIntra) ? 1 : 0);
   } else if (flow->link_type_ == LINK_AUDIO) {
     if (auto handler = flow->GetAudioHandler())
-      handler(ptr, size, buffer->GetUSTimeStamp());
+      handler(ptr, bytes, buffer->GetUSTimeStamp());
   } else if (flow->link_type_ == LINK_PICTURE) {
     if (auto handler = flow->GetCaptureHandler())
-      handler(ptr, size, 0, nullptr);
+      handler(ptr, bytes, 0, nullptr);
   }
   return true;
 }

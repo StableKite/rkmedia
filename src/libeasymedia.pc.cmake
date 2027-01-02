@@ -8,4 +8,4 @@ Description: Easy Media interface library
 Version: @LIBRARY_VERSION@
 Libs: -L${libdir} @RKMEDIA_PC_EASYMEDIA_LIBS@
 Libs.private:
-Cflags: -I${includedir} -I${includedir}/easymedia
+Cflags: -I${includedir} -I${includedir}/easymedia@RKMEDIA_PC_DEFINITIONS@

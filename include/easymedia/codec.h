@@ -13,17 +13,17 @@
 namespace easymedia {
 
 class MediaBuffer;
-class Codec {
+class _API Codec {
 public:
   Codec();
   virtual ~Codec() = 0;
   static const char *GetCodecName() { return nullptr; }
   MediaConfig &GetConfig() { return config; }
   void SetConfig(const MediaConfig &cfg) { config = cfg; }
-  _API std::shared_ptr<MediaBuffer> GetExtraData(void **data = nullptr,
-                                                 size_t *size = nullptr);
+  std::shared_ptr<MediaBuffer> GetExtraData(void **data = nullptr,
+                                            size_t *size = nullptr);
   // With realloc=false external storage must outlive all returned views.
-  _API bool SetExtraData(void *data, size_t size, bool realloc = true);
+  bool SetExtraData(void *data, size_t size, bool realloc = true);
   void SetExtraData(const std::shared_ptr<MediaBuffer> &data) {
     extra_data = data;
   }
