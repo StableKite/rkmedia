@@ -27,6 +27,16 @@ public:
   virtual int Control(unsigned long int request, ...) final {
     va_list vl;
     va_start(vl, request);
+    if (request == S_ALLOW_THROUGH_COUNT) {
+      int *count = va_arg(vl, int *);
+      va_end(vl);
+      if (!count || filters.empty())
+        return -EINVAL;
+      int ret = 0;
+      for (auto &filter : filters)
+        ret |= filter->IoCtrl(request, count);
+      return ret;
+    }
     void *arg = request == S_RGA_STOP_LUMA ? nullptr : va_arg(vl, void *);
     va_end(vl);
     if ((!arg && request != S_RGA_STOP_LUMA) || filters.empty())

@@ -8,6 +8,9 @@ aux_source_directory(. EASY_MEDIA_SOURCE_FILES)
 
 if(COMPILES_MINIMEDIA)
   aux_source_directory(. MINI_MEDIA_SOURCE_FILES)
+  # Both libraries compile the same buffer allocator and logging code.
+  # Capture their dependencies before adding EasyMedia-only backends.
+  set(MINI_MEDIA_DEPENDENT_LIBS ${EASY_MEDIA_DEPENDENT_LIBS})
 endif()
 
 # ----------------------------------------------------------------------------
@@ -211,15 +214,18 @@ set(LIBRARY_VERSION 1.0.1)
 set(LIBRARY_NAME easymedia)
 
 add_library(${LIBRARY_NAME} ${EASY_MEDIA_SOURCE_FILES})
-if(WIN32 AND BUILD_SHARED_LIBS)
-  target_compile_definitions(${LIBRARY_NAME} PRIVATE EASYMEDIA_BUILD_DLL
-                             INTERFACE EASYMEDIA_USE_DLL)
-  if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
-    # The existing C++ ABI includes STL members. The DLL and its C++
-    # clients must use the same MSVC runtime and iterator debug level.
-    target_compile_options(${LIBRARY_NAME} PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/wd4251>)
+function(rkmedia_configure_dll target)
+  if(WIN32 AND BUILD_SHARED_LIBS)
+    target_compile_definitions(${target} PRIVATE EASYMEDIA_BUILD_DLL
+                               INTERFACE EASYMEDIA_USE_DLL)
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
+      # The existing C++ ABI includes STL members. The DLL and its C++
+      # clients must use the same MSVC runtime and iterator debug level.
+      target_compile_options(${target} PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/wd4251>)
+    endif()
   endif()
-endif()
+endfunction()
+rkmedia_configure_dll(${LIBRARY_NAME})
 if(RKMPP AND RKMPP_DECODER)
   target_compile_definitions(${LIBRARY_NAME} PRIVATE RKMEDIA_MPP_DECODER_ENABLED)
 endif()
@@ -236,6 +242,7 @@ set_target_properties(${LIBRARY_NAME} PROPERTIES SOVERSION 1)
 if(COMPILES_MINIMEDIA)
   set(MINI_LIBRARY_NAME minimedia)
   add_library(${MINI_LIBRARY_NAME} ${MINI_MEDIA_SOURCE_FILES})
+  rkmedia_configure_dll(${MINI_LIBRARY_NAME})
   file(GLOB MINI_MEDIA_RELEASE_HEADERS ${CMAKE_SOURCE_DIR}/include/rkmedia/*.h)
   set_target_properties(${MINI_LIBRARY_NAME}
                       PROPERTIES PUBLIC_HEADER "${MINI_MEDIA_RELEASE_HEADERS}")
@@ -280,35 +287,39 @@ install(TARGETS ${LIBRARY_NAME}
 
 # Static registrars need the entire archive, followed by its dependencies.
 # Strip build-time SDK paths so the installed .pc also works in a sysroot.
-set(RKMEDIA_PC_EASYMEDIA_LIBS "-leasymedia")
 if(WIN32 AND BUILD_SHARED_LIBS)
   set(RKMEDIA_PC_DEFINITIONS " -DEASYMEDIA_USE_DLL")
-elseif(MSVC)
-  set(RKMEDIA_PC_EASYMEDIA_LIBS "-leasymedia -WHOLEARCHIVE:easymedia.lib")
 endif()
-if(NOT BUILD_SHARED_LIBS AND UNIX)
-  set(RKMEDIA_PC_EASYMEDIA_LIBS "-Wl,--whole-archive -leasymedia -Wl,--no-whole-archive")
-  foreach(dep IN LISTS EASY_MEDIA_DEPENDENT_LIBS)
-    if(TARGET "${dep}")
-      get_target_property(location "${dep}" IMPORTED_LOCATION)
-      if(NOT location)
-        get_target_property(location "${dep}" IMPORTED_LIBNAME)
+function(rkmedia_pc_libs output name)
+  set(libs "-l${name}")
+  if(NOT BUILD_SHARED_LIBS AND MSVC)
+    string(APPEND libs " -WHOLEARCHIVE:${name}.lib")
+  elseif(NOT BUILD_SHARED_LIBS AND UNIX)
+    set(libs "-Wl,--whole-archive -l${name} -Wl,--no-whole-archive")
+    foreach(dep IN LISTS ARGN)
+      if(TARGET "${dep}")
+        get_target_property(location "${dep}" IMPORTED_LOCATION)
+        if(NOT location)
+          get_target_property(location "${dep}" IMPORTED_LIBNAME)
+        endif()
+        set(dep "${location}")
       endif()
-      set(dep "${location}")
-    endif()
-    if(IS_ABSOLUTE "${dep}")
-      get_filename_component(dep "${dep}" NAME)
-      string(REGEX REPLACE "^lib(.*)[.](so([.][0-9]+)*|a)$" "\\1" dep "${dep}")
-    endif()
-    if(dep AND NOT dep MATCHES "^-")
-      set(dep "-l${dep}")
-    endif()
-    if(dep)
-      string(APPEND RKMEDIA_PC_EASYMEDIA_LIBS " ${dep}")
-    endif()
-  endforeach()
-  string(APPEND RKMEDIA_PC_EASYMEDIA_LIBS " -lstdc++ -lm")
-endif()
+      if(IS_ABSOLUTE "${dep}")
+        get_filename_component(dep "${dep}" NAME)
+        string(REGEX REPLACE "^lib(.*)[.](so([.][0-9]+)*|a)$" "\\1" dep "${dep}")
+      endif()
+      if(dep AND NOT dep MATCHES "^-")
+        set(dep "-l${dep}")
+      endif()
+      if(dep)
+        string(APPEND libs " ${dep}")
+      endif()
+    endforeach()
+    string(APPEND libs " -lstdc++ -lm")
+  endif()
+  set(${output} "${libs}" PARENT_SCOPE)
+endfunction()
+rkmedia_pc_libs(RKMEDIA_PC_EASYMEDIA_LIBS ${LIBRARY_NAME} ${EASY_MEDIA_DEPENDENT_LIBS})
 file(RELATIVE_PATH RKMEDIA_PC_TO_PREFIX
      "${CMAKE_INSTALL_FULL_LIBDIR}/pkgconfig" "${CMAKE_INSTALL_PREFIX}")
 configure_file("libeasymedia.pc.cmake" "libeasymedia.pc" @ONLY)
@@ -317,8 +328,11 @@ install(FILES "${CMAKE_CURRENT_BINARY_DIR}/libeasymedia.pc"
 
 if(COMPILES_MINIMEDIA)
   install(TARGETS ${MINI_LIBRARY_NAME}
+          RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
           ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
-          LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}")
+          LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+          PUBLIC_HEADER DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/easymedia")
+  rkmedia_pc_libs(RKMEDIA_PC_MINIMEDIA_LIBS ${MINI_LIBRARY_NAME} ${MINI_MEDIA_DEPENDENT_LIBS})
   configure_file("libminimedia.pc.cmake" "libminimedia.pc" @ONLY)
   install(FILES "${CMAKE_CURRENT_BINARY_DIR}/libminimedia.pc"
           DESTINATION "${CMAKE_INSTALL_LIBDIR}/pkgconfig")

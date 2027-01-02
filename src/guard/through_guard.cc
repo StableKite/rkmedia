@@ -2,8 +2,12 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include "../parse_number.h"
 #include "buffer.h"
 #include "filter.h"
+
+#include <atomic>
+#include <utility>
 
 namespace easymedia {
 
@@ -17,7 +21,7 @@ public:
   virtual int IoCtrl(unsigned long int request, ...) override;
 
 private:
-  int allow_through_count;
+  std::atomic<int> allow_through_count;
 };
 
 ThroughGuard::ThroughGuard(const char *param) : allow_through_count(0) {
@@ -27,43 +31,47 @@ ThroughGuard::ThroughGuard(const char *param) : allow_through_count(0) {
     return;
   }
 
-  std::string value = params[KEY_ALLOW_THROUGH_COUNT];
+  const auto &value = ParameterView(params)[KEY_ALLOW_THROUGH_COUNT];
   if (!value.empty()) {
-    allow_through_count = std::stoi(value);
+    int count;
+    if (!ParseInt(value, count)) {
+      SetError(-EINVAL);
+      return;
+    }
+    allow_through_count.store(count, std::memory_order_relaxed);
   }
 }
 
 int ThroughGuard::Process(std::shared_ptr<MediaBuffer> input,
                           std::shared_ptr<MediaBuffer> &output) {
-  if (allow_through_count > 0) {
-    RKMEDIA_LOGI("Process allow through count %d\n", allow_through_count);
-    output = input;
-    allow_through_count--;
-    return 0;
+  if (!input)
+    return -EINVAL;
+  // Only the quota is shared. Reserve one frame without underflow or
+  // losing a concurrent replacement of the remaining count.
+  int count = allow_through_count.load(std::memory_order_relaxed);
+  while (count > 0) {
+    if (allow_through_count.compare_exchange_weak(count, count - 1,
+                                                  std::memory_order_relaxed)) {
+      output = std::move(input);
+      return 0;
+    }
   }
 
   return 1;
 }
 
 int ThroughGuard::IoCtrl(unsigned long int request, ...) {
+  if (request != S_ALLOW_THROUGH_COUNT)
+    return -1;
   va_list vl;
   va_start(vl, request);
-  void *arg = va_arg(vl, void *);
+  int *arg = va_arg(vl, int *);
   va_end(vl);
 
   if (!arg)
     return -1;
-
-  int ret = 0;
-  switch (request) {
-  case S_ALLOW_THROUGH_COUNT:
-    allow_through_count = *((int *)arg);
-    break;
-  default:
-    ret = -1;
-    break;
-  }
-  return ret;
+  allow_through_count.store(*arg, std::memory_order_relaxed);
+  return 0;
 }
 
 DEFINE_COMMON_FILTER_FACTORY(ThroughGuard)

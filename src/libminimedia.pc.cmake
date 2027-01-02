@@ -1,4 +1,4 @@
-prefix=@CMAKE_INSTALL_PREFIX@
+prefix=${pcfiledir}/@RKMEDIA_PC_TO_PREFIX@
 exec_prefix=${prefix}/@CMAKE_INSTALL_BINDIR@
 libdir=${prefix}/@CMAKE_INSTALL_LIBDIR@
 includedir=${prefix}/@CMAKE_INSTALL_INCLUDEDIR@
@@ -6,6 +6,6 @@ includedir=${prefix}/@CMAKE_INSTALL_INCLUDEDIR@
 Name: libminimedia
 Description: Mini Media interface library
 Version: @LIBRARY_VERSION@
-Libs: -L${libdir} -lminimedia
+Libs: -L${libdir} @RKMEDIA_PC_MINIMEDIA_LIBS@
 Libs.private:
-Cflags: -I${includedir}
+Cflags: -I${includedir} -I${includedir}/easymedia@RKMEDIA_PC_DEFINITIONS@

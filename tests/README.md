@@ -472,3 +472,28 @@ RGA, AENC, ADEC, VENC and VDEC, submitting recursively to the same channel
 also returns a busy error. Close the channel from another thread and allow
 the callback to return. Closing waits for outstanding calls to finish.
 Release a binding before destroying either endpoint.
+
+## Installed MiniMedia and ThroughGuard
+
+The optional MiniMedia library contains a subset of the factories. Link
+each client with one provider. Check the static installation on Linux
+using an empty build and installation directory, and repeat with
+`-DBUILD_SHARED_LIBS=ON` in a separate build directory.
+
+```sh
+cmake -S . -B build-mini -G Ninja -DRKMEDIA_FULL_BUILD=OFF -DRKGUARD=ON -DCOMPILES_MINIMEDIA=ON -DRKMEDIA_BUILD_TESTS=ON -DBUILD_SHARED_LIBS=OFF -DCMAKE_INSTALL_LIBDIR=lib
+cmake --build build-mini
+ctest --test-dir build-mini -R '^guard$' --no-tests=error --output-on-failure
+cmake --install build-mini --prefix "$PWD/build-mini/sdk"
+export PKG_CONFIG_PATH="$PWD/build-mini/sdk/lib/pkgconfig"
+export LD_LIBRARY_PATH="$PWD/build-mini/sdk/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+cc -std=c11 tests/c_api.c $(pkg-config --cflags --libs libminimedia) -o build-mini/test-c
+c++ -std=c++11 -fno-rtti -DTEST_GUARD_FLOW tests/guard.cc $(pkg-config --cflags --libs libminimedia) -o build-mini/test-guard
+build-mini/test-c
+build-mini/test-guard
+```
+
+The guard test checks both direct processing and synchronous FilterFlow.
+An integer passed by address with `S_ALLOW_THROUGH_COUNT` replaces the
+remaining count. Zero or negative values stop forwarding. With eight
+concurrent producers, exactly 257 of 4096 valid submissions must pass.
