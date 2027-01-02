@@ -43,6 +43,8 @@ class ImageBuffer;
 
 typedef enum { FLIP_NULL, FLIP_H, FLIP_V, FLIP_HV } FlipEnum;
 
+enum class RgaBackend { Unselected = 0, Hardware = 1, Emulator = 2 };
+
 class _API RgaFilter : public Filter {
 public:
   RgaFilter(const char *param);
@@ -50,6 +52,15 @@ public:
   static const char *GetFilterName() { return "rkrga"; }
   virtual int Process(std::shared_ptr<MediaBuffer> input,
                       std::shared_ptr<MediaBuffer> &output) override;
+
+  // Check snapshots the configuration without modifying either buffer or
+  // consuming a luma request. ProcessWithBackend checks again and reports
+  // the actual selection even when the selected implementation fails.
+  int Check(const std::shared_ptr<MediaBuffer> &input,
+            const std::shared_ptr<MediaBuffer> &output, RgaBackend &backend);
+  int ProcessWithBackend(const std::shared_ptr<MediaBuffer> &input,
+                         const std::shared_ptr<MediaBuffer> &output,
+                         RgaBackend &backend);
 
   void SetRects(std::vector<ImageRect> vec_rect);
   static RockchipRga gRkRga;
@@ -73,6 +84,9 @@ public:
   int GetOsd(ImageOsd &osd, size_t capacity, size_t &required);
 
 private:
+  _LOCAL int Run(const std::shared_ptr<MediaBuffer> &input,
+                 const std::shared_ptr<MediaBuffer> &output,
+                 RgaBackend &backend, bool execute);
   _LOCAL int Control(unsigned long request, void *arg,
                      size_t capacity = SIZE_MAX, size_t *required = nullptr);
   // After initialization, these parameters cannot be changed.

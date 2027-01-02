@@ -11,6 +11,9 @@
 #include "image.h"
 #include "key_string.h"
 #include "mixer_luma.h"
+#ifdef RKMEDIA_RGA_EMULATOR
+#include "../rkrga/regions.h"
+#endif
 
 namespace easymedia {
 
@@ -79,6 +82,7 @@ private:
   std::vector<std::shared_ptr<Filter>> filters;
   bool support_async;
   bool mixer = false;
+  MediaBuffer::MemType output_memory = MediaBuffer::MemType::MEM_HARD_WARE;
   PixelFormat input_pix_fmt; // a hack for rga copy yuyv, by set fake rgb565
   ImageInfo out_img_info = {};
   std::shared_ptr<BufferPool> buffer_pool;
@@ -139,6 +143,10 @@ FilterFlow::FilterFlow(const char *param)
     return;
   }
   mixer = filters.size() > 1 && name == "rkrga";
+#ifdef RKMEDIA_RGA_EMULATOR
+  if (name == "rkrga" && RgaDeviceStatus() == -ENODEV)
+    output_memory = MediaBuffer::MemType::MEM_COMMON;
+#endif
   if (!hold.empty()) {
     int value;
     if (!ParseInt(hold, value) || value < 0 ||
@@ -184,7 +192,10 @@ FilterFlow::FilterFlow(const char *param)
         SetError(-EINVAL);
         return;
       }
-      MediaBuffer::MemType m_type = StringToMemType(mem_type.c_str());
+      const auto m_type = (mem_type == KEY_MEM_HARDWARE &&
+                           output_memory == MediaBuffer::MemType::MEM_COMMON)
+                              ? output_memory
+                              : StringToMemType(mem_type.c_str());
 
       buffer_pool = std::make_shared<BufferPool>(m_cnt, m_size, m_type);
       if (!buffer_pool->IsValid()) {
@@ -269,8 +280,7 @@ bool do_filters(Flow *f, MediaBufferVector &input_vector) {
           const int size = CalPixFmtSize(info, 16);
           if (size <= 0)
             return false;
-          auto &&mb =
-              MediaBuffer::Alloc2(size, MediaBuffer::MemType::MEM_HARD_WARE);
+          auto mb = MediaBuffer::Alloc2(size, flow->output_memory);
           if (!mb.GetSize())
             return false;
           out_buffer = std::make_shared<ImageBuffer>(mb, info);

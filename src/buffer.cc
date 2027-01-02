@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 #include "buffer.h"
+#include "dma_sync.h"
 
 #include <algorithm>
 #include <assert.h>
@@ -386,8 +387,6 @@ MediaBuffer MediaBuffer::Alloc2(size_t size, MemType type, unsigned int flag) {
     return MediaBuffer();
   }
 }
-
-_LOCAL int SyncDmaBuffer(int fd, bool readonly, bool start);
 
 std::shared_ptr<MediaBuffer> MediaBuffer::Clone(MediaBuffer &src,
                                                 MemType dst_type) {

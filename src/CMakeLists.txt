@@ -20,6 +20,11 @@ endif()
 # RGA headers are also consumed by the MPP encoder OSD path, so make the
 # pkg-config include directory visible at this parent scope whenever RKRGA is
 # enabled. The rkrga subdirectory reuses the same variables.
+if(RKMEDIA_RGA_EMULATOR)
+  find_package(RgaEmulator CONFIG REQUIRED)
+  add_definitions(-DRKMEDIA_RGA_EMULATOR=1)
+endif()
+
 if(RKRGA)
   add_definitions(-DRKMEDIA_RKRGA_ENABLED=1)
   pkg_check_modules(ROCKCHIP_RGA REQUIRED librga)
@@ -173,7 +178,7 @@ endif()
 
 # V4L2 overlays, VI user pictures and MPP OSD also use RGA when the
 # optional filter collection is disabled.
-if(RKRGA)
+if(RKRGA OR RKMEDIA_RGA_EMULATOR)
   add_subdirectory(rkrga)
 endif()
 
@@ -272,6 +277,13 @@ if(MINI_MEDIA_DEPENDENT_LIBS)
   target_link_libraries(${MINI_LIBRARY_NAME} ${MINI_MEDIA_DEPENDENT_LIBS})
 endif()
 
+if(RKMEDIA_RGA_EMULATOR)
+  target_link_libraries(${LIBRARY_NAME} RgaEmulator::rga_emulator)
+  if(COMPILES_MINIMEDIA)
+    target_link_libraries(${MINI_LIBRARY_NAME} RgaEmulator::rga_emulator)
+  endif()
+endif()
+
 # cmake-format: off
 # message(headers: "${EASY_MEDIA_RELEASE_HEADERS}")
 # message(files: "${EASY_MEDIA_SOURCE_FILES}")
@@ -315,6 +327,11 @@ function(rkmedia_pc_libs output name)
         string(APPEND libs " ${dep}")
       endif()
     endforeach()
+  endif()
+  if(RKMEDIA_RGA_EMULATOR AND NOT BUILD_SHARED_LIBS)
+    string(APPEND libs " -lrga_emulator -lrga_emulator_fast")
+  endif()
+  if(NOT BUILD_SHARED_LIBS AND UNIX)
     string(APPEND libs " -lstdc++ -lm")
   endif()
   set(${output} "${libs}" PARENT_SCOPE)

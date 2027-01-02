@@ -12,9 +12,7 @@
 
 #include "rkmedia_buffer.h"
 
-namespace easymedia {
-_LOCAL int SyncDmaBuffer(int fd, bool readonly, bool start);
-}
+#include "../dma_sync.h"
 
 typedef struct _rkMEDIA_BUFFER_S {
   // Only original callback handles count against the channel depth.

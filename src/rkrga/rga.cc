@@ -4,6 +4,8 @@
 
 #include "rga_filter.h"
 #include "regions.h"
+#include "dispatch.h"
+#include "../dma_sync.h"
 #include "../flow/mixer_luma.h"
 #include "../parse_number.h"
 
@@ -16,7 +18,13 @@
 #include "filter.h"
 #include "media_config.h"
 
+#ifdef RKMEDIA_RKRGA_ENABLED
 #include "rga_c_api.h"
+#include <sys/stat.h>
+#endif
+#ifdef RKMEDIA_RGA_EMULATOR
+#include <rga_emulator.h>
+#endif
 
 #ifdef RKMEDIA_RGA_HAS_IM2D
 #include <im2d.h>
@@ -29,7 +37,30 @@
 
 namespace easymedia {
 
+#ifdef RKMEDIA_RKRGA_ENABLED
 RockchipRga RgaFilter::gRkRga;
+#endif
+
+namespace {
+struct BlitJob {
+  const std::shared_ptr<ImageBuffer> &src;
+  const std::shared_ptr<ImageBuffer> &dst;
+  const std::vector<ImageBorder> &lines;
+  const std::map<int, OsdInfo> &osds;
+  ImageRegionLuma *region_luma;
+  ImageRect *src_rect;
+  ImageRect *dst_rect;
+  int rotate;
+  FlipEnum flip;
+  int hide;
+
+  int Run(RgaBackend &backend, bool execute) const;
+  int ProbeHardware() const;
+  int Hardware() const;
+  int Software(bool execute) const;
+  bool ConvertsFullFrame() const;
+};
+} // namespace
 
 static int rga_rect_check(ImageRect *rect, int max_w, int max_h) {
   if (!rect)
@@ -107,7 +138,27 @@ void RgaFilter::SetRects(std::vector<ImageRect> rects) {
 
 int RgaFilter::Process(std::shared_ptr<MediaBuffer> input,
                        std::shared_ptr<MediaBuffer> &output) {
-  if (!input || input->GetType() != Type::Image)
+  RgaBackend backend;
+  return ProcessWithBackend(input, output, backend);
+}
+
+int RgaFilter::Check(const std::shared_ptr<MediaBuffer> &input,
+                     const std::shared_ptr<MediaBuffer> &output,
+                     RgaBackend &backend) {
+  return Run(input, output, backend, false);
+}
+
+int RgaFilter::ProcessWithBackend(const std::shared_ptr<MediaBuffer> &input,
+                                  const std::shared_ptr<MediaBuffer> &output,
+                                  RgaBackend &backend) {
+  return Run(input, output, backend, true);
+}
+
+int RgaFilter::Run(const std::shared_ptr<MediaBuffer> &input,
+                   const std::shared_ptr<MediaBuffer> &output,
+                   RgaBackend &backend, bool execute) {
+  backend = RgaBackend::Unselected;
+  if (GetError() < 0 || !input || input->GetType() != Type::Image)
     return -EINVAL;
   if (!output || output->GetType() != Type::Image)
     return -EINVAL;
@@ -150,9 +201,10 @@ int RgaFilter::Process(std::shared_ptr<MediaBuffer> input,
     if (request)
       result = *request;
   }
-  int ret = rga_blit(src, dst, cur_lines, std::move(cur_osds), request ? &result : nullptr,
-                     &src_rect, &dst_rect, cur_rotate, cur_flip, cur_hide);
-  if (request) {
+  const BlitJob job = {src, dst, cur_lines, cur_osds, request ? &result : nullptr,
+                       &src_rect, &dst_rect, cur_rotate, cur_flip, cur_hide};
+  const int ret = job.Run(backend, execute);
+  if (execute && request) {
     std::lock_guard<std::mutex> lock(luma_mutex);
     // A timed-out request must never complete a subsequent query.
     if (request == pending_luma) {
@@ -168,6 +220,7 @@ int RgaFilter::Process(std::shared_ptr<MediaBuffer> input,
 }
 RgaFilter::~RgaFilter() {}
 int get_rga_format(PixelFormat f) {
+#ifdef RKMEDIA_RKRGA_ENABLED
   static const std::map<PixelFormat, int> rga_format_map = {
       {PIX_FMT_YUV420P, RK_FORMAT_YCbCr_420_P},
       {PIX_FMT_NV12, RK_FORMAT_YCbCr_420_SP},
@@ -186,6 +239,9 @@ int get_rga_format(PixelFormat f) {
   auto it = rga_format_map.find(f);
   if (it != rga_format_map.end())
     return it->second;
+#else
+  (void)f;
+#endif
   return -1;
 }
 
@@ -691,7 +747,7 @@ int RgaFilter::Control(unsigned long request, void *arg, size_t capacity,
   return ret;
 }
 
-#ifndef NDEBUG
+#if defined(RKMEDIA_RKRGA_ENABLED) && !defined(NDEBUG)
 static void dummp_rga_info(rga_info_t info, std::string name) {
   RKMEDIA_LOGD("### %s dummp info:\n", name.c_str());
   RKMEDIA_LOGD("\t info.fd = %d\n", info.fd);
@@ -716,8 +772,7 @@ static bool ValidImage(const std::shared_ptr<ImageBuffer> &buffer,
   if (!buffer || !buffer->IsValid() || buffer->GetWidth() <= 0 ||
       buffer->GetHeight() <= 0 || buffer->GetWidth() > buffer->GetVirWidth() ||
       buffer->GetHeight() > buffer->GetVirHeight() ||
-      (buffer->GetFD() < 0 && !buffer->GetPtr()) ||
-      get_rga_format(buffer->GetPixelFormat()) < 0)
+      (buffer->GetFD() < 0 && !buffer->GetPtr()))
     return false;
   const int bytes = CalPixFmtSize(buffer->GetImageInfo());
   return bytes > 0 && size_t(bytes) <= buffer->GetSize() &&
@@ -725,12 +780,13 @@ static bool ValidImage(const std::shared_ptr<ImageBuffer> &buffer,
          (!reading || size_t(bytes) <= buffer->GetValidSize());
 }
 
+#ifdef RKMEDIA_RKRGA_ENABLED
 int DrawRegions(const std::shared_ptr<ImageBuffer> &dst,
                 const std::vector<ImageBorder> &lines,
                 const std::map<int, OsdInfo> &osds, const ImageRect *dst_rect) {
   if (lines.empty() && osds.empty())
     return 0;
-  if (!ValidImage(dst))
+  if (!ValidImage(dst) || get_rga_format(dst->GetPixelFormat()) < 0)
     return -EINVAL;
   rga_info_t src_info, dst_info = {}, pat_info;
   dst_info.fd = dst->GetFD();
@@ -804,16 +860,173 @@ int DrawRegions(const std::shared_ptr<ImageBuffer> &dst,
   return 0;
 }
 
+#endif
+
 int rga_blit(std::shared_ptr<ImageBuffer> src, std::shared_ptr<ImageBuffer> dst,
              std::vector<ImageBorder> &lines, std::map<int, OsdInfo> osds,
              ImageRegionLuma *region_luma, ImageRect *src_rect,
              ImageRect *dst_rect, int rotate, FlipEnum flip, int hide) {
+  const BlitJob job = {src, dst, lines, osds, region_luma, src_rect,
+                       dst_rect, rotate, flip, hide};
+  RgaBackend backend;
+  return job.Run(backend, true);
+}
+
+static bool FullRect(const ImageRect *rect, const ImageBuffer &image) {
+  return !rect || (!rect->x && !rect->y && rect->w == image.GetWidth() &&
+                   rect->h == image.GetHeight());
+}
+
+bool BlitJob::ConvertsFullFrame() const {
+  if (rotate || flip != FLIP_NULL || hide || region_luma || !osds.empty() ||
+      std::any_of(lines.begin(), lines.end(),
+                  [](const ImageBorder &line) { return line.enable != 0; }) ||
+      !FullRect(src_rect, *src) || !FullRect(dst_rect, *dst) ||
+      src->GetWidth() != dst->GetWidth() || src->GetHeight() != dst->GetHeight())
+    return false;
+  const auto in = src->GetPixelFormat(), out = dst->GetPixelFormat();
+  return (in == PIX_FMT_NV12 && out == PIX_FMT_ABGR8888) ||
+         (in == PIX_FMT_ABGR8888 && out == PIX_FMT_NV12);
+}
+
+int RgaDeviceStatus() {
+#ifndef RKMEDIA_RKRGA_ENABLED
+  return -ENODEV;
+#else
+  struct stat device;
+  if (stat("/dev/rga", &device))
+    return errno == ENOENT || errno == ENOTDIR ? -ENODEV : -EIO;
+  return S_ISCHR(device.st_mode) ? 0 : -EIO;
+#endif
+}
+
+int BlitJob::ProbeHardware() const {
+#ifndef RKMEDIA_RKRGA_ENABLED
+  return -ENODEV;
+#else
+  if (get_rga_format(src->GetPixelFormat()) < 0 ||
+      get_rga_format(dst->GetPixelFormat()) < 0)
+    return -ENOTSUP;
+#ifdef RKMEDIA_RGA_EMULATOR
+  const int device = RgaDeviceStatus();
+  if (device)
+    return device;
+#ifdef RKMEDIA_RGA_HAS_IM2D
+  if (ConvertsFullFrame()) {
+    auto wrap = [](const std::shared_ptr<ImageBuffer> &buffer) {
+      const auto &i = buffer->GetImageInfo();
+      const int fmt = get_rga_format(i.pix_fmt);
+      return buffer->GetFD() >= 0
+                 ? wrapbuffer_fd_t(buffer->GetFD(), i.width, i.height,
+                                   i.vir_width, i.vir_height, fmt)
+                 : wrapbuffer_virtualaddr_t(buffer->GetPtr(), i.width, i.height,
+                                            i.vir_width, i.vir_height, fmt);
+    };
+    const IM_STATUS status = imcheck_t(wrap(src), wrap(dst), {}, {}, {}, {}, 0);
+    if (status == IM_STATUS_NOT_SUPPORTED)
+      return -ENOTSUP;
+    if (status == IM_STATUS_INVALID_PARAM || status == IM_STATUS_ILLEGAL_PARAM)
+      return -EINVAL;
+    if (status != IM_STATUS_NOERROR && status != IM_STATUS_SUCCESS)
+      return -EIO;
+  }
+#endif
+#endif
+  return 0;
+#endif
+}
+
+int BlitJob::Software(bool execute) const {
+#ifndef RKMEDIA_RGA_EMULATOR
+  (void)execute;
+  return -ENOTSUP;
+#else
+  if (!ConvertsFullFrame() || !src->GetPtr() || !dst->GetPtr())
+    return -ENOTSUP;
+  const bool to_rgba = src->GetPixelFormat() == PIX_FMT_NV12;
+  const auto &nv12 = to_rgba ? src : dst;
+  // The provider places chroma immediately after the visible luma rows.
+  if (nv12->GetVirHeight() != nv12->GetHeight())
+    return -ENOTSUP;
+  auto convert = execute ? rga_emulator_convert_nv12_rgba8888
+                         : rga_emulator_check_nv12_rgba8888;
+  if (execute) {
+    if (SyncDmaBuffer(src->GetFD(), true, true))
+      return -EIO;
+    if (SyncDmaBuffer(dst->GetFD(), false, true)) {
+      SyncDmaBuffer(src->GetFD(), true, false);
+      return -EIO;
+    }
+  }
+  const int status = convert(
+      src->GetPtr(), src->GetValidSize(), dst->GetPtr(), dst->GetSize(),
+      src->GetWidth(), src->GetHeight(),
+      size_t(src->GetVirWidth()) * (to_rgba ? 1 : 4),
+      size_t(dst->GetVirWidth()) * (to_rgba ? 4 : 1),
+      to_rgba ? RGA_EMULATOR_NV12_TO_RGBA8888 : RGA_EMULATOR_RGBA8888_TO_NV12,
+      RGA_EMULATOR_BT601_LIMITED, RGA_EMULATOR_RGA3_0);
+  if (execute) {
+    const int written = SyncDmaBuffer(dst->GetFD(), false, false);
+    if (SyncDmaBuffer(src->GetFD(), true, false) || written) {
+      dst->SetValidSize(0);
+      return -EIO;
+    }
+  }
+  if (status == RGA_EMULATOR_UNSUPPORTED)
+    return -ENOTSUP;
+  if (status == RGA_EMULATOR_INVALID_GEOMETRY ||
+      status == RGA_EMULATOR_OVERLAPPING_STORAGE)
+    return -EINVAL;
+  if (status != RGA_EMULATOR_OK)
+    return -EIO;
+  if (execute) {
+    dst->SetValidSize(CalPixFmtSize(dst->GetImageInfo()));
+    dst->SetUSTimeStamp(src->GetUSTimeStamp());
+    dst->SetAtomicClock(src->GetAtomicClock());
+  }
+  return 0;
+#endif
+}
+
+int BlitJob::Run(RgaBackend &backend, bool execute) const {
+  backend = RgaBackend::Unselected;
   if (!ValidImage(src, true) || !ValidImage(dst))
     return -EINVAL;
-  if ((src_rect && rga_rect_check(src_rect, src->GetVirWidth(), src->GetVirHeight())) ||
-      (dst_rect && rga_rect_check(dst_rect, dst->GetVirWidth(), dst->GetVirHeight())) ||
+  if ((src_rect && rga_rect_check(src_rect, src->GetVirWidth(),
+                                  src->GetVirHeight())) ||
+      (dst_rect && rga_rect_check(dst_rect, dst->GetVirWidth(),
+                                  dst->GetVirHeight())) ||
       (region_luma && region_luma->region_num > REGION_LUMA_MAX))
     return -EINVAL;
+  if (ConvertsFullFrame()) {
+    if ((src->GetWidth() | src->GetHeight()) & 1)
+      return -EINVAL;
+    if (src->GetFD() >= 0 && src->GetFD() == dst->GetFD())
+      return -EINVAL;
+    if (src->GetPtr() && dst->GetPtr()) {
+      const auto a = reinterpret_cast<uintptr_t>(src->GetPtr());
+      const auto b = reinterpret_cast<uintptr_t>(dst->GetPtr());
+      if (a <= b ? b - a < src->GetValidSize() : a - b < dst->GetSize())
+        return -EINVAL;
+    }
+  }
+#ifndef RKMEDIA_RGA_EMULATOR
+  // Legacy hardware-only processing does not need a per-frame device lookup.
+  if (!execute) {
+    const int device = RgaDeviceStatus();
+    if (device)
+      return device;
+  }
+#endif
+  return rga::Dispatch(ProbeHardware(), execute, backend,
+                       [this] { return Hardware(); },
+                       [this](bool run) { return Software(run); });
+}
+
+int BlitJob::Hardware() const {
+#ifndef RKMEDIA_RKRGA_ENABLED
+  return -ENODEV;
+#else
   rga_info_t src_info, dst_info;
   memset(&src_info, 0, sizeof(src_info));
   src_info.fd = src->GetFD();
@@ -887,7 +1100,14 @@ int rga_blit(std::shared_ptr<ImageBuffer> src, std::shared_ptr<ImageBuffer> dst,
   else
     ret = RgaFilter::gRkRga.RkRgaBlit(&src_info, &dst_info, NULL);
 #ifdef RKMEDIA_RGA_HAS_IM2D
-  if (ret) {
+  // Keep the alternate hardware import path for legacy operations. Once
+  // a full-frame conversion has been submitted, preserve its driver error.
+#ifdef RKMEDIA_RGA_EMULATOR
+  const bool retry_import = !ConvertsFullFrame();
+#else
+  const bool retry_import = true;
+#endif
+  if (ret && retry_import) {
     ImageRect area = {0, 0, dst->GetWidth(), dst->GetHeight()};
     ret = hide ? DrawRegion(dst, dst_rect ? *dst_rect : area, 0, nullptr)
                : rga_blit_im2d(src, dst, src_rect, dst_rect, rotate, flip);
@@ -901,7 +1121,9 @@ int rga_blit(std::shared_ptr<ImageBuffer> src, std::shared_ptr<ImageBuffer> dst,
     size_t valid_size = CalPixFmtSize(dst->GetPixelFormat(), dst->GetVirWidth(),
                                       dst->GetVirHeight(), 0);
     dst->SetValidSize(valid_size);
-    if (src->GetUSTimeStamp() > dst->GetUSTimeStamp())
+    // A standalone conversion can reuse an older output buffer. A mixer
+    // instead needs the maximum timestamp of all contributing inputs.
+    if (ConvertsFullFrame() || src->GetUSTimeStamp() > dst->GetUSTimeStamp())
       dst->SetUSTimeStamp(src->GetUSTimeStamp());
     dst->SetAtomicClock(src->GetAtomicClock());
   }
@@ -965,6 +1187,7 @@ int rga_blit(std::shared_ptr<ImageBuffer> src, std::shared_ptr<ImageBuffer> dst,
   }
 
   return ret;
+#endif
 }
 
 class _PRIVATE_SUPPORT_FMTS : public SupportMediaTypes {
