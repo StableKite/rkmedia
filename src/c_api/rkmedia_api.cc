@@ -5845,173 +5845,73 @@ RK_S32 RK_MPI_MUXER_DisableChn(MUXER_CHN VmChn) {
   return RK_ERR_SYS_OK;
 }
 
+// Each muxer track has one producer. A producer can feed multiple muxers.
+// The channel table has static storage. Track ownership and both reference
+// counts change together while holding the two module locks.
+static RK_S32 ChangeMuxerBinding(const MPP_CHN_S *source,
+                                 const MUXER_CHN_S *dest, bool bind) {
+  if (!ValidChannel(source) || !dest || dest->enModId != RK_ID_MUXER ||
+      dest->s32ChnId < 0 || dest->s32ChnId >= MUXER_MAX_CHN_NUM)
+    return -RK_ERR_MUXER_ILLEGAL_PARAM;
+  const bool video = source->enModId == RK_ID_VENC;
+  if (!video && source->enModId != RK_ID_AENC)
+    return -RK_ERR_MUXER_NOTSUPPORT;
+  const auto track = video ? MUXER_CHN_TYPE_VIDEO : MUXER_CHN_TYPE_AUDIO;
+  if (dest->enChnType != track)
+    return -RK_ERR_MUXER_ILLEGAL_PARAM;
+
+  auto &src = video ? g_venc_chns[source->s32ChnId]
+                    : g_aenc_chns[source->s32ChnId];
+  auto &dst = g_muxer_chns[dest->s32ChnId];
+  std::unique_lock<std::mutex> encoder(video ? g_venc_mtx : g_aenc_mtx,
+                                       std::defer_lock);
+  std::unique_lock<std::mutex> muxer(g_muxer_mtx, std::defer_lock);
+  std::lock(encoder, muxer);
+  if (src.status < CHN_STATUS_OPEN || !src.rkmedia_flow ||
+      dst.status < CHN_STATUS_OPEN || !dst.rkmedia_flow)
+    return -RK_ERR_MUXER_NOTREADY;
+
+  static RkmediaChannel *inputs[MUXER_MAX_CHN_NUM][MUXER_CHN_TYPE_BUTT] = {};
+  auto &owner = inputs[dest->s32ChnId][track];
+  if (!bind) {
+    if (owner != &src)
+      return -RK_ERR_MUXER_NOTREADY;
+    src.rkmedia_flow->RemoveDownFlow(dst.rkmedia_flow);
+    owner = nullptr;
+    --src.bind_ref_nxt;
+    --dst.bind_ref_pre;
+    if (!src.bind_ref_nxt && !src.bind_ref_pre)
+      src.status = CHN_STATUS_OPEN;
+    if (!dst.bind_ref_pre)
+      dst.status = CHN_STATUS_OPEN;
+    return RK_ERR_SYS_OK;
+  }
+
+  if (owner)
+    return owner == &src ? -RK_ERR_MUXER_EXIST : -RK_ERR_MUXER_BUSY;
+  if (!src.rkmedia_flow->AddDownFlow(dst.rkmedia_flow, 0, track))
+    return -RK_ERR_MUXER_NOTREADY;
+  owner = &src;
+  ++src.bind_ref_nxt;
+  ++dst.bind_ref_pre;
+  src.status = CHN_STATUS_BIND;
+  dst.status = CHN_STATUS_BIND;
+  if (src.rkmedia_out_cb_status == CHN_OUT_CB_INIT) {
+    src.rkmedia_out_cb_status = CHN_OUT_CB_CLOSE;
+    src.rkmedia_flow->SetOutputCallBack(nullptr, nullptr);
+    RkmediaChnClearBuffer(&src);
+  }
+  return RK_ERR_SYS_OK;
+}
+
 RK_S32 RK_MPI_MUXER_Bind(const MPP_CHN_S *pstSrcChn,
                          const MUXER_CHN_S *pstDestChn) {
-  std::shared_ptr<easymedia::Flow> src;
-  std::shared_ptr<easymedia::Flow> sink;
-  RkmediaChannel *src_chn = NULL;
-  RkmediaChannel *dst_chn = NULL;
-  std::mutex *src_mutex = NULL;
-  std::mutex *dst_mutex = NULL;
-  RK_S32 src_out_idx = 0;
-  RK_S32 dst_in_idx = 0;
-
-  if (!ValidChannel(pstSrcChn) || !pstDestChn || pstDestChn->s32ChnId < 0 ||
-      pstDestChn->s32ChnId >= MUXER_MAX_CHN_NUM)
-    return -RK_ERR_MUXER_ILLEGAL_PARAM;
-
-  RKMEDIA_LOGI("%s: Bind Mode[%s]:Chn[%d] to Mode[%s]:Chn[%d]...\n", __func__,
-               ModIdToString(pstSrcChn->enModId), pstSrcChn->s32ChnId,
-               ModIdToString(pstDestChn->enModId), pstDestChn->s32ChnId);
-
-  switch (pstSrcChn->enModId) {
-  case RK_ID_VENC:
-    src = g_venc_chns[pstSrcChn->s32ChnId].rkmedia_flow;
-    src_chn = &g_venc_chns[pstSrcChn->s32ChnId];
-    src_mutex = &g_venc_mtx;
-    break;
-  case RK_ID_AENC:
-    src = g_aenc_chns[pstSrcChn->s32ChnId].rkmedia_flow;
-    src_chn = &g_aenc_chns[pstSrcChn->s32ChnId];
-    src_mutex = &g_aenc_mtx;
-    break;
-  default:
-    return -RK_ERR_MUXER_NOTSUPPORT;
-  }
-
-  if (!src_chn || (src_chn->status < CHN_STATUS_OPEN) || !src) {
-    RKMEDIA_LOGE("%s Src Mode[%s]:Chn[%d] is not ready!\n", __func__,
-                 ModIdToString(pstSrcChn->enModId), pstSrcChn->s32ChnId);
-    return -RK_ERR_MUXER_NOTREADY;
-  }
-
-  sink = g_muxer_chns[pstDestChn->s32ChnId].rkmedia_flow;
-  dst_chn = &g_muxer_chns[pstDestChn->s32ChnId];
-  dst_mutex = &g_muxer_mtx;
-
-  if ((!dst_chn || (dst_chn->status < CHN_STATUS_OPEN) || !sink)) {
-    RKMEDIA_LOGE("%s Dst Mode[%s]:Chn[%d] is not ready!\n", __func__,
-                 ModIdToString(pstDestChn->enModId), pstDestChn->s32ChnId);
-    return -RK_ERR_MUXER_NOTREADY;
-  }
-
-  switch (pstDestChn->enChnType) {
-  case MUXER_CHN_TYPE_VIDEO:
-    dst_in_idx = 0;
-    break;
-  case MUXER_CHN_TYPE_AUDIO:
-    dst_in_idx = 1;
-    break;
-  default:
-    RKMEDIA_LOGE("[%s]: not support chn type:%d\n", __func__,
-                 pstDestChn->enChnType);
-    return -RK_ERR_MUXER_ILLEGAL_PARAM;
-  }
-
-  src_mutex->lock();
-  // Rkmedia flow bind
-  if (!src->AddDownFlow(sink, src_out_idx, dst_in_idx)) {
-    src_mutex->unlock();
-    RKMEDIA_LOGE(
-        "%s Mode[%s]:Chn[%d]:Out[%d] -> Mode[%s]:Chn[%d]:In[%d] failed!\n",
-        __func__, ModIdToString(pstSrcChn->enModId), pstSrcChn->s32ChnId,
-        src_out_idx, ModIdToString(pstDestChn->enModId), pstDestChn->s32ChnId,
-        dst_in_idx);
-    return -RK_ERR_MUXER_NOTREADY;
-  }
-
-  if ((src_chn->rkmedia_out_cb_status == CHN_OUT_CB_INIT) ||
-      (src_chn->rkmedia_out_cb_status == CHN_OUT_CB_CLOSE)) {
-    RKMEDIA_LOGD("%s: disable rkmedia flow output callback!\n", __func__);
-    src_chn->rkmedia_out_cb_status = CHN_OUT_CB_CLOSE;
-    src->SetOutputCallBack(NULL, NULL);
-    RkmediaChnClearBuffer(src_chn);
-  }
-
-  // change status frome OPEN to BIND.
-  src_chn->status = CHN_STATUS_BIND;
-  src_chn->bind_ref_nxt++;
-  src_mutex->unlock();
-
-  dst_mutex->lock();
-  dst_chn->status = CHN_STATUS_BIND;
-  dst_chn->bind_ref_pre++;
-  dst_mutex->unlock();
-
-  return RK_ERR_SYS_OK;
+  return ChangeMuxerBinding(pstSrcChn, pstDestChn, true);
 }
 
 RK_S32 RK_MPI_MUXER_UnBind(const MPP_CHN_S *pstSrcChn,
                            const MUXER_CHN_S *pstDestChn) {
-  std::shared_ptr<easymedia::Flow> src;
-  std::shared_ptr<easymedia::Flow> sink;
-  RkmediaChannel *src_chn = NULL;
-  RkmediaChannel *dst_chn = NULL;
-  std::mutex *src_mutex = NULL;
-  std::mutex *dst_mutex = NULL;
-
-  if (!ValidChannel(pstSrcChn) || !pstDestChn || pstDestChn->s32ChnId < 0 ||
-      pstDestChn->s32ChnId >= MUXER_MAX_CHN_NUM)
-    return -RK_ERR_MUXER_ILLEGAL_PARAM;
-
-  RKMEDIA_LOGI("%s: Bind Mode[%s]:Chn[%d] to Mode[%s]:Chn[%d]...\n", __func__,
-               ModIdToString(pstSrcChn->enModId), pstSrcChn->s32ChnId,
-               ModIdToString(pstDestChn->enModId), pstDestChn->s32ChnId);
-
-  switch (pstSrcChn->enModId) {
-  case RK_ID_VENC:
-    src = g_venc_chns[pstSrcChn->s32ChnId].rkmedia_flow;
-    src_chn = &g_venc_chns[pstSrcChn->s32ChnId];
-    src_mutex = &g_venc_mtx;
-    break;
-  case RK_ID_AENC:
-    src = g_aenc_chns[pstSrcChn->s32ChnId].rkmedia_flow;
-    src_chn = &g_aenc_chns[pstSrcChn->s32ChnId];
-    src_mutex = &g_aenc_mtx;
-    break;
-  default:
-    return -RK_ERR_MUXER_NOTSUPPORT;
-  }
-
-  if (!src_chn || (src_chn->status < CHN_STATUS_OPEN) || !src) {
-    RKMEDIA_LOGE("%s Src Mode[%s]:Chn[%d] is not ready!\n", __func__,
-                 ModIdToString(pstSrcChn->enModId), pstSrcChn->s32ChnId);
-    return -RK_ERR_MUXER_NOTREADY;
-  }
-
-  sink = g_muxer_chns[pstDestChn->s32ChnId].rkmedia_flow;
-  dst_chn = &g_muxer_chns[pstDestChn->s32ChnId];
-  dst_mutex = &g_muxer_mtx;
-
-  if ((!dst_chn || (dst_chn->status < CHN_STATUS_OPEN) || !sink)) {
-    RKMEDIA_LOGE("%s Dst Mode[%s]:Chn[%d] is not ready!\n", __func__,
-                 ModIdToString(pstDestChn->enModId), pstDestChn->s32ChnId);
-    return -RK_ERR_MUXER_NOTREADY;
-  }
-
-  src_mutex->lock();
-  // Rkmedia flow unbind
-  src->RemoveDownFlow(sink);
-  src_chn->bind_ref_nxt--;
-  // change status frome BIND to OPEN.
-  if ((src_chn->bind_ref_nxt <= 0) && (src_chn->bind_ref_pre <= 0)) {
-    src_chn->status = CHN_STATUS_OPEN;
-    src_chn->bind_ref_pre = 0;
-    src_chn->bind_ref_nxt = 0;
-  }
-  src_mutex->unlock();
-
-  dst_mutex->lock();
-  dst_chn->bind_ref_pre--;
-  // change status frome BIND to OPEN.
-  if ((dst_chn->bind_ref_nxt <= 0) && (dst_chn->bind_ref_pre <= 0)) {
-    dst_chn->status = CHN_STATUS_OPEN;
-    dst_chn->bind_ref_pre = 0;
-    dst_chn->bind_ref_nxt = 0;
-  }
-  dst_mutex->unlock();
-
-  return RK_ERR_SYS_OK;
+  return ChangeMuxerBinding(pstSrcChn, pstDestChn, false);
 }
 
 RK_S32 RK_MPI_MUXER_StreamStart(MUXER_CHN VmChn) {

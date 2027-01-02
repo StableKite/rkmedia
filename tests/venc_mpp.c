@@ -7,7 +7,7 @@
 enum { width = 320, height = 240, frames = 12 };
 
 // Verify MPP packets with an independent software decoder through the C API.
-static void round_trip(CODEC_TYPE_E codec) {
+static void round_trip(CODEC_TYPE_E codec, char *recording) {
   const int enc = VENC_MAX_CHN_NUM - 1, dec = VDEC_MAX_CHN_NUM - 1;
   const int video = codec == RK_CODEC_TYPE_H264 || codec == RK_CODEC_TYPE_H265;
   fprintf(stderr, "RKMedia C channel, codec %d\n", codec);
@@ -28,6 +28,24 @@ static void round_trip(CODEC_TYPE_E codec) {
     attr.stRcAttr.stMjpegCbr = (VENC_MJPEG_CBR_S){25, 1, 25, 1, 2000000};
   }
   CHECK(!RK_MPI_VENC_CreateChn(enc, &attr));
+  const MPP_CHN_S source = {RK_ID_VENC, 0, enc};
+  const MUXER_CHN_S track = {RK_ID_MUXER, MUXER_CHN_TYPE_VIDEO,
+                             MUXER_MAX_CHN_NUM - 1};
+  if (recording) {
+    MUXER_CHN_ATTR_S mux = {0};
+    mux.enMode = MUXER_MODE_SINGLE;
+    mux.enType = MUXER_TYPE_MP4;
+    mux.pcOutputFile = recording;
+    mux.stVideoStreamParam = (MUXER_VIDEO_STREAM_PARAM_S){
+        codec, IMAGE_TYPE_NV12, width, height, 500000, 25, 100, 40};
+    CHECK(!RK_MPI_MUXER_EnableChn(track.s32ChnId, &mux));
+    CHECK(!RK_MPI_SYS_StartGetMediaBuffer(RK_ID_VENC, enc));
+    CHECK(!RK_MPI_MUXER_Bind(&source, &track));
+    CHECK(RK_MPI_MUXER_Bind(&source, &track) == -RK_ERR_MUXER_EXIST);
+    CHECK(RK_MPI_MUXER_DisableChn(track.s32ChnId) == -RK_ERR_MUXER_BUSY);
+    CHECK(RK_MPI_VENC_DestroyChn(enc) == -RK_ERR_VENC_BUSY);
+    CHECK(!RK_MPI_MUXER_StreamStart(track.s32ChnId));
+  }
   VDEC_CHN_ATTR_S decoder = {0};
   decoder.enCodecType = codec;
   decoder.enDecodecMode = VIDEO_DECODEC_SOFTWARE;
@@ -85,14 +103,23 @@ static void round_trip(CODEC_TYPE_E codec) {
     CHECK(!RK_MPI_MB_ReleaseBuffer(image));
   }
   CHECK(!RK_MPI_VDEC_DestroyChn(dec));
+  if (recording) {
+    CHECK(!RK_MPI_MUXER_UnBind(&source, &track));
+    CHECK(RK_MPI_MUXER_UnBind(&source, &track) == -RK_ERR_MUXER_NOTREADY);
+    CHECK(!RK_MPI_MUXER_StreamStop(track.s32ChnId));
+    CHECK(!RK_MPI_MUXER_DisableChn(track.s32ChnId));
+  }
   CHECK(!RK_MPI_VENC_DestroyChn(enc));
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+  CHECK(argc == 1 || argc == 2);
   CHECK(!RK_MPI_SYS_Init());
-  round_trip(RK_CODEC_TYPE_H264);
-  round_trip(RK_CODEC_TYPE_H265);
-  round_trip(RK_CODEC_TYPE_JPEG);
-  round_trip(RK_CODEC_TYPE_MJPEG);
+  round_trip(RK_CODEC_TYPE_H264, argc == 2 ? argv[1] : NULL);
+  if (argc == 1) {
+    round_trip(RK_CODEC_TYPE_H265, NULL);
+    round_trip(RK_CODEC_TYPE_JPEG, NULL);
+    round_trip(RK_CODEC_TYPE_MJPEG, NULL);
+  }
   return 0;
 }
