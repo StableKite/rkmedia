@@ -1,6 +1,7 @@
 #include "buffer.h"
 #include "check.h"
 #include "decoder.h"
+#include "rga_frame.h"
 #include "key_string.h"
 #include "media_type.h"
 #ifdef TEST_INTERNAL_FORMATS
@@ -206,6 +207,18 @@ int main() {
   CHECK(status == -ENOSYS);
 #endif
   CHECK(result.error == status && !result.backend && !result.bytes);
+  RgaFrameResult frame = {};
+#ifdef TEST_RGA_PROVIDER
+  const int expected = -EINVAL;
+#else
+  const int expected = -ENOSYS;
+#endif
+  for (auto call : {CheckRgaFrame, ProcessRgaFrame}) {
+    frame.backend = 42;
+    CHECK(call(nullptr, 0, nullptr, 0, 0, 0, 0, 0, 0, 77, frame) == expected);
+    CHECK(frame.error == expected && !frame.backend && !frame.bytes &&
+          !frame.required && frame.pts == 77);
+  }
   TestMediaTypes();
   TestPublicParameters();
   TestAudioFormats();

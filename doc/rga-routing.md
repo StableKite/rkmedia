@@ -68,3 +68,39 @@ file descriptor.
 [The executable test](../tests/rga_route.cc) checks both directions, PTS,
 reused output, invalid stride, dispatch failures and the RK_MPI_RGA path.
 The test uses Y=81, Cb=90, Cr=240 and verifies all 8192 output pixels.
+
+## Calling with ordinary memory
+
+`<easymedia/rga_frame.h>` exposes `CheckRgaFrame` and `ProcessRgaFrame`.
+Both call the filter on non-owning views of the supplied buffers. They use
+byte strides and require disjoint storage that stays valid during the call.
+For example, given 12,288 bytes of NV12 in `input` and 32,768 writable
+bytes in `output`, the following calls select and convert the frame.
+
+```cpp
+using namespace easymedia;
+RgaFrameResult result = {};
+int status = CheckRgaFrame(input, 12288, output, 32768, 128, 64, 128, 512,
+                           RGA_NV12_TO_RGBA8888, pts, result);
+if (!status)
+  status = ProcessRgaFrame(input, 12288, output, 32768, 128, 64, 128, 512,
+                            RGA_NV12_TO_RGBA8888, pts, result);
+```
+
+For reverse conversion use `RGA_RGBA8888_TO_NV12`, swapping the strides and
+buffer roles. The RGBA stride must be a multiple of four. `required` covers
+every output row including padding. `bytes` counts visible bytes written by
+a successful Process. It is zero on Check and on failure. For example, an
+RGBA output stride of 544 needs 34,816 bytes for this image and contains
+32,768 bytes of visible pixels. Null output and zero capacity return
+`-ENOSPC` with the required capacity for a valid input. A build with
+neither provider returns `-ENOSYS`.
+
+Build and run `rkmedia_test_rga_frame` for direct checks. Pass `--device`
+on the hardware test system. To exercise both software providers in one
+library, add `-DRKMPP=ON -DRKMPP_DECODER=ON -DBUILD_SHARED_LIBS=ON`,
+make the MPP SDK available through pkg-config and pass
+`--jpeg path/to/royalblue.jpg`. Use a 128 × 96 baseline 4:2:0 JPEG of a
+solid royal blue frame. This case requires an MPP build with FULL VPU
+and backend reporting. It checks both backend identifiers, the PTS,
+the byte counts and every output pixel.
